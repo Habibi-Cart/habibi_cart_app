@@ -92,7 +92,8 @@ try {
     session.defaultSession.once('will-download', (_event, download) => download.setSavePath(destination));
   }, backupPath);
   await page.locator('aside').getByRole('button', { name: 'Settings & Backup', exact: true }).click();
-  await page.getByRole('button', { name: 'Download Profile Library Backup (.JSON)', exact: true }).click();
+  await page.getByRole('navigation', { name: 'Settings categories' }).getByRole('button', { name: 'Backup & data', exact: true }).click();
+  await page.getByRole('button', { name: 'Download backup (JSON)', exact: true }).click();
   await until(async () => {
     try { return JSON.parse(await readFile(backupPath, 'utf8')).groups.some(group => group.name === 'Desktop persistence check'); }
     catch { return false; }
