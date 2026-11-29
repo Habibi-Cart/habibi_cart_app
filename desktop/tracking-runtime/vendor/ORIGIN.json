@@ -1,0 +1,8 @@
+{
+  "name": "universal-parcel-scraper",
+  "version": "0.1063.1",
+  "commit": "5f1f9a2a6093c197d3b6aa4789c852c52bb08afc",
+  "source": "https://github.com/plhery/universal-parcel-scraper/tree/5f1f9a2a6093c197d3b6aa4789c852c52bb08afc",
+  "license": "Apache-2.0",
+  "note": "USPS, UPS and FedEx parsers and their core helpers only. The optional AGPL TRAWL service is not included."
+}

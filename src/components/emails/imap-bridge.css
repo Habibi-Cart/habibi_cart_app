@@ -1,0 +1,75 @@
+.imap-bridge-modal { width:min(100%,690px); height:650px; max-height:calc(100dvh - 32px); }
+.imap-bridge-modal .ord-dialog-heading { align-items:center; padding:20px 24px; gap:12px; }
+.imap-bridge-modal .ord-dialog-heading > div { flex:1; min-width:0; }
+.imap-bridge-modal .ord-dialog-heading-icon { display:grid; place-items:center; width:42px; height:42px; flex:none; border-radius:12px; background:var(--ord-selection); color:var(--ord-accent); }
+.imap-bridge-modal .ord-dialog-heading h2 { font-size:21px; }
+.imap-bridge-modal .ord-dialog-body { flex:1; min-height:0; overflow:hidden; padding:18px 24px 14px; gap:0; }
+.imap-bridge-status { flex:none; border:1px solid var(--ord-line); border-radius:12px; padding:11px 15px; background:var(--ord-raised); }
+.imap-bridge-status > div { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+.imap-bridge-status strong { display:flex; align-items:center; gap:8px; font-size:14px; font-weight:650; color:var(--ord-muted); }
+.imap-bridge-status strong[data-running=true] { color:light-dark(#167555,#63dcb5); }
+.imap-bridge-status strong > i { width:7px; height:7px; border-radius:50%; background:currentColor; }
+.imap-bridge-status > p { margin:5px 0 0 15px; font-size:12px; }
+.imap-bridge-status > small { display:block; margin:2px 0 0 15px; color:var(--ord-muted); font-size:11px; }
+.imap-bridge-tag { display:inline-block; font-size:11px; padding:2px 7px; white-space:nowrap; border:1px solid var(--ord-line); border-radius:6px; background:var(--ord-panel); color:var(--ord-muted); }
+.imap-bridge-tabs { display:flex; flex:none; gap:22px; border-bottom:1px solid var(--ord-line); margin-top:10px; }
+.imap-bridge-tabs > button { display:flex; align-items:center; gap:6px; padding:13px 0 11px; border:0; border-bottom:2px solid transparent; background:none; color:var(--ord-muted); font-size:13px; font-weight:550; cursor:pointer; }
+.imap-bridge-tabs > button[aria-selected=true] { color:var(--ord-accent); border-bottom-color:var(--ord-accent); }
+.imap-bridge-tabs > button > span { padding:1px 5px; border-radius:5px; font-size:11px; color:var(--ord-accent); background:var(--ord-selection); }
+.imap-bridge-modal .imap-bridge-panel { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; padding:16px 4px 0 0; }
+.imap-bridge-panel[hidden] { display:none; }
+.imap-bridge-section-heading { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:14px; }
+.imap-bridge-section-heading h3 { font-size:14px; font-weight:650; }
+.imap-bridge-section-heading > span { font-size:12px; color:var(--ord-muted); }
+.imap-bridge-fields { display:grid; grid-template-columns:minmax(0,1fr) 150px; gap:14px; }
+.imap-bridge-full { grid-column:1/-1; }
+.imap-bridge-field { display:grid; gap:6px; min-width:0; }
+.imap-bridge-field > span,.imap-bridge-field > label { font-size:12px; color:var(--ord-muted); }
+.imap-bridge-value { display:flex; align-items:center; gap:7px; padding:5px 9px 5px 12px; min-height:43px; border:1px solid var(--ord-line); background:var(--ord-raised); border-radius:8px; font-size:13px; }
+.imap-bridge-value > strong { flex:1; min-width:0; overflow-wrap:anywhere; font-weight:500; user-select:text; }
+.imap-bridge-value > small { font-size:11px; color:var(--ord-muted); white-space:nowrap; }
+.imap-bridge-value .ord-icon-button { flex:none; border:0; background:none; width:27px; height:27px; color:var(--ord-muted); }
+.imap-bridge-value .ord-icon-button:hover { color:var(--ord-accent); background:var(--ord-selection); }
+.imap-bridge-value input { border:0; padding:0; min-width:0; width:100%; color:inherit; background:transparent; font:inherit; }
+.imap-bridge-meta { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:16px; font-size:12px; color:var(--ord-muted); }
+.imap-bridge-meta strong { margin-left:5px; font-weight:550; color:var(--ord-text); }
+.imap-bridge-help { display:flex; align-items:flex-start; gap:7px; margin-top:15px; font-size:12px; line-height:1.5; color:var(--ord-muted); }
+.imap-bridge-help > svg { flex:none; margin-top:2px; }
+.imap-bridge-modal .ord-dialog-footer { align-items:center; flex-wrap:nowrap; padding:15px 24px; background:var(--ord-raised); }
+.imap-bridge-footer-note { flex:1; min-width:0; display:flex; align-items:center; gap:7px; color:var(--ord-muted); font-size:11px; }
+.imap-bridge-footer-note > svg { flex:none; }
+.imap-bridge-power { flex:none; white-space:nowrap; }
+.imap-bridge-power:not(.ord-primary) { color:var(--ord-error); }
+.imap-bridge-auto { display:flex; align-items:flex-start; gap:7px; margin:-3px 0 12px; font-size:12px; color:light-dark(#167555,#63dcb5); }
+.imap-bridge-auto > svg { flex:none; margin-top:2px; }
+.imap-bridge-search { display:flex; align-items:center; gap:8px; padding:9px 11px; border:1px solid var(--ord-line); border-radius:8px; background:var(--ord-raised); color:var(--ord-muted); }
+.imap-bridge-search > input { width:100%; min-width:0; border:0; background:transparent; color:var(--ord-text); font-size:13px; }
+.imap-bridge-picker-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:11px 0 5px; font-size:12px; color:var(--ord-muted); }
+.imap-bridge-inboxes > label { display:flex; align-items:center; gap:10px; padding:9px 0; border-bottom:1px solid var(--ord-line); cursor:pointer; }
+.imap-bridge-inboxes input { width:15px; height:15px; flex:none; accent-color:var(--ord-accent); }
+.imap-bridge-inboxes > label > span { flex:1; min-width:0; }
+.imap-bridge-inboxes strong { display:block; font-size:12px; font-weight:550; overflow-wrap:anywhere; }
+.imap-bridge-inboxes small { font-size:11px; color:var(--ord-muted); }
+.imap-bridge-inboxes .imap-bridge-connected { flex:none; color:light-dark(#167555,#63dcb5); }
+.imap-bridge-option { display:flex; align-items:center; justify-content:space-between; gap:18px; padding:18px 0; border-bottom:1px solid var(--ord-line); }
+.imap-bridge-option strong,.imap-bridge-readonly strong { font-size:13px; font-weight:600; }
+.imap-bridge-option p,.imap-bridge-readonly p { margin-top:3px; color:var(--ord-muted); font-size:12px; line-height:1.5; }
+.imap-bridge-option > .ord-button { flex:none; }
+.imap-bridge-option input[role=switch] { appearance:none; position:relative; width:35px; height:21px; flex:none; border:0; border-radius:14px; background:var(--ord-line); cursor:pointer; }
+.imap-bridge-option input[role=switch]:before { content:""; position:absolute; top:3px; left:3px; width:15px; height:15px; border-radius:50%; background:var(--ord-panel); }
+.imap-bridge-option input[role=switch]:checked { background:var(--ord-accent); }
+.imap-bridge-option input[role=switch]:checked:before { transform:translateX(14px); }
+.imap-bridge-option input[role=switch]:disabled { opacity:.5; cursor:default; }
+.imap-bridge-readonly { display:flex; align-items:flex-start; gap:10px; padding-top:23px; }
+.imap-bridge-readonly > svg { color:var(--ord-accent); flex:none; margin-top:2px; }
+.imap-bridge-modal .imap-bridge-feedback { flex:none; margin-top:8px; font-size:12px; color:var(--ord-accent); }
+.imap-bridge-modal .imap-bridge-feedback[role=alert] { color:var(--ord-error); }
+@media(max-width:520px) {
+  .imap-bridge-modal .ord-dialog-heading { padding:16px; }
+  .imap-bridge-modal .ord-dialog-body { padding:14px 16px 12px; }
+  .imap-bridge-modal .ord-dialog-footer { padding:12px 16px; }
+  .imap-bridge-fields { grid-template-columns:minmax(0,1fr) 115px; gap:12px; }
+  .imap-bridge-tabs { gap:16px; }
+  .imap-bridge-tabs > button { font-size:12px; }
+  .imap-bridge-connected { display:none; }
+}

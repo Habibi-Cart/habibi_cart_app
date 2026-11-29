@@ -1,0 +1,117 @@
+.proxy-workspace {
+  --proxy-bg: #f4f2fa; --proxy-panel: #fff; --proxy-raised: #f7f4fc; --proxy-line: #ded7ec;
+  --proxy-text: #211b36; --proxy-muted: #655e77; --proxy-accent: #6d28d9; --proxy-selected: #f0e7ff;
+  --proxy-danger: #ad2349; --proxy-warning: #875511;
+  display: flex; flex: 1; flex-direction: column; gap: 11px; min-width: 0; min-height: 0;
+  padding: 16px clamp(12px, 1.5vw, 24px); overflow: auto; container-type: inline-size;
+  background: var(--proxy-bg); color: var(--proxy-text); font: 13px/1.4 var(--font-sans);
+}
+.dark .proxy-workspace {
+  --proxy-bg: #090c1c; --proxy-panel: #11152a; --proxy-raised: #171b34; --proxy-line: #303152;
+  --proxy-text: #f3effb; --proxy-muted: #b2abc6; --proxy-accent: #c29aff; --proxy-selected: #2b2047;
+  --proxy-danger: #ff9bb3; --proxy-warning: #f3ca8a;
+}
+.proxy-header, .proxy-list-heading, .proxy-toolbar, .proxy-group-heading, .proxy-banner-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.proxy-header { flex-wrap: wrap; flex-shrink: 0; }
+.proxy-header h1 { display: flex; align-items: center; gap: 9px; font-size: 25px; line-height: 1.18; font-weight: 700; }
+.proxy-header h1 svg { color: var(--proxy-accent); }
+.proxy-header p { margin-top: 4px; color: var(--proxy-muted); }
+.proxy-actions, .proxy-form-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.proxy-button, .proxy-icon-button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px;
+  padding: 5px 10px; border: 1px solid var(--proxy-line); border-radius: 8px;
+  background: var(--proxy-panel); color: var(--proxy-text); font: inherit; font-weight: 600; white-space: nowrap;
+}
+.proxy-icon-button { width: 30px; min-height: 29px; padding: 4px; border-color: transparent; background: transparent; }
+.proxy-workspace :is(button, input, select, textarea):disabled { opacity: .55; cursor: default; }
+.proxy-button:hover:not(:disabled), .proxy-icon-button:hover:not(:disabled) { background: var(--proxy-raised); border-color: var(--proxy-line); }
+.proxy-primary, .proxy-primary:hover:not(:disabled) { background: #691ed1; color: #fff; border-color: #8948e2; }
+.proxy-primary:hover:not(:disabled) { background: #762de1; }
+.proxy-danger, .proxy-error { color: var(--proxy-danger); }
+.proxy-muted { color: var(--proxy-muted); font-size: 12px; }
+.proxy-layout { display: grid; grid-template-columns: clamp(153px, 21%, 220px) minmax(0, 1fr); flex: 1; min-height: 262px; gap: 12px; }
+.proxy-panel {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
+  border: 1px solid var(--proxy-line); border-radius: 12px; background: var(--proxy-panel);
+}
+.proxy-group-heading, .proxy-list-heading { padding: 11px 12px; border-bottom: 1px solid var(--proxy-line); }
+.proxy-group-heading h2 { font-size: 13px; font-weight: 700; }
+.proxy-group-heading > span, .proxy-group small {
+  padding: 1px 7px; border-radius: 10px; background: var(--proxy-raised); color: var(--proxy-muted);
+  font-size: 11px; font-variant-numeric: tabular-nums;
+}
+.proxy-group-list { flex: 1; min-height: 0; padding: 5px; overflow: auto; }
+.proxy-group {
+  display: flex; align-items: center; gap: 7px; width: 100%; min-height: 35px; padding: 5px 7px; text-align: left;
+  border: 1px solid transparent; border-radius: 8px; font-size: 12px; font-weight: 550;
+}
+.proxy-group svg { flex: none; color: var(--proxy-muted); }
+.proxy-group > span, .proxy-list-heading h2, .proxy-group-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proxy-group > span { flex: 1; min-width: 0; }
+.proxy-group:hover:not(:disabled) { background: var(--proxy-raised); }
+.proxy-group[aria-pressed=true] { color: var(--proxy-accent); border-color: var(--proxy-line); background: var(--proxy-selected); font-weight: 650; }
+.proxy-group[aria-pressed=true] svg, .proxy-group[aria-pressed=true] small { color: var(--proxy-accent); }
+.proxy-group-footer { padding: 8px; border-top: 1px solid var(--proxy-line); }
+.proxy-group-footer button { width: 100%; }
+.proxy-list-heading { flex-wrap: wrap; }
+.proxy-list-heading > div:first-child { min-width: 0; }
+.proxy-list-heading h2 { font-size: 16px; font-weight: 700; }
+.proxy-list-heading p { margin-top: 2px; color: var(--proxy-muted); font-size: 12px; }
+.proxy-toolbar { flex-wrap: wrap; padding: 8px 12px; }
+.proxy-field {
+  width: 100%; min-height: 34px; min-width: 0; padding: 5px 8px; border: 1px solid var(--proxy-line);
+  border-radius: 8px; background: var(--proxy-panel); color: var(--proxy-text); font: inherit;
+}
+.proxy-field::placeholder { color: var(--proxy-muted); }
+.proxy-search { display: flex; align-items: center; position: relative; width: min(290px, 100%); }
+.proxy-search svg { position: absolute; left: 9px; color: var(--proxy-muted); pointer-events: none; }
+.proxy-search input { padding-left: 31px; }
+.proxy-selection {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 7px 12px;
+  border-top: 1px solid var(--proxy-line); background: var(--proxy-raised); font-size: 12px;
+}
+.proxy-selection > strong { margin-right: 4px; color: var(--proxy-accent); }
+.proxy-destination { width: min(175px, 100%); }
+.proxy-selection-note { flex-basis: 100%; color: var(--proxy-warning); }
+.proxy-table-scroll { flex: 1; min-height: 0; overflow: auto; border-top: 1px solid var(--proxy-line); }
+.proxy-table { width: 100%; min-width: 410px; table-layout: fixed; font-size: 12px; }
+.proxy-table :is(th, td) { padding: 7px 8px; border-bottom: 1px solid var(--proxy-line); text-align: left; }
+.proxy-table th { position: sticky; top: 0; z-index: 1; background: var(--proxy-raised); color: var(--proxy-muted); font-weight: 650; }
+.proxy-table .proxy-col-select { width: 34px; }
+.proxy-table .proxy-col-group { width: 20%; }
+.proxy-table .proxy-col-auth { width: 66px; }
+.proxy-table .proxy-col-count { width: 69px; text-align: center; font-variant-numeric: tabular-nums; }
+.proxy-table .proxy-col-action { width: 47px; }
+.proxy-table input[type=checkbox] { width: 14px; height: 14px; vertical-align: middle; accent-color: #7639d8; }
+.proxy-table tbody tr:hover { background: var(--proxy-raised); }
+.proxy-table tr[data-selected=true] { background: var(--proxy-selected); }
+.proxy-endpoint { display: block; font: 600 12px/1.5 var(--font-mono); overflow-wrap: anywhere; }
+.proxy-server-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 2px; color: var(--proxy-muted); }
+.proxy-group-name { display: block; color: var(--proxy-muted); }
+.proxy-badge { display: inline-block; border-radius: 6px; padding: 1px 6px; background: var(--proxy-raised); color: var(--proxy-accent); font-size: 11px; font-weight: 650; white-space: nowrap; }
+.proxy-running { background: color-mix(in srgb, var(--proxy-warning) 14%, var(--proxy-panel)); color: var(--proxy-warning); }
+.proxy-empty { display: grid; justify-items: center; gap: 6px; padding: 36px 12px; text-align: center; color: var(--proxy-muted); }
+.proxy-empty svg { color: var(--proxy-accent); }
+.proxy-empty h3 { color: var(--proxy-text); font-weight: 650; }
+.proxy-banner {
+  flex: none; padding: 6px 10px; border: 1px solid var(--proxy-line); border-radius: 9px;
+  background: var(--proxy-panel); font-size: 12px; overflow-wrap: anywhere;
+}
+.proxy-banner-head p { font-weight: 600; }
+.proxy-workspace dialog { background: var(--proxy-panel); color: var(--proxy-text); border-color: var(--proxy-line); }
+.proxy-form { display: grid; gap: 10px; }
+.proxy-label { display: grid; gap: 4px; font-weight: 600; }
+.proxy-import-text { resize: vertical; font-family: var(--font-mono); }
+.proxy-review-list {
+  max-height: 112px; overflow: auto; padding: 6px 8px; border-radius: 7px;
+  background: var(--proxy-raised); font-size: 12px; overflow-wrap: anywhere;
+}
+.proxy-review-list li + li { margin-top: 4px; }
+.proxy-form-actions { justify-content: flex-end; margin-top: 3px; }
+@container (max-width: 620px) {
+  .proxy-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(270px, 1fr); }
+  .proxy-group-list { display: flex; max-height: 64px; }
+  .proxy-group { flex: 0 0 auto; width: auto; max-width: 180px; }
+}

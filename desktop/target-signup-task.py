@@ -1,0 +1,1328 @@
+#!/usr/bin/env python3
+"""
+Target.com account creation worker using invisible_playwright / playwright.
+Follows the recorded Target signup + Target Circle + warmup flow, with real-desktop
+hidden window parking, Show Browser support, and automatic Outlook verification code retrieval.
+"""
+
+import argparse
+import ctypes
+from ctypes import wintypes
+from datetime import datetime, timedelta, timezone
+from email import message_from_bytes
+from email.header import decode_header, make_header
+from email.utils import parsedate_to_datetime
+import imaplib
+import json
+import os
+from pathlib import Path
+import random
+import re
+import sys
+import threading
+import time
+import urllib.request
+
+try:
+    from invisible_playwright import InvisiblePlaywright
+    HAS_INVISIBLE = True
+except Exception:
+    HAS_INVISIBLE = False
+    InvisiblePlaywright = None
+
+try:
+    from playwright.sync_api import sync_playwright
+except Exception:
+    sync_playwright = None
+
+
+WARMUP_SEARCH_TERMS = (
+    "paper towels",
+    "dish soap",
+    "laundry detergent",
+    "coffee maker",
+    "trash bags",
+    "storage bins",
+    "microfiber cloths",
+    "bath towels",
+    "hand soap",
+    "sponges",
+    "floor mop",
+    "water bottle",
+)
+
+CAPTCHA_IFRAME_RE = re.compile(
+    r"arkose|funcaptcha|captcha|challenge|px-captcha|perimeterx|datadome", re.IGNORECASE
+)
+VERIFICATION_CODE_RE = re.compile(r"\b(\d{6})\b")
+
+BROWSER_EXTRA_PREFS = {
+    "browser.shell.checkDefaultBrowser": False,
+    "browser.shell.didSkipDefaultBrowserCheckOnFirstRun": True,
+    "browser.shell.defaultBrowserCheckCount": 1,
+    "browser.shell.setDefaultBrowserUserChoice": False,
+    "browser.shell.shortcutFavicons": False,
+    "browser.aboutwelcome.enabled": False,
+    "trailhead.firstrun.didSeeAboutWelcome": True,
+    "browser.taskbarTabs.enabled": False,
+    "browser.taskbar.lists.enabled": False,
+    "browser.taskbar.previews.enable": False,
+    "browser.uitour.enabled": False,
+    "browser.laterrun.enabled": False,
+    "browser.startup.homepage_override.mstone": "ignore",
+    "startup.homepage_welcome_url": "",
+    "startup.homepage_override_url": "",
+    "browser.messaging-system.whatsNewPanel.enabled": False,
+    "messaging-system.rsexperimentloader.enabled": False,
+    "browser.newtabpage.activity-stream.feeds.asrouterfeed": False,
+    "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons": False,
+    "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features": False,
+    "browser.newtabpage.activity-stream.asrouter.providers.cfr": "{}",
+    "browser.newtabpage.activity-stream.asrouter.providers.message-groups": "{}",
+    "browser.newtabpage.activity-stream.asrouter.providers.messaging-experiments": "{}",
+    "browser.newtabpage.activity-stream.asrouter.providers.onboarding": "{}",
+    "browser.profiles.enabled": False,
+    "alerts.useSystemBackend": False,
+    "signon.rememberSignons": False,
+    "signon.autofillForms": False,
+    "signon.generation.enabled": False,
+    "signon.management.page.breach-alerts.enabled": False,
+    "signon.firefoxRelay.feature": "disabled",
+    "extensions.formautofill.creditCards.enabled": False,
+    "extensions.formautofill.addresses.enabled": False,
+    "intl.accept_languages": "en-US, en",
+    "intl.locale.requested": "en-US",
+    "javascript.use_us_english_locale": True,
+}
+
+
+def report_status(stage: str, message: str):
+    print(f"STATUS: {stage} {message}", flush=True)
+
+
+class BrowserWindowController:
+    """Parks headed Firefox off-screen & off-taskbar on Windows while hidden, with instant Show Browser reveal."""
+
+    def __init__(self, hide_initially: bool, show_signal_path: str | None = None):
+        self.is_hidden = bool(hide_initially)
+        self.show_signal_path = show_signal_path
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._managed_hwnds: set[int] = set()
+        self._lock = threading.Lock()
+        self._root_pid = os.getpid()
+
+    def start(self):
+        if sys.platform != "win32":
+            return
+        self._thread = threading.Thread(target=self._watch_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+
+    def reveal(self):
+        with self._lock:
+            was_hidden = self.is_hidden
+            self.is_hidden = False
+            hwnds = list(self._managed_hwnds)
+        if sys.platform == "win32":
+            if not hwnds:
+                hwnds = self._find_child_windows()
+            for hwnd in hwnds:
+                self._show_hwnd(hwnd)
+        if was_hidden:
+            report_status("browser_shown", "Browser window opened on screen.")
+
+    def _descendant_pids(self) -> set[int]:
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snap == -1:
+            return set()
+        children_by_parent: dict[int, list[int]] = {}
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                children_by_parent.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
+
+        result: set[int] = set()
+        stack = [self._root_pid]
+        while stack:
+            pid = stack.pop()
+            for child in children_by_parent.get(pid, ()):
+                if child not in result:
+                    result.add(child)
+                    stack.append(child)
+        return result
+
+    def _find_child_windows(self) -> list[int]:
+        user32 = ctypes.windll.user32
+        pids = self._descendant_pids()
+        if not pids:
+            return []
+        found: list[int] = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def enum_cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value not in pids:
+                return True
+            rect = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                if (rect.right - rect.left) >= 200 and (rect.bottom - rect.top) >= 150:
+                    found.append(hwnd)
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
+        return found
+
+    def _hide_hwnd(self, hwnd: int):
+        user32 = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_APPWINDOW = 0x00040000
+        SWP_NOSIZE = 0x0001
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        SWP_FRAMECHANGED = 0x0020
+
+        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        new_style = (ex_style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+        if new_style != ex_style:
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        if rect.left > -10000 or rect.top > -10000:
+            user32.SetWindowPos(
+                hwnd, 0, -16000, -16000, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+
+    def _show_hwnd(self, hwnd: int):
+        user32 = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_APPWINDOW = 0x00040000
+        SW_RESTORE = 9
+        SWP_NOSIZE = 0x0001
+        SWP_SHOWWINDOW = 0x0040
+        SWP_FRAMECHANGED = 0x0020
+
+        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        new_style = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+        if new_style != ex_style:
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.SetWindowPos(
+            hwnd, 0, 100, 80, 0, 0,
+            SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        )
+        user32.SetForegroundWindow(hwnd)
+
+    def _watch_loop(self):
+        while not self._stop_event.is_set():
+            try:
+                if self.is_hidden and self.show_signal_path and Path(self.show_signal_path).exists():
+                    self.reveal()
+                if self.is_hidden:
+                    hwnds = self._find_child_windows()
+                    with self._lock:
+                        for hwnd in hwnds:
+                            self._managed_hwnds.add(hwnd)
+                        should_hide = self.is_hidden
+                    if should_hide:
+                        for hwnd in hwnds:
+                            self._hide_hwnd(hwnd)
+            except Exception:
+                pass
+            self._stop_event.wait(0.08 if self.is_hidden else 0.35)
+
+
+def parse_proxy(proxy_string: str):
+    if not proxy_string:
+        return None
+    clean = re.sub(r"^[a-z0-9]+://", "", proxy_string.strip(), flags=re.I)
+    parts = clean.split(":")
+    if len(parts) < 2:
+        return None
+    host, port = parts[0], parts[1]
+    if len(parts) >= 4:
+        return {
+            "server": f"http://{host}:{port}",
+            "username": parts[2],
+            "password": parts[3],
+        }
+    return {"server": f"http://{host}:{port}"}
+
+
+def human_move_and_click(page, locator):
+    """Move to the element, add hesitation, and click.
+    Simulates a human moving the mouse, pausing, maybe jittering, then clicking.
+    """
+    locator.scroll_into_view_if_needed()
+    try:
+        box = locator.bounding_box()
+    except Exception:
+        box = None
+    if box:
+        x_center = box["x"] + box["width"] / 2
+        y_center = box["y"] + box["height"] / 2
+        # Move to target with a smooth trajectory
+        page.mouse.move(x_center, y_center, steps=random.randint(10, 20))
+        # Pause to simulate thinking
+        time.sleep(random.uniform(0.3, 0.8))
+        # Small jitter away and back
+        jitter_x = x_center + random.uniform(-5, 5)
+        jitter_y = y_center + random.uniform(-5, 5)
+        page.mouse.move(jitter_x, jitter_y, steps=2)
+        time.sleep(random.uniform(0.15, 0.4))
+        page.mouse.move(x_center, y_center, steps=2)
+        time.sleep(random.uniform(0.1, 0.3))
+    # Finally click
+    locator.click()
+
+
+
+def human_type(element, text, page=None):
+    target_page = page or element.page
+    human_move_and_click(target_page, element)
+    time.sleep(random.uniform(0.12, 0.28))
+    try:
+        has_focus = element.evaluate("node => node === node.ownerDocument.activeElement")
+    except Exception:
+        has_focus = False
+    if not has_focus:
+        element.focus()
+
+    for i, char in enumerate(text):
+        target_page.keyboard.type(char)
+        delay = random.uniform(0.03, 0.13)
+        if char in (" ", ".", "@", "-") or (i > 0 and random.random() < 0.08):
+            delay += random.uniform(0.05, 0.16)
+        # occasional think time
+        if random.random() < 0.07:
+            delay += random.uniform(0.5, 1.2)
+        time.sleep(delay)
+
+
+def type_and_verify(page, locator, value, field_name):
+    human_type(locator, value, page=page)
+    try:
+        actual_value = locator.input_value()
+        if actual_value != value:
+            locator.fill(value)
+            actual_value = locator.input_value()
+        if actual_value != value:
+            raise RuntimeError(f"{field_name} verification failed: expected {len(value)} chars, got {len(actual_value)}")
+    except Exception:
+        locator.fill(value)
+
+
+def human_scroll(page, min_depth=0.2, max_depth=0.55):
+    """A more human‑like scroll pattern.
+    Scrolls down by a random amount, pauses for a realistic "read" interval,
+    occasionally scrolls back a tiny bit, and repeats a few times.
+    """
+    try:
+        total_height = int(page.evaluate("document.body.scrollHeight || 1400"))
+        # Perform a handful of scroll segments (2‑4)
+        segments = random.randint(2, 4)
+        for _ in range(segments):
+            # Scroll down a random chunk
+            scroll_amount = random.randint(80, 250)
+            page.mouse.wheel(0, scroll_amount)
+            time.sleep(random.uniform(1.5, 4.5))
+            # Occasionally scroll a tiny bit back up to simulate rereading
+            if random.random() < 0.3:
+                page.mouse.wheel(0, -random.randint(20, 60))
+                time.sleep(random.uniform(0.5, 1.5))
+        # Final pause before next action
+        time.sleep(random.uniform(2.0, 5.0))
+    except Exception:
+        pass
+
+
+def is_target_captcha_present(page) -> bool:
+    """
+    Return True if the Target 'Quick verification' or 'Press & hold' CAPTCHA challenge is currently active.
+    Strictly checks for the actual challenge button or visible modal heading/text to prevent false positives
+    from background PerimeterX tracking pixels or hidden wrappers.
+    """
+    try:
+        if page.is_closed():
+            return False
+
+        # 1. Direct check: can we find the "Press & hold" button?
+        if find_target_captcha_target(page) is not None:
+            return True
+
+        # 2. Check visible challenge modal text: "Quick verification" or "Press & hold to confirm"
+        modal = page.locator('text=Quick verification, text="Press & hold to confirm", text="confirm you\'re a human"').filter(visible=True)
+        if modal.count() > 0:
+            box = modal.first.bounding_box()
+            if box and box["width"] > 50 and box["height"] > 15:
+                return True
+
+        # 3. Check JS evaluate for visible challenge modal or active #px-captcha with visible content
+        active = page.evaluate("""() => {
+            // Check if #px-captcha has visible button or text inside it
+            const px = document.querySelector('#px-captcha');
+            if (px && px.offsetParent !== null) {
+                const text = (px.innerText || '').toLowerCase();
+                if (text.includes('press & hold') || text.includes('quick verification')) {
+                    const r = px.getBoundingClientRect();
+                    if (r.width > 50 && r.height > 30) return true;
+                }
+            }
+            // Check if any visible heading or modal says "Quick verification"
+            const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, div, p, span'));
+            for (const h of headings) {
+                if (h.offsetParent === null) continue;
+                const t = (h.innerText || '').trim();
+                if (t === 'Quick verification' || t.includes("confirm you're a human") || t.includes("confirm you are a human")) {
+                    const r = h.getBoundingClientRect();
+                    if (r.width > 50 && r.height > 15) return true;
+                }
+            }
+            return false;
+        }""")
+        if active:
+            return True
+
+    except Exception:
+        pass
+    return False
+
+
+def find_target_captcha_target(page) -> dict | None:
+    """
+    Locates the exact screen coordinates of the 'Press & hold' button.
+    Searches directly for the button element first using Playwright role search,
+    text match, recursive shadow root inspection, and frame search.
+    """
+    try:
+        if page.is_closed():
+            return None
+
+        # 1. Playwright role locator: targets the button element specifically (pierces open shadow roots)
+        role_btn = page.get_by_role("button", name=re.compile(r"press\s*(?:&|and)\s*hold", re.I)).filter(visible=True)
+        if role_btn.count() > 0:
+            box = role_btn.first.bounding_box()
+            if box and box["width"] > 20 and box["height"] > 15 and box["width"] < 600:
+                return {
+                    "x": box["x"] + box["width"] / 2,
+                    "y": box["y"] + box["height"] / 2,
+                    "width": box["width"],
+                    "height": box["height"],
+                    "target_type": "playwright_role_button",
+                }
+
+        # 2. General locator matching button or role=button with text "Press & hold"
+        btn_loc = page.locator('button, [role="button"], a').filter(
+            has_text=re.compile(r"^\s*press\s*(?:&|and)\s*hold\s*$", re.I)
+        ).filter(visible=True)
+        if btn_loc.count() > 0:
+            box = btn_loc.first.bounding_box()
+            if box and box["width"] > 20 and box["height"] > 15 and box["width"] < 600:
+                return {
+                    "x": box["x"] + box["width"] / 2,
+                    "y": box["y"] + box["height"] / 2,
+                    "width": box["width"],
+                    "height": box["height"],
+                    "target_type": "playwright_text_button",
+                }
+
+        # 3. Partial text match on button/role="button" (excluding the instruction paragraph)
+        btn_partial = page.locator('button, [role="button"]').filter(
+            has_text=re.compile(r"press\s*(?:&|and)\s*hold", re.I)
+        ).filter(visible=True)
+        if btn_partial.count() > 0:
+            box = btn_partial.first.bounding_box()
+            if box and box["width"] > 20 and box["height"] > 15 and box["width"] < 600:
+                return {
+                    "x": box["x"] + box["width"] / 2,
+                    "y": box["y"] + box["height"] / 2,
+                    "width": box["width"],
+                    "height": box["height"],
+                    "target_type": "playwright_partial_button",
+                }
+
+        # 4. In-page JavaScript evaluate: recursively traverses all shadow roots to find the exact button
+        res = page.evaluate("""() => {
+            function findButton(root) {
+                if (!root) return null;
+
+                const candidates = Array.from(root.querySelectorAll(
+                    'button, [role="button"], [aria-label*="hold" i], [aria-label*="press" i], div, a, span'
+                ));
+
+                // First pass: element is a semantic button or role=button containing "press & hold"
+                for (const el of candidates) {
+                    if (el.offsetParent === null && !el.getClientRects().length) continue;
+                    const isBtn = el.tagName === 'BUTTON' || el.getAttribute('role') === 'button' || (el.className && typeof el.className === 'string' && el.className.includes('btn'));
+                    const txt = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).trim().toLowerCase();
+                    if (isBtn && (txt.includes('press & hold') || txt.includes('press and hold'))) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 20 && r.height > 15 && r.width < 500) {
+                            return {
+                                x: r.left + r.width / 2,
+                                y: r.top + r.height / 2,
+                                width: r.width,
+                                height: r.height,
+                                target_type: 'js_button_exact'
+                            };
+                        }
+                    }
+                }
+
+                // Second pass: any element whose text is strictly "press & hold" or "press and hold"
+                for (const el of candidates) {
+                    if (el.offsetParent === null && !el.getClientRects().length) continue;
+                    const direct = (el.innerText || '').trim().toLowerCase();
+                    if (direct === 'press & hold' || direct === 'press and hold') {
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 20 && r.height > 15 && r.width < 500) {
+                            return {
+                                x: r.left + r.width / 2,
+                                y: r.top + r.height / 2,
+                                width: r.width,
+                                height: r.height,
+                                target_type: 'js_text_exact'
+                            };
+                        }
+                    }
+                }
+
+                // Recurse into all shadow roots
+                const all = Array.from(root.querySelectorAll('*'));
+                for (const node of all) {
+                    if (node.shadowRoot) {
+                        const sub = findButton(node.shadowRoot);
+                        if (sub) return sub;
+                    }
+                }
+                return null;
+            }
+
+            return findButton(document);
+        }""")
+        if res and res.get("x") is not None and res.get("y") is not None:
+            return res
+
+        # 5. Check frames (if challenge is inside an iframe)
+        for frame in page.frames:
+            try:
+                fb = frame.get_by_role("button", name=re.compile(r"press\s*(?:&|and)\s*hold", re.I)).filter(visible=True)
+                if fb.count() > 0:
+                    box = fb.first.bounding_box()
+                    if box and box["width"] > 20 and box["height"] > 15 and box["width"] < 600:
+                        return {
+                            "x": box["x"] + box["width"] / 2,
+                            "y": box["y"] + box["height"] / 2,
+                            "width": box["width"],
+                            "height": box["height"],
+                            "target_type": "frame_button",
+                        }
+                f_res = frame.evaluate("""() => {
+                    const btn = Array.from(document.querySelectorAll('button, [role="button"], a')).find(b => {
+                        const t = (b.innerText || '').trim().toLowerCase();
+                        return t.includes('press & hold') || t.includes('press and hold');
+                    });
+                    if (btn) {
+                        const r = btn.getBoundingClientRect();
+                        return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
+                    }
+                    return null;
+                }""")
+                if f_res:
+                    frame_el = frame.frame_element()
+                    if frame_el:
+                        fb_box = frame_el.bounding_box()
+                        if fb_box:
+                            return {
+                                "x": fb_box["x"] + f_res["x"],
+                                "y": fb_box["y"] + f_res["y"],
+                                "width": f_res["width"],
+                                "height": f_res["height"],
+                                "target_type": "frame_js_button",
+                            }
+            except Exception:
+                pass
+
+        # 6. Fallback inside #px-captcha container (find any button inside it)
+        px_locator = page.locator('#px-captcha').filter(visible=True)
+        if px_locator.count() > 0:
+            box = px_locator.first.bounding_box()
+            if box and box["width"] > 20 and box["height"] > 20:
+                inner_btn = px_locator.first.locator('button, [role="button"]').filter(visible=True)
+                if inner_btn.count() > 0:
+                    ib = inner_btn.first.bounding_box()
+                    if ib and ib["width"] > 15:
+                        return {
+                            "x": ib["x"] + ib["width"] / 2,
+                            "y": ib["y"] + ib["height"] / 2,
+                            "width": ib["width"],
+                            "height": ib["height"],
+                            "target_type": "px_inner_btn",
+                        }
+                return {
+                    "x": box["x"] + box["width"] / 2,
+                    "y": box["y"] + box["height"] / 2,
+                    "width": box["width"],
+                    "height": box["height"],
+                    "target_type": "px_center",
+                }
+
+    except Exception:
+        pass
+    return None
+
+
+def find_target_captcha_box(page):
+    """Backwards-compatible helper returning bounding box info."""
+    target = find_target_captcha_target(page)
+    if target:
+        return {
+            "x": target["x"] - target.get("width", 50) / 2,
+            "y": target["y"] - target.get("height", 50) / 2,
+            "width": target.get("width", 50),
+            "height": target.get("height", 50),
+            "target_x": target["x"],
+            "target_y": target["y"],
+        }
+    return None
+
+
+def handle_target_captcha_if_present(page, window_ctrl=None, stage_label="CAPTCHA"):
+    if page.is_closed():
+        raise RuntimeError("Browser window was closed.")
+
+    if not is_target_captcha_present(page):
+        return False
+
+    report_status("captcha_detected", f"{stage_label}: Press-and-hold CAPTCHA detected. Attempting automated solve...")
+    press_attempts = 0
+    while press_attempts < 4:
+        if page.is_closed():
+            raise RuntimeError("Browser window was closed during CAPTCHA.")
+
+        if not is_target_captcha_present(page):
+            report_status("captcha_cleared", f"{stage_label}: CAPTCHA cleared.")
+            return True
+
+        target = find_target_captcha_target(page)
+        if not target:
+            time.sleep(1.0)
+            if not is_target_captcha_present(page):
+                report_status("captcha_cleared", f"{stage_label}: CAPTCHA cleared.")
+                return True
+            target = find_target_captcha_target(page)
+
+        if not target:
+            report_status("captcha_retry", f"{stage_label}: CAPTCHA present, resolving target coordinates...")
+            time.sleep(1.5)
+            press_attempts += 1
+            continue
+
+        attempt_num = press_attempts + 1
+        target_x = target["x"]
+        target_y = target["y"]
+        hold_seconds = random.uniform(10.5, 14.5)
+        report_status(
+            "captcha_hold",
+            f"{stage_label}: Press-and-hold attempt {attempt_num}/4 ({hold_seconds:.1f}s) targeting button at ({int(target_x)}, {int(target_y)})...",
+        )
+
+        try:
+            # Move cursor smoothly to the button with multi-step trajectory
+            page.mouse.move(target_x, target_y, steps=random.randint(20, 30))
+            time.sleep(random.uniform(0.25, 0.45))
+
+            # Press down
+            page.mouse.down()
+
+            # Natural human hand micro-jitter during hold
+            start_hold = time.monotonic()
+            while time.monotonic() - start_hold < hold_seconds:
+                if page.is_closed():
+                    raise RuntimeError("Browser window was closed during CAPTCHA hold.")
+                jitter_x = target_x + random.uniform(-1.5, 1.5)
+                jitter_y = target_y + random.uniform(-1.5, 1.5)
+                page.mouse.move(jitter_x, jitter_y)
+                time.sleep(random.uniform(0.18, 0.35))
+
+            # Release mouse
+            page.mouse.up()
+            press_attempts += 1
+            report_status("captcha_wait", f"{stage_label}: Hold released ({press_attempts}/4); checking if challenge cleared...")
+            time.sleep(random.uniform(3.5, 5.5))
+
+            if not is_target_captcha_present(page):
+                report_status("captcha_cleared", f"{stage_label}: CAPTCHA cleared successfully!")
+                return True
+
+        except Exception as exc:
+            if page.is_closed():
+                raise RuntimeError("Browser window was closed during CAPTCHA hold.")
+            report_status("captcha_retry", f"CAPTCHA interaction error ({type(exc).__name__}), retrying...")
+            press_attempts += 1
+            time.sleep(random.uniform(2.0, 3.5))
+
+    if page.is_closed():
+        raise RuntimeError("Browser window was closed.")
+
+    if not is_target_captcha_present(page):
+        report_status("captcha_cleared", f"{stage_label}: CAPTCHA cleared.")
+        return True
+
+    if window_ctrl is not None and window_ctrl.is_hidden:
+        report_status(
+            "captcha_manual",
+            "Target CAPTCHA still active — click 'Show Browser' to complete it, or rotating proxy in 35s...",
+        )
+        grace_deadline = time.monotonic() + 35
+        while time.monotonic() < grace_deadline:
+            if page.is_closed():
+                raise RuntimeError("Browser window was closed.")
+            if not is_target_captcha_present(page):
+                report_status("captcha_cleared", "CAPTCHA cleared.")
+                return True
+            if not window_ctrl.is_hidden:
+                break
+            page.wait_for_timeout(500)
+        if window_ctrl.is_hidden:
+            raise RuntimeError("Target CAPTCHA could not be solved while browser was hidden; rotating proxy to retry.")
+
+    if window_ctrl is not None and window_ctrl.is_hidden:
+        window_ctrl.reveal()
+
+    report_status("captcha_manual", f"{stage_label}: Target CAPTCHA still active — please complete it in the browser to continue...")
+    manual_deadline = time.monotonic() + 300
+    while time.monotonic() < manual_deadline:
+        if page.is_closed():
+            raise RuntimeError("Browser window was closed during CAPTCHA verification.")
+        if not is_target_captcha_present(page):
+            if page.is_closed():
+                raise RuntimeError("Browser window was closed during CAPTCHA verification.")
+            report_status("captcha_cleared", f"{stage_label}: Target CAPTCHA cleared manually. Resuming signup...")
+            time.sleep(1.5)
+            return True
+        page.wait_for_timeout(500)
+    raise RuntimeError("Target CAPTCHA manual verification timed out.")
+
+
+def fetch_code_from_graph_endpoint(otp_endpoint: dict | None, since_ms: int) -> str | None:
+    if not otp_endpoint or not otp_endpoint.get("url"):
+        return None
+    try:
+        url = f"{otp_endpoint['url']}?token={otp_endpoint['token']}&since={since_ms}"
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                code = (data or {}).get("code")
+                if code and re.fullmatch(r"\d{6}", str(code).strip()):
+                    return str(code).strip()
+    except Exception:
+        pass
+    return None
+
+
+def _extract_text_from_message(msg):
+    parts = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() in ("text/plain", "text/html"):
+                try:
+                    payload = part.get_payload(decode=True)
+                    if payload:
+                        parts.append(payload.decode(part.get_content_charset() or "utf-8", errors="replace"))
+                except Exception:
+                    pass
+    else:
+        try:
+            payload = msg.get_payload(decode=True)
+            if payload:
+                parts.append(payload.decode(msg.get_content_charset() or "utf-8", errors="replace"))
+        except Exception:
+            pass
+    return "\n".join(parts)
+
+
+def fetch_code_from_imap(imap_config, minutes_back=10) -> str | None:
+    if not imap_config or not imap_config.get("email") or not imap_config.get("password"):
+        return None
+    mail = None
+    try:
+        mail = imaplib.IMAP4_SSL(imap_config.get("server") or "imap.mail.me.com", int(imap_config.get("port") or 993))
+        mail.login(imap_config["email"], imap_config["password"])
+        mail.select("INBOX")
+        since = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
+        status, data = mail.search(None, f"(UNSEEN SINCE {since})")
+        msg_ids = data[0].split() if (status == "OK" and data and data[0]) else []
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes_back)
+        for msg_id in reversed(msg_ids):
+            status, msg_data = mail.fetch(msg_id, "(RFC822)")
+            if status != "OK" or not msg_data or not msg_data[0]:
+                continue
+            msg = message_from_bytes(msg_data[0][1])
+            date_hdr = msg.get("Date")
+            if date_hdr:
+                try:
+                    msg_dt = parsedate_to_datetime(date_hdr)
+                    if msg_dt.tzinfo is None:
+                        msg_dt = msg_dt.replace(tzinfo=timezone.utc)
+                    if msg_dt < cutoff:
+                        continue
+                except Exception:
+                    pass
+            sender = (str(make_header(decode_header(msg.get("From", "")))) or "").lower()
+            subject = (str(make_header(decode_header(msg.get("Subject", "")))) or "").lower()
+            if "target" not in sender and "target" not in subject:
+                continue
+            body = _extract_text_from_message(msg)
+            match = VERIFICATION_CODE_RE.search(body)
+            if match:
+                mail.store(msg_id, "+FLAGS", "\\Seen")
+                return match.group(1)
+    except Exception:
+        pass
+    finally:
+        if mail:
+            try:
+                mail.logout()
+            except Exception:
+                pass
+    return None
+
+
+def fetch_code_via_outlook_web_tab(context, email: str, password: str, timeout_sec: int = 75) -> str | None:
+    """Fallback when Outlook mailbox isn't Graph-connected: open outlook.live.com in a 2nd tab and read Target's code."""
+    if not email or not password:
+        return None
+    report_status("code_outlook_web", "Opening Outlook Web tab to check for Target verification code...")
+    mail_page = None
+    try:
+        mail_page = context.new_page()
+        mail_page.goto("https://outlook.live.com/mail/0/", wait_until="domcontentloaded", timeout=35000)
+        deadline = time.monotonic() + timeout_sec
+        entered_email = False
+        entered_password = False
+
+        while time.monotonic() < deadline:
+            url = (mail_page.url or "").lower()
+            # Handle login prompt if not already signed in
+            if "login.live.com" in url or "login.microsoftonline.com" in url:
+                if not entered_email:
+                    email_box = mail_page.locator('input[type="email"], input[name="loginfmt"]').filter(visible=True)
+                    if email_box.count() > 0:
+                        type_and_verify(mail_page, email_box.first, email, "Outlook email")
+                        next_btn = mail_page.locator('#idSIButton9, button[type="submit"]').filter(visible=True)
+                        if next_btn.count() > 0:
+                            human_move_and_click(mail_page, next_btn.first)
+                        entered_email = True
+                        time.sleep(1.5)
+                        continue
+                if not entered_password:
+                    pwd_box = mail_page.locator('input[type="password"], input[name="passwd"]').filter(visible=True)
+                    if pwd_box.count() > 0:
+                        type_and_verify(mail_page, pwd_box.first, password, "Outlook password")
+                        sign_btn = mail_page.locator('#idSIButton9, button[type="submit"]').filter(visible=True)
+                        if sign_btn.count() > 0:
+                            human_move_and_click(mail_page, sign_btn.first)
+                        entered_password = True
+                        time.sleep(2.0)
+                        continue
+                # KMSI Yes button
+                kmsi_btn = mail_page.locator('#acceptButton, input[value="Yes"], button:has-text("Yes")').filter(visible=True)
+                if kmsi_btn.count() > 0:
+                    human_move_and_click(mail_page, kmsi_btn.first)
+                    time.sleep(1.5)
+                    continue
+
+            if "outlook.live.com/mail" in url:
+                # Look for Target verification message row
+                target_row = mail_page.locator('[role="option"], [data-convid]').filter(
+                    has_text=re.compile(r"target", re.I)
+                ).filter(visible=True)
+                if target_row.count() > 0:
+                    try:
+                        human_move_and_click(mail_page, target_row.first)
+                        time.sleep(1.5)
+                    except Exception:
+                        pass
+                body_text = ""
+                try:
+                    pane = mail_page.locator('[role="main"], [aria-label*="Reading Pane" i]').filter(visible=True)
+                    body_text = pane.first.inner_text() if pane.count() > 0 else mail_page.inner_text("body")
+                except Exception:
+                    pass
+                match = VERIFICATION_CODE_RE.search(body_text or "")
+                if match:
+                    return match.group(1)
+
+            mail_page.wait_for_timeout(3000)
+    except Exception:
+        pass
+    finally:
+        if mail_page and not mail_page.is_closed():
+            try:
+                mail_page.close()
+            except Exception:
+                pass
+    return None
+
+
+def perform_post_signup_warmup(page):
+    search_term = random.choice(WARMUP_SEARCH_TERMS)
+    report_status("warmup", f"Step 8/8: Running post-signup warmup (searching '{search_term}')...")
+    try:
+        if "target.com" not in (page.url or "").lower() or "/login" in (page.url or "").lower():
+            page.goto("https://www.target.com/", wait_until="domcontentloaded", timeout=35000)
+            time.sleep(random.uniform(1.5, 2.5))
+
+        human_scroll(page, 0.25, 0.5)
+
+        search_input = page.locator('[data-test="@web/Search/SearchInput"], input[type="search"]').filter(visible=True).first
+        search_input.wait_for(state="visible", timeout=15000)
+        type_and_verify(page, search_input, search_term, "Target search")
+        time.sleep(random.uniform(0.4, 0.9))
+        page.keyboard.press("Enter")
+
+        page.wait_for_load_state("domcontentloaded", timeout=25000)
+        time.sleep(random.uniform(2.0, 3.5))
+        human_scroll(page, 0.2, 0.45)
+
+        product_links = page.locator('a[href*="/p/"][data-test*="product" i], a[href*="/-/A-"]').filter(visible=True)
+        count = product_links.count()
+        if count > 0:
+            pick_idx = random.randint(0, min(count - 1, 4))
+            human_move_and_click(page, product_links.nth(pick_idx))
+            page.wait_for_load_state("domcontentloaded", timeout=25000)
+            time.sleep(random.uniform(2.0, 3.5))
+            human_scroll(page, 0.15, 0.35)
+
+        home_link = page.locator('a[aria-label="Target home"]').filter(visible=True)
+        if home_link.count() > 0:
+            human_move_and_click(page, home_link.first)
+            time.sleep(random.uniform(1.5, 2.5))
+        report_status("warmup_done", "Post-signup Target warmup completed.")
+    except Exception as exc:
+        report_status("warmup_skipped", f"Warmup note ({type(exc).__name__}), Target account already created.")
+
+
+def run_target_signup(config: dict):
+    email = (config.get("email") or "").strip()
+    password = config.get("password") or ""
+    first_name = config.get("firstName") or "User"
+    last_name = config.get("lastName") or "Account"
+    birthdate = config.get("birthdate") or {"month": 6, "day": 15, "year": 1995}
+    proxy_string = config.get("proxy")
+    imap_config = config.get("imap")
+    otp_endpoint = config.get("otpEndpoint")
+    warmup_enabled = config.get("warmupEnabled", True)
+    hide_browser = config.get("headless", True)
+    show_signal_path = config.get("showBrowserSignalPath")
+
+    if not email or not password:
+        raise ValueError("Target account creation requires both email and password.")
+
+    month_num = int(birthdate.get("month", 6))
+    day_num = int(birthdate.get("day", 15))
+    mm_dd = f"{month_num:02d}/{day_num:02d}"
+
+    use_win_park = sys.platform == "win32" and HAS_INVISIBLE
+    window_ctrl = BrowserWindowController(hide_initially=hide_browser, show_signal_path=show_signal_path) if use_win_park else None
+
+    proxy_config = parse_proxy(proxy_string) if proxy_string else None
+    proxy_label = proxy_config["server"] if proxy_config else "Direct (no proxy)"
+    report_status(
+        "starting",
+        f"Starting Target signup for {email} | Proxy: {proxy_label} | Hidden: {hide_browser}",
+    )
+
+    def execute_flow(browser_context):
+        try:
+            browser_context.set_extra_http_headers({"Accept-Language": "en-US,en;q=0.9"})
+        except Exception:
+            pass
+        page = browser_context.new_page()
+
+        def on_api_response(response):
+            try:
+                url = response.url.lower()
+                if any(k in url for k in ("auth-service", "user_session", "session", "oauth", "create_session")):
+                    status = response.status
+                    if status >= 400:
+                        body = ""
+                        try:
+                            body = (response.text() or "")[:200].strip().replace("\n", " ")
+                        except Exception:
+                            pass
+                        report_status("api_error", f"Target API [{status}] {response.url.split('?')[0]}: {body}")
+            except Exception:
+                pass
+
+        page.on("response", on_api_response)
+
+        # Step 1: Proxy check
+        if proxy_config:
+            report_status("proxy_check", f"Step 1/8: Testing proxy connection ({proxy_config['server']})...")
+            try:
+                page.goto("https://httpbin.org/ip", wait_until="domcontentloaded", timeout=20000)
+                ip_text = (page.inner_text("body") or "").strip().replace("\n", " ")[:120]
+                report_status("proxy_ok", f"Proxy check succeeded: {ip_text}")
+            except Exception as proxy_err:
+                report_status("proxy_warn", f"Proxy check timed out ({type(proxy_err).__name__}), continuing anyway...")
+
+        # Step 2: Open Target landing & handle landing CAPTCHA
+        report_status("landing", "Step 2/8: Navigating to https://www.target.com/...")
+        page.goto("https://www.target.com/", wait_until="domcontentloaded", timeout=45000)
+        time.sleep(random.uniform(2.0, 3.5))
+        handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 2/8 (Landing)")
+        human_scroll(page, 0.12, 0.28)
+
+        dismiss_btn = page.get_by_role("button", name=re.compile(r"^dismiss$", re.I)).filter(visible=True)
+        if dismiss_btn.count() > 0:
+            try:
+                human_move_and_click(page, dismiss_btn.first)
+                time.sleep(0.5)
+            except Exception:
+                pass
+
+        # Step 3: Navigate to Sign in / Create account
+        report_status("account_nav", "Step 3/8: Opening Account menu -> Sign in or create account...")
+        acct_link = page.locator('[data-test="@web/AccountLink"]').filter(visible=True).first
+        acct_link.wait_for(state="visible", timeout=20000)
+        human_move_and_click(page, acct_link)
+        time.sleep(random.uniform(0.6, 1.2))
+
+        sign_in_btn = page.locator('[data-test="accountNav-signIn"]').filter(visible=True).first
+        sign_in_btn.wait_for(state="visible", timeout=15000)
+        human_move_and_click(page, sign_in_btn)
+        page.wait_for_load_state("domcontentloaded", timeout=25000)
+        time.sleep(random.uniform(1.2, 2.0))
+        handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 3/8 (Login)")
+
+        # Step 4: Email step
+        report_status("email", f"Step 4/8: Entering email ({email})...")
+        username_input = page.locator("#username").filter(visible=True).first
+        username_input.wait_for(state="visible", timeout=20000)
+        time.sleep(random.uniform(1.5, 2.5))
+        type_and_verify(page, username_input, email, "Email")
+        time.sleep(random.uniform(0.8, 1.4))
+
+        continue_btn = page.locator("#login").filter(visible=True).first
+        human_move_and_click(page, continue_btn)
+        time.sleep(random.uniform(2.0, 3.5))
+        handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 4/8 (After Email)")
+
+        # Verify progression out of email step (detect errors / need to retry)
+        email_progressed = False
+        continue_retries = 0
+        while not email_progressed and continue_retries < 3:
+            if page.is_closed():
+                raise RuntimeError("Browser window was closed.")
+
+            # 1. Did we advance to name/password creation screen?
+            if page.locator("#firstname").filter(visible=True).count() > 0:
+                email_progressed = True
+                break
+
+            # 2. Did we advance to password-only login (existing account)?
+            if page.locator("#password").filter(visible=True).count() > 0 and page.locator("#firstname").count() == 0:
+                report_status("existing_account", f"Target account already exists for {email}.")
+                email_progressed = True
+                break
+
+            # 3. Did a CAPTCHA challenge appear?
+            if is_target_captcha_present(page):
+                handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 4/8 (After Email CAPTCHA)")
+                time.sleep(1.5)
+                continue
+
+            # 4. Check for Target error alerts ("Something went wrong on our end")
+            error_alert = page.locator('[role="alert"], [data-test="auth-alert-message"]').filter(visible=True)
+            if error_alert.count() == 0:
+                error_alert = page.locator('div:has-text("Something went wrong on our end")').filter(visible=True)
+
+            if error_alert.count() > 0:
+                err_text = (error_alert.first.inner_text() or "").strip()
+                continue_retries += 1
+                if continue_retries < 3:
+                    report_status("email_retry", f"Target error: '{err_text[:70]}...' — pausing 3.5s and retrying Continue ({continue_retries}/3)...")
+                    time.sleep(random.uniform(3.0, 4.5))
+                    try:
+                        username_input.click()
+                        time.sleep(0.3)
+                        page.keyboard.press("Enter")
+                    except Exception:
+                        human_move_and_click(page, continue_btn)
+                    time.sleep(random.uniform(2.5, 4.0))
+                    handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 4/8 (After Email Retry)")
+                    continue
+                else:
+                    report_status("proxy_blocked", f"Target blocked submission: '{err_text[:100]}'. Rotating proxy...")
+                    raise RuntimeError(f"Target blocked email submission: {err_text[:100]}")
+
+            # Check if still on username screen after clicking Continue
+            if page.locator("#username").filter(visible=True).count() > 0:
+                time.sleep(1.2)
+                continue_retries += 1
+                if continue_retries < 3:
+                    try:
+                        human_move_and_click(page, continue_btn)
+                    except Exception:
+                        pass
+                    time.sleep(2.0)
+                    continue
+                else:
+                    report_status("proxy_blocked", "Target blocked submission or still on email prompt after 3 attempts.")
+                    raise RuntimeError("Failed to advance past email step after 3 attempts.")
+
+            time.sleep(1.0)
+
+        # Step 5: Name, password option, password & Create account
+        report_status("details", f"Step 5/8: Entering name ({first_name} {last_name}) & password...")
+        first_input = page.locator("#firstname").filter(visible=True).first
+        first_input.wait_for(state="visible", timeout=20000)
+        type_and_verify(page, first_input, first_name, "First name")
+
+        last_input = page.locator("#lastname").filter(visible=True).first
+        type_and_verify(page, last_input, last_name, "Last name")
+
+        # Select password option to reveal password input
+        time.sleep(random.uniform(0.4, 0.8))
+        pwd_input_loc = page.locator("#password, input[name*='password' i], input[autocomplete='new-password']").filter(visible=True)
+        if pwd_input_loc.count() == 0:
+            revealed = False
+            # 1. Real click on #password-checkbox or auth-factor radio (NOT .check() which skips React events)
+            pwd_radio = page.locator('#password-checkbox, input[name="auth-factor"]').filter(visible=True)
+            if pwd_radio.count() > 0:
+                try:
+                    human_move_and_click(page, pwd_radio.first)
+                    time.sleep(0.8)
+                    if pwd_input_loc.count() > 0:
+                        revealed = True
+                except Exception:
+                    pass
+
+                if not revealed:
+                    try:
+                        pwd_radio.first.click(force=True)
+                        time.sleep(0.8)
+                        if pwd_input_loc.count() > 0:
+                            revealed = True
+                    except Exception:
+                        pass
+
+            # 2. Click label or wrapper
+            if not revealed:
+                pwd_label = page.locator('label[for="password-checkbox"], label:has(#password-checkbox)').filter(visible=True)
+                if pwd_label.count() > 0:
+                    try:
+                        human_move_and_click(page, pwd_label.first)
+                        time.sleep(0.8)
+                        if pwd_input_loc.count() > 0:
+                            revealed = True
+                    except Exception:
+                        pass
+
+            # 3. Fallback text click
+            if not revealed:
+                pw_text = page.locator('label, span, div, p').filter(has_text=re.compile(r"create\s*a\s*password|password", re.I)).filter(visible=True)
+                for idx in range(min(pw_text.count(), 3)):
+                    try:
+                        human_move_and_click(page, pw_text.nth(idx))
+                        time.sleep(0.8)
+                        if pwd_input_loc.count() > 0:
+                            revealed = True
+                            break
+                    except Exception:
+                        continue
+
+        pwd_input = page.locator("#password, input[name*='password' i], input[autocomplete='new-password']").filter(visible=True).first
+        pwd_input.wait_for(state="visible", timeout=15000)
+        type_and_verify(page, pwd_input, password, "Password")
+
+        keep_signed_in = page.locator("#keepMeSignedIn").filter(visible=True)
+        if keep_signed_in.count() > 0:
+            try:
+                if not keep_signed_in.first.is_checked():
+                    human_move_and_click(page, keep_signed_in.first)
+                    time.sleep(0.3)
+            except Exception:
+                pass
+
+        code_sent_since_ms = int(time.time() * 1000) - 5000
+        create_btn = page.locator('[data-test="form-submit-button"], #createAccount, button:has-text("Create account")').filter(visible=True).first
+        human_move_and_click(page, create_btn)
+        time.sleep(random.uniform(2.0, 3.5))
+        handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 5/8 (After Create)")
+
+        # Step 6: Verification code
+        report_status("verification_code", "Step 6/8: Waiting for Target verification code screen...")
+        code_input = page.locator('input[placeholder="Enter your code"], input[name*="code" i]').filter(visible=True).first
+        code_input.wait_for(state="visible", timeout=25000)
+
+        code = None
+        if otp_endpoint:
+            report_status("code_graph", "Polling Connected Outlook mailbox via Graph API for Target code...")
+            graph_deadline = time.monotonic() + 75
+            while time.monotonic() < graph_deadline and not code:
+                code = fetch_code_from_graph_endpoint(otp_endpoint, code_sent_since_ms)
+                if code:
+                    report_status("code_found", "Retrieved 6-digit Target code from Connected Outlook!")
+                    break
+                page.wait_for_timeout(4000)
+
+        if not code and imap_config:
+            report_status("code_imap", "Checking IMAP inbox for Target code...")
+            imap_deadline = time.monotonic() + 30
+            while time.monotonic() < imap_deadline and not code:
+                code = fetch_code_from_imap(imap_config)
+                if code:
+                    report_status("code_found", "Retrieved 6-digit Target code via IMAP!")
+                    break
+                page.wait_for_timeout(4000)
+
+        if not code:
+            code = fetch_code_via_outlook_web_tab(browser_context, email, password, timeout_sec=75)
+            if code:
+                report_status("code_found", "Retrieved 6-digit Target code from Outlook Web!")
+
+        if code:
+            report_status("code_entering", "Entering Target verification code...")
+            type_and_verify(page, code_input, code, "Verification code")
+            time.sleep(random.uniform(0.4, 0.8))
+            verify_btn = page.locator("#verify").filter(visible=True).first
+            human_move_and_click(page, verify_btn)
+            time.sleep(random.uniform(2.0, 3.5))
+            handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 6/8 (After Code Verify)")
+        else:
+            if window_ctrl is not None and window_ctrl.is_hidden:
+                window_ctrl.reveal()
+            report_status("code_manual", "Could not retrieve Target code automatically — please enter it in the browser...")
+            manual_deadline = time.monotonic() + 240
+            while time.monotonic() < manual_deadline:
+                bday = page.locator('[data-test="birthday-field"], #birthdayField').filter(visible=True)
+                if bday.count() > 0 or ("/login" not in (page.url or "").lower() and "target.com" in (page.url or "").lower()):
+                    break
+                page.wait_for_timeout(800)
+
+        # Step 7: Target Circle birthday (MM/DD) & skip preferences
+        report_status("target_circle", f"Step 7/8: Entering Target Circle birthday ({mm_dd})...")
+        bday_field = page.locator('[data-test="birthday-field"], #birthdayField').filter(visible=True)
+        try:
+            bday_field.first.wait_for(state="visible", timeout=15000)
+            type_and_verify(page, bday_field.first, mm_dd, "Birthday")
+            time.sleep(random.uniform(0.4, 0.8))
+            join_btn = page.locator('[data-test="EnrollmentJoinForFreeButton"]').filter(visible=True).first
+            human_move_and_click(page, join_btn)
+            time.sleep(random.uniform(1.5, 2.5))
+        except Exception:
+            report_status("target_circle_skip", "Target Circle birthday prompt not shown; continuing...")
+
+        skip_pref = page.locator('[data-test="@web/auth-components/preference-capture/skip"]').filter(visible=True)
+        try:
+            skip_pref.first.wait_for(state="visible", timeout=12000)
+            human_move_and_click(page, skip_pref.first)
+            time.sleep(random.uniform(1.5, 2.5))
+        except Exception:
+            pass
+
+        report_status("account_created", f"Step 7/8: Target account created & verified for {email}!")
+
+        # Step 8: Post-signup warmup
+        if warmup_enabled:
+            perform_post_signup_warmup(page)
+
+        report_status("completed", f"Target account setup completed for {email}!")
+        time.sleep(3)
+        return True
+
+    if HAS_INVISIBLE:
+        report_status("browser_launch", "Launching browser for Target signup...")
+        pw_headless = False if use_win_park else bool(hide_browser)
+        if window_ctrl is not None:
+            window_ctrl.start()
+        try:
+            with InvisiblePlaywright(
+                proxy=proxy_config,
+                headless=pw_headless,
+                locale="en-US",
+                extra_prefs=BROWSER_EXTRA_PREFS,
+            ) as browser:
+                ctx = browser.new_context() if hasattr(browser, "new_context") else browser
+                execute_flow(ctx)
+        finally:
+            if window_ctrl is not None:
+                window_ctrl.stop()
+    elif sync_playwright is not None:
+        report_status("browser_launch", "Launching browser for Target signup...")
+        with sync_playwright() as p:
+            launch_args = {"firefox_user_prefs": BROWSER_EXTRA_PREFS}
+            if proxy_config:
+                launch_args["proxy"] = proxy_config
+            browser = p.firefox.launch(headless=bool(hide_browser), **launch_args)
+            try:
+                context = browser.new_context(
+                    locale="en-US",
+                    extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+                )
+                execute_flow(context)
+            finally:
+                browser.close()
+    else:
+        raise RuntimeError("Neither invisible-playwright nor playwright is installed in this Python environment.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Target signup task worker")
+    parser.add_argument("--config", help="Path to JSON task configuration file")
+    args = parser.parse_args()
+
+    config = {}
+    if args.config and Path(args.config).exists():
+        try:
+            config = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        except Exception as exc:
+            report_status("error", f"Could not read config file: {exc}")
+            sys.exit(1)
+    if not config:
+        report_status("error", "No task configuration provided.")
+        sys.exit(1)
+
+    try:
+        run_target_signup(config)
+    except Exception as exc:
+        report_status("failed", f"{type(exc).__name__}: {exc}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

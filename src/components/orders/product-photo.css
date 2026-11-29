@@ -1,0 +1,4 @@
+.ord-product-photo { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 76px; height: 76px; overflow: hidden; border-radius: 10px; background: #fff; color: #867ca0; border: 1px solid #dcd8e6; }
+.dark .ord-product-photo { background: #fff; color: #867ca0; border-color: #494057; }
+.ord-product-photo img { display: block; width: 100%; height: 100%; padding: 5px; object-fit: contain; }
+.ord-product-photo.ord-photo-preview { width: 160px; height: 160px; align-self: center; }

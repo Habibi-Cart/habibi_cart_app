@@ -1,0 +1,27 @@
+{
+  "version": "2.9.36",
+  "label": "v2.9.36 (Beta)",
+  "intro": "The Creator workspace now matches the approved Thanksgiving design with cleaner creation groups, tighter task queues, and a more focused account-creation flow. Existing tasks, data, and actions stay in place.",
+  "highlights": [
+    [
+      "Create Emails",
+      "A tighter two-column workspace makes creation groups and queued tasks easier to scan, with smaller controls and clearer task actions."
+    ],
+    [
+      "Create Accounts",
+      "Retailers now appear in a compact horizontal selector, with matching group and task panels below that are ready to support additional retailers."
+    ],
+    [
+      "Queue controls",
+      "Task rows include clear play or pause and log controls, while account queues add search and All, Pending, Completed, and Failed views."
+    ],
+    [
+      "Thanksgiving UI completion",
+      "The remaining approved Emails and Saved Library interactions are included so the refreshed menus behave consistently across the app."
+    ],
+    [
+      "Reliability",
+      "Existing right-click actions, queue persistence, account data, and creation workflows are preserved and covered by the full regression suite."
+    ]
+  ]
+}

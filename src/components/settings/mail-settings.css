@@ -1,0 +1,12 @@
+.mail-settings { border: 1px solid var(--ord-line); background: var(--ord-panel); border-radius: 16px; padding: 20px; }
+.mail-settings-heading { display: flex; align-items: center; gap: 10px; padding-bottom: 15px; }
+.mail-settings-heading > svg { color: var(--ord-accent); }
+.mail-settings h2, .mail-settings h3 { font-size: 14px; font-weight: 650; }
+.mail-settings p { font-size: 12px; line-height: 1.5; color: var(--ord-muted); }
+.mail-settings-row { display: flex; align-items: center; gap: 13px; padding: 17px 0; border-top: 1px solid var(--ord-line); }
+.mail-settings-row > div:first-of-type { flex: 1; min-width: 0; }
+.mail-settings-icon { display: grid; place-items: center; flex: none; width: 38px; height: 38px; border-radius: 11px; background: var(--ord-raised); color: var(--ord-accent); border: 1px solid var(--ord-line); }
+.mail-settings-timing { display: grid; grid-template-columns: minmax(120px, 170px) auto; align-items: center; gap: 5px 8px; }
+.mail-settings-timing label { grid-column: 1 / -1; font-size: 11px; color: var(--ord-muted); }
+.mail-settings-feedback { padding-top: 10px; }
+@media (max-width: 1100px) { .mail-settings-row { flex-wrap: wrap; } .mail-settings-timing { width: 100%; padding-left: 51px; } }

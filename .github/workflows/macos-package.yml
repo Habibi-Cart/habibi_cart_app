@@ -1,0 +1,71 @@
+name: Package macOS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['codex/macos-packaging-*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+      CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      HABIBI_NOTARIZE: ${{ secrets.MAC_CSC_LINK != '' && secrets.APPLE_ID != '' && secrets.APPLE_APP_SPECIFIC_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npm run test:all
+      - run: npm run desktop:mac
+      - run: npm run test:mac:smoke
+      - run: node node_modules/electron/install.js
+      - run: node scripts/order-details-smoke.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: habibi-j1gs-macos-universal
+          if-no-files-found: error
+          path: |
+            release/mac/*.dmg
+            release/mac/*.zip
+            release/mac/*.blockmap
+            release/mac/latest-mac.yml
+            release/mac/SHA256SUMS
+            release/mac/BUILD-INFO.json
+            release/mac/INSTALL-MAC.txt
+            release/mac/mac-desktop-smoke.png
+
+  test-intel:
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: habibi-j1gs-macos-universal
+          path: release/mac
+      - name: Verify and extract the universal download
+        run: |
+          cd release/mac
+          shasum -a 256 -c SHA256SUMS
+          ditto -x -k Habibi-Cart-*-mac-universal.zip extracted
+      - run: node scripts/mac-desktop-smoke.mjs "release/mac/extracted/Habibi Cart.app/Contents/MacOS/Habibi Cart"

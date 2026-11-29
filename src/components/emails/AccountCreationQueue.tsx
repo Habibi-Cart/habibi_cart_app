@@ -1,0 +1,2207 @@
+import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
+import {
+  BookmarkPlus,
+  Check,
+  ChevronDown,
+  Clock,
+  Copy,
+  Ellipsis,
+  Eye,
+  FileText,
+  Folder,
+  ListChecks,
+  Loader2,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  Search,
+  ShoppingBag,
+  SkipForward,
+  Square,
+  Trash2,
+  X
+} from 'lucide-react';
+import { useContextMenu } from '../common/ContextMenu';
+import { EmailDialog } from './EmailAccountEditor';
+import { useProfileStore } from '../../store/useProfileStore';
+import { formatProxyLine } from '../../utils/batchProfileGenerator';
+import {
+  RETAILERS,
+  createPlaceholderAccountGroup,
+  saveAccountCreationQueue,
+  type AccountCreationGroup,
+  type AccountCreationQueueState,
+  type AccountTask,
+  type AccountTaskLogEntry,
+  type AccountTaskStatus,
+  type RetailerId
+} from '../../utils/accountCreationStorage';
+import type { CreationQueue, Task as EmailCreationTask } from './EmailCreationQueue';
+import {
+  hideBrowserStorageKey,
+  maxStoredTaskLogs,
+  maxTaskAttempts,
+  proxyGroupDisplay,
+  readInitialHideBrowser,
+  readInitialStaggerSeconds,
+  redactProxyForLogs,
+  resolveRotatedProxy,
+  retryCooldownMs,
+  SaveToSavedEmailsDialog,
+  SharedTaskLogsDialog,
+  staggerOptions,
+  staggerStorageKey,
+  taskDateFormat
+} from './creationQueueShared';
+import type { EmailAccount, ProxySettings } from '../../types/desktop';
+
+const accountStatuses = [
+  { value: 'completed', label: 'Completed', tone: 'positive' },
+  { value: 'failed', label: 'Failed', tone: 'danger' },
+  { value: 'pending', label: 'Pending', tone: 'warning' }
+] as const;
+type AccountTaskFilter = AccountTaskStatus | 'all';
+
+function retailerDisplayName(retailer: RetailerId): string {
+  return RETAILERS.find(r => r.id === retailer)?.name ?? retailer;
+}
+
+function retailerDomainLabel(retailer: RetailerId): string {
+  if (retailer === 'topps') return 'Topps.com';
+  if (retailer === 'target') return 'Target.com';
+  return retailerDisplayName(retailer);
+}
+
+function AccountTaskDetailsDialog({
+  task,
+  proxies,
+  onClose
+}: {
+  task: AccountTask;
+  proxies?: ProxySettings;
+  onClose: () => void;
+}) {
+  const [copiedKey, setCopiedKey] = useState('');
+  const proxyGroup = proxyGroupDisplay(task, proxies);
+  const rName = retailerDisplayName(task.retailer);
+
+  async function copyValue(key: string, val?: string) {
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(''), 1800);
+    } catch {
+      // ignore
+    }
+  }
+
+  return (
+    <EmailDialog title={`${rName} Account Task Details`} onClose={onClose}>
+      <div className="space-y-4">
+        <div className="grid grid-cols-2 gap-3 text-sm">
+          <div>
+            <span className="email-muted text-xs block">Retailer</span>
+            <strong>{rName}</strong>
+          </div>
+          <div>
+            <span className="email-muted text-xs block">Full Name</span>
+            <strong>{task.firstName || task.lastName ? `${task.firstName ?? ''} ${task.lastName ?? ''}`.trim() : '—'}</strong>
+          </div>
+          <div>
+            <span className="email-muted text-xs block">Email</span>
+            <div className="flex items-center gap-1 font-semibold">
+              <span className="break-all">{task.email}</span>
+              <button
+                type="button"
+                className="email-quiet p-1"
+                title="Copy email"
+                onClick={() => void copyValue('email', task.email)}
+              >
+                {copiedKey === 'email' ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
+              </button>
+            </div>
+          </div>
+          <div>
+            <span className="email-muted text-xs block">Password</span>
+            <div className="flex items-center gap-1 font-mono text-xs">
+              <span>{task.password ?? '—'}</span>
+              {task.password && (
+                <button
+                  type="button"
+                  className="email-quiet p-1"
+                  title="Copy password"
+                  onClick={() => void copyValue('password', task.password)}
+                >
+                  {copiedKey === 'password' ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
+                </button>
+              )}
+            </div>
+          </div>
+          {task.retailer === 'target' ? (
+            <div>
+              <span className="email-muted text-xs block">Birthday (Target Circle)</span>
+              <span>
+                {task.birthdate
+                  ? `${String(task.birthdate.month).padStart(2, '0')}/${String(task.birthdate.day).padStart(2, '0')}/${task.birthdate.year}`
+                  : '—'}
+              </span>
+            </div>
+          ) : (
+            <div>
+              <span className="email-muted text-xs block">Verification Inbox</span>
+              <span className="text-xs break-all">{task.imapEmail || 'Auto-match email / manual'}</span>
+            </div>
+          )}
+          <div>
+            <span className="email-muted text-xs block">Status</span>
+            <span className="email-badge capitalize">{task.status}</span>
+          </div>
+          <div>
+            <span className="email-muted text-xs block">Proxy Group</span>
+            <span className="text-xs">{proxyGroup || 'Direct connection'}</span>
+          </div>
+          <div>
+            <span className="email-muted text-xs block">Post-Signup Warmup</span>
+            <span className="text-xs">{task.warmupEnabled !== false ? 'Enabled' : 'Disabled'}</span>
+          </div>
+          <div className="col-span-2">
+            <span className="email-muted text-xs block">Added At</span>
+            <span>{taskDateFormat.format(task.addedAt)}</span>
+          </div>
+        </div>
+
+        <div className="flex justify-end pt-2">
+          <button type="button" className="email-control" onClick={onClose}>Close</button>
+        </div>
+      </div>
+    </EmailDialog>
+  );
+}
+
+function AccountTaskEditDialog({
+  task,
+  proxies,
+  accounts,
+  onSave,
+  onClose
+}: {
+  task: AccountTask;
+  proxies?: ProxySettings;
+  accounts?: EmailAccount[];
+  onSave: (updated: AccountTask) => void;
+  onClose: () => void;
+}) {
+  const rName = retailerDisplayName(task.retailer);
+  const [email, setEmail] = useState(task.email);
+  const [firstName, setFirstName] = useState(task.firstName ?? '');
+  const [lastName, setLastName] = useState(task.lastName ?? '');
+  const [password, setPassword] = useState(task.password ?? '');
+  const [month, setMonth] = useState(String(task.birthdate?.month ?? 6));
+  const [day, setDay] = useState(String(task.birthdate?.day ?? 15));
+  const [year, setYear] = useState(String(task.birthdate?.year ?? 1995));
+  const [imapAccountId, setImapAccountId] = useState(task.imapAccountId ?? '');
+  const [proxyGroupId, setProxyGroupId] = useState(task.proxyGroupId ?? '');
+  const [warmupEnabled, setWarmupEnabled] = useState(task.warmupEnabled !== false);
+  const [status, setStatus] = useState<AccountTaskStatus>(task.status);
+  const [error, setError] = useState('');
+  const connectedImapAccounts = (accounts ?? []).filter(a => a.provider !== 'outlook' && a.connected);
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setError('Enter a valid email address.');
+      return;
+    }
+    const m = Math.max(1, Math.min(12, parseInt(month, 10) || 6));
+    const d = Math.max(1, Math.min(31, parseInt(day, 10) || 15));
+    const y = Math.max(1940, Math.min(2007, parseInt(year, 10) || 1995));
+
+    let nextProxy = task.proxy;
+    if (proxyGroupId !== (task.proxyGroupId ?? '')) {
+      if (!proxyGroupId) {
+        nextProxy = undefined;
+      } else {
+        let assigned: string | undefined;
+        if (window.desktopApp?.outlook?.getGroupProxyLines) {
+          try {
+            const res = await window.desktopApp.outlook.getGroupProxyLines(proxyGroupId);
+            if (res?.value?.length) assigned = res.value[0];
+          } catch {
+            // fallback below
+          }
+        }
+        if (!assigned) {
+          const pool = proxies?.proxies?.filter(p => p.groupId === proxyGroupId).map(formatProxyLine) ?? [];
+          assigned = pool[0];
+        }
+        nextProxy = assigned;
+      }
+    }
+
+    const chosenImap = connectedImapAccounts.find(a => a.id === imapAccountId);
+
+    onSave({
+      ...task,
+      email: cleanEmail,
+      firstName: firstName.trim() || undefined,
+      lastName: lastName.trim() || undefined,
+      password: password.trim() || undefined,
+      birthdate: { month: m, day: d, year: y },
+      imapAccountId: chosenImap?.id,
+      imapEmail: chosenImap?.email,
+      proxyGroupId: proxyGroupId || undefined,
+      proxy: nextProxy,
+      warmupEnabled,
+      status
+    });
+  }
+
+  return (
+    <EmailDialog title={`Edit ${rName} Account Task`} onClose={onClose}>
+      <form className="space-y-3" onSubmit={e => void handleSubmit(e)}>
+        <div className="grid grid-cols-2 gap-3">
+          <label className="email-form-field">
+            First Name
+            <input className="email-field" type="text" value={firstName} onChange={e => setFirstName(e.target.value)} />
+          </label>
+          <label className="email-form-field">
+            Last Name
+            <input className="email-field" type="text" value={lastName} onChange={e => setLastName(e.target.value)} />
+          </label>
+        </div>
+
+        <label className="email-form-field">
+          Email Address
+          <input className="email-field" type="email" value={email} onChange={e => setEmail(e.target.value)} required />
+        </label>
+
+        <label className="email-form-field">
+          Password
+          <input className="email-field font-mono text-xs" type="text" value={password} onChange={e => setPassword(e.target.value)} />
+        </label>
+
+        {task.retailer === 'target' ? (
+          <div className="grid grid-cols-3 gap-2">
+            <label className="email-form-field">
+              Birth Month
+              <input className="email-field" type="number" min={1} max={12} value={month} onChange={e => setMonth(e.target.value)} />
+            </label>
+            <label className="email-form-field">
+              Birth Day
+              <input className="email-field" type="number" min={1} max={31} value={day} onChange={e => setDay(e.target.value)} />
+            </label>
+            <label className="email-form-field">
+              Birth Year
+              <input className="email-field" type="number" min={1940} max={2007} value={year} onChange={e => setYear(e.target.value)} />
+            </label>
+          </div>
+        ) : (
+          <label className="email-form-field">
+            Verification IMAP Inbox (optional — auto-matches connected Outlook/IMAP email)
+            <select className="email-field" value={imapAccountId} onChange={e => setImapAccountId(e.target.value)}>
+              <option value="">Auto-match email address (or manual)</option>
+              {connectedImapAccounts.map(acc => (
+                <option key={acc.id} value={acc.id}>{acc.email} ({acc.provider})</option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        <div className="grid grid-cols-2 gap-3">
+          <label className="email-form-field">
+            Proxy Group
+            <select className="email-field" value={proxyGroupId} onChange={e => setProxyGroupId(e.target.value)}>
+              <option value="">Direct (no proxy)</option>
+              {proxies?.groups?.map(g => (
+                <option key={g.id} value={g.id}>{g.name} ({g.count})</option>
+              ))}
+            </select>
+          </label>
+          <label className="email-form-field">
+            Status
+            <select className="email-field" value={status} onChange={e => setStatus(e.target.value as AccountTaskStatus)}>
+              {accountStatuses.map(s => (
+                <option key={s.value} value={s.value}>{s.label}</option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+          <input
+            type="checkbox"
+            className="rounded border-slate-300 text-violet-600 focus:ring-violet-500"
+            checked={warmupEnabled}
+            onChange={e => setWarmupEnabled(e.target.checked)}
+          />
+          <span>Run post-signup browsing warmup</span>
+        </label>
+
+        {error && <p role="alert" className="email-error text-xs">{error}</p>}
+
+        <div className="flex justify-end gap-2 pt-2">
+          <button type="button" className="email-control" onClick={onClose}>Cancel</button>
+          <button type="submit" className="email-control email-primary">Save Changes</button>
+        </div>
+      </form>
+    </EmailDialog>
+  );
+}
+
+export function AccountCreationQueue({
+  queue,
+  onQueueChange,
+  emailQueue,
+  addingTask,
+  onCloseTask,
+  proxies,
+  accounts,
+  focusGroupId,
+  externalRunRequest,
+  onClearExternalRun
+}: {
+  queue: AccountCreationQueueState;
+  onQueueChange: (queue: AccountCreationQueueState) => void;
+  emailQueue?: CreationQueue;
+  addingTask: boolean;
+  onCloseTask: () => void;
+  proxies?: ProxySettings;
+  accounts?: EmailAccount[];
+  focusGroupId?: string;
+  externalRunRequest?: { taskId: string; nonce: number } | null;
+  onClearExternalRun?: () => void;
+}) {
+  const [selectedRetailer, setSelectedRetailer] = useState<RetailerId>('target');
+  const [selectedId, setSelectedId] = useState('');
+  const [selectedStatus, setSelectedStatus] = useState<AccountTaskFilter>('all');
+  const [groupSearch, setGroupSearch] = useState('');
+  const [taskSearch, setTaskSearch] = useState('');
+  const [newGroup, setNewGroup] = useState(false);
+  const [renamingGroupId, setRenamingGroupId] = useState('');
+  const [renameDraft, setRenameDraft] = useState('');
+  const [addMode, setAddMode] = useState<'from-emails' | 'single'>('from-emails');
+  const [importEmailGroupId, setImportEmailGroupId] = useState('');
+  const [importSelectedIds, setImportSelectedIds] = useState<Set<string>>(new Set());
+  const [singleProxyGroupId, setSingleProxyGroupId] = useState('');
+  const [singleImapAccountId, setSingleImapAccountId] = useState('');
+  const [singleWarmup, setSingleWarmup] = useState(true);
+  const [error, setError] = useState('');
+  const [viewingTask, setViewingTask] = useState<AccountTask | null>(null);
+  const [viewingLogsTaskId, setViewingLogsTaskId] = useState('');
+  const [editingTask, setEditingTask] = useState<AccountTask | null>(null);
+  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
+  const [saveToLibraryTasks, setSaveToLibraryTasks] = useState<AccountTask[] | null>(null);
+  const [runningTaskId, setRunningTaskId] = useState('');
+  const [retryingTaskId, setRetryingTaskId] = useState('');
+  const [queuedTaskIds, setQueuedTaskIds] = useState<string[]>([]);
+  const [isQueueActive, setIsQueueActive] = useState(false);
+  const [staggerSeconds, setStaggerSeconds] = useState<number>(readInitialStaggerSeconds);
+  const [hideBrowser, setHideBrowser] = useState<boolean>(readInitialHideBrowser);
+  const [staggerCountdown, setStaggerCountdown] = useState(0);
+  const [nextQueuedTaskId, setNextQueuedTaskId] = useState('');
+  const [taskStatusMessages, setTaskStatusMessages] = useState<Record<string, string>>({});
+  const [taskStatusStages, setTaskStatusStages] = useState<Record<string, string>>({});
+  const [taskLogs, setTaskLogs] = useState<Record<string, AccountTaskLogEntry[]>>({});
+  const showToast = useProfileStore(s => s.showToast);
+  const menu = useContextMenu();
+
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+  const onQueueChangeRef = useRef(onQueueChange);
+  onQueueChangeRef.current = onQueueChange;
+  const proxiesRef = useRef(proxies);
+  proxiesRef.current = proxies;
+  const taskLogsRef = useRef(taskLogs);
+  taskLogsRef.current = taskLogs;
+  const runningTaskIdRef = useRef(runningTaskId);
+  runningTaskIdRef.current = runningTaskId;
+  const retryingTaskIdRef = useRef(retryingTaskId);
+  retryingTaskIdRef.current = retryingTaskId;
+  const queuedTaskIdsRef = useRef<string[]>(queuedTaskIds);
+  queuedTaskIdsRef.current = queuedTaskIds;
+  const isQueueActiveRef = useRef(isQueueActive);
+  isQueueActiveRef.current = isQueueActive;
+  const staggerSecondsRef = useRef(staggerSeconds);
+  staggerSecondsRef.current = staggerSeconds;
+  const hideBrowserRef = useRef(hideBrowser);
+  hideBrowserRef.current = hideBrowser;
+  const nextQueuedTaskIdRef = useRef(nextQueuedTaskId);
+  nextQueuedTaskIdRef.current = nextQueuedTaskId;
+  const staggerIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const retryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const attemptCountRef = useRef<Record<string, number>>({});
+  const triedProxiesRef = useRef<Record<string, string[]>>({});
+  const stopRequestedRef = useRef(false);
+
+  const retailerName = retailerDisplayName(selectedRetailer);
+  const retailerDomain = retailerDomainLabel(selectedRetailer);
+  const retailerGroups = queue.groups.filter(g => g.retailer === selectedRetailer);
+  const visibleRetailerGroups = retailerGroups.filter(item => item.name.toLowerCase().includes(groupSearch.trim().toLowerCase()));
+  const group = retailerGroups.find(item => item.id === selectedId) ?? retailerGroups[0];
+  const status = selectedStatus === 'all'
+    ? { value: 'all' as const, label: 'All', tone: 'neutral' as const }
+    : accountStatuses.find(item => item.value === selectedStatus)!;
+  const tasks = (group?.tasks.filter(task => selectedStatus === 'all' || task.status === selectedStatus) ?? []).filter(task => {
+    const query = taskSearch.trim().toLowerCase();
+    if (!query) return true;
+    return [task.email, task.firstName, task.lastName, task.imapEmail].some(value => value?.toLowerCase().includes(query));
+  });
+  const allTasks = queue.groups.flatMap(g => g.tasks);
+  const runningTask = runningTaskId ? allTasks.find(t => t.id === runningTaskId) ?? null : null;
+  const nextQueuedTask = nextQueuedTaskId ? allTasks.find(t => t.id === nextQueuedTaskId) ?? null : null;
+  const pendingTasksInGroup = group?.tasks.filter(task => task.status === 'pending') ?? [];
+  const failedTasksInGroup = group?.tasks.filter(task => task.status === 'failed') ?? [];
+  const viewingLogsTask = viewingLogsTaskId ? allTasks.find(t => t.id === viewingLogsTaskId) ?? null : null;
+  const connectedImapAccounts = (accounts ?? []).filter(a => a.provider !== 'outlook' && a.connected);
+
+  const date = new Date();
+  const defaultGroupName = `${retailerName} ${date.getMonth() + 1}/${date.getDate()}`;
+
+  useEffect(() => {
+    if (!focusGroupId) return;
+    const focused = queue.groups.find(g => g.id === focusGroupId);
+    if (focused) {
+      setSelectedRetailer(focused.retailer);
+      setSelectedId(focused.id);
+      setSelectedStatus('all');
+      setSelectedTaskIds(new Set());
+    }
+  }, [focusGroupId, queue.groups]);
+
+  function updateStaggerSeconds(nextSec: number) {
+    const clamped = Math.max(0, Math.min(300, Math.round(nextSec)));
+    setStaggerSeconds(clamped);
+    staggerSecondsRef.current = clamped;
+    try {
+      localStorage.setItem(staggerStorageKey, String(clamped));
+    } catch {
+      // ignore
+    }
+  }
+
+  function clearStaggerTimer() {
+    if (staggerIntervalRef.current !== null) {
+      clearInterval(staggerIntervalRef.current);
+      staggerIntervalRef.current = null;
+    }
+    setStaggerCountdown(0);
+    setNextQueuedTaskId('');
+    nextQueuedTaskIdRef.current = '';
+  }
+
+  function clearRetryTimer() {
+    if (retryTimeoutRef.current !== null) {
+      clearTimeout(retryTimeoutRef.current);
+      retryTimeoutRef.current = null;
+    }
+    setRetryingTaskId('');
+    retryingTaskIdRef.current = '';
+  }
+
+  useEffect(() => {
+    return () => {
+      if (staggerIntervalRef.current !== null) clearInterval(staggerIntervalRef.current);
+      if (retryTimeoutRef.current !== null) clearTimeout(retryTimeoutRef.current);
+    };
+  }, []);
+
+  function updateTaskInQueue(taskId: string, updater: (task: AccountTask) => AccountTask) {
+    const currentQueue = queueRef.current;
+    if (currentQueue.error) return;
+    let changed = false;
+    const nextGroups = currentQueue.groups.map(item => {
+      if (!item.tasks.some(t => t.id === taskId)) return item;
+      changed = true;
+      return {
+        ...item,
+        tasks: item.tasks.map(t => (t.id === taskId ? updater(t) : t))
+      };
+    });
+    if (!changed) return;
+    if (saveAccountCreationQueue(nextGroups)) {
+      queueRef.current = { groups: nextGroups, error: '' };
+      onQueueChangeRef.current({ groups: nextGroups, error: '' });
+    }
+  }
+
+  function appendTaskLog(taskId: string, entry: AccountTaskLogEntry) {
+    const prevLogs = taskLogsRef.current[taskId] ?? [];
+    const nextLogs = [...prevLogs, entry].slice(-maxStoredTaskLogs);
+    taskLogsRef.current = { ...taskLogsRef.current, [taskId]: nextLogs };
+    setTaskLogs(prev => ({ ...prev, [taskId]: nextLogs }));
+    return nextLogs;
+  }
+
+  async function launchSingleTask(targetTask: AccountTask, options?: { isRetry?: boolean; attempt?: number }) {
+    if (runningTaskIdRef.current) {
+      setError('Another automation task is already running. Only one task can run at a time.');
+      return;
+    }
+
+    const attempt = options?.attempt ?? 1;
+    const isRetry = Boolean(options?.isRetry);
+    if (!isRetry) {
+      attemptCountRef.current[targetTask.id] = 1;
+      triedProxiesRef.current[targetTask.id] = targetTask.proxy ? [targetTask.proxy] : [];
+    } else {
+      attemptCountRef.current[targetTask.id] = attempt;
+    }
+
+    stopRequestedRef.current = false;
+    runningTaskIdRef.current = targetTask.id;
+    setRunningTaskId(targetTask.id);
+    const taskRetailer = targetTask.retailer || selectedRetailer;
+    const taskRetailerLabel = retailerDisplayName(taskRetailer);
+    const startEntry: AccountTaskLogEntry = {
+      timestamp: new Date().toISOString(),
+      stage: 'init',
+      message: isRetry
+        ? `Attempt ${attempt}/${maxTaskAttempts}: Launching ${taskRetailerLabel} automation for ${targetTask.email}...`
+        : `Launching ${taskRetailerLabel} automation for ${targetTask.email} (Attempt ${attempt}/${maxTaskAttempts})...`
+    };
+    if (isRetry) {
+      appendTaskLog(targetTask.id, startEntry);
+    } else {
+      taskLogsRef.current = { ...taskLogsRef.current, [targetTask.id]: [startEntry] };
+      setTaskLogs(prev => ({ ...prev, [targetTask.id]: [startEntry] }));
+    }
+    setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: startEntry.message }));
+    setError('');
+
+    if (!window.desktopApp?.outlook?.startSignupTask) {
+      setTimeout(() => {
+        setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: 'Desktop app required for automated browser.' }));
+        runningTaskIdRef.current = '';
+        setRunningTaskId('');
+        if (isQueueActiveRef.current && !stopRequestedRef.current) {
+          scheduleNextInQueue();
+        }
+      }, 1500);
+      return;
+    }
+
+    try {
+      const res = await window.desktopApp.outlook.startSignupTask({
+        task: { ...targetTask, retailer: taskRetailer, headless: hideBrowserRef.current }
+      });
+      if (res.error) {
+        setError(res.error);
+        runningTaskIdRef.current = '';
+        setRunningTaskId('');
+        if (isQueueActiveRef.current && !stopRequestedRef.current) {
+          scheduleNextInQueue();
+        }
+      }
+    } catch (err: any) {
+      setError(err?.message || `Could not launch ${taskRetailerLabel} automation.`);
+      runningTaskIdRef.current = '';
+      setRunningTaskId('');
+      if (isQueueActiveRef.current && !stopRequestedRef.current) {
+        scheduleNextInQueue();
+      }
+    }
+  }
+
+  function scheduleNextInQueue() {
+    clearStaggerTimer();
+    if (!isQueueActiveRef.current || stopRequestedRef.current) return;
+
+    const existingTasksById = new Map(queueRef.current.groups.flatMap(g => g.tasks).map(t => [t.id, t]));
+    const remainingIds = queuedTaskIdsRef.current.filter(id => {
+      const t = existingTasksById.get(id);
+      return Boolean(t && t.status !== 'completed');
+    });
+
+    if (remainingIds.length === 0) {
+      queuedTaskIdsRef.current = [];
+      setQueuedTaskIds([]);
+      isQueueActiveRef.current = false;
+      setIsQueueActive(false);
+      return;
+    }
+
+    const [nextId, ...restIds] = remainingIds;
+    queuedTaskIdsRef.current = restIds;
+    setQueuedTaskIds(restIds);
+
+    const nextTask = existingTasksById.get(nextId);
+    if (!nextTask) {
+      scheduleNextInQueue();
+      return;
+    }
+
+    const delay = staggerSecondsRef.current;
+    if (delay <= 0) {
+      void launchSingleTask(nextTask);
+      return;
+    }
+
+    nextQueuedTaskIdRef.current = nextId;
+    setNextQueuedTaskId(nextId);
+    setStaggerCountdown(delay);
+
+    let remaining = delay;
+    staggerIntervalRef.current = setInterval(() => {
+      if (!isQueueActiveRef.current || stopRequestedRef.current) {
+        clearStaggerTimer();
+        return;
+      }
+      remaining -= 1;
+      if (remaining <= 0) {
+        clearStaggerTimer();
+        const latestTask = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === nextId);
+        if (latestTask && latestTask.status !== 'completed') {
+          void launchSingleTask(latestTask);
+        } else {
+          scheduleNextInQueue();
+        }
+      } else {
+        setStaggerCountdown(remaining);
+      }
+    }, 1000);
+  }
+
+  const scheduleNextInQueueRef = useRef(scheduleNextInQueue);
+  scheduleNextInQueueRef.current = scheduleNextInQueue;
+
+  function skipStaggerWait() {
+    const targetId = nextQueuedTaskIdRef.current;
+    clearStaggerTimer();
+    if (!targetId || !isQueueActiveRef.current || stopRequestedRef.current) return;
+    const latestTask = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === targetId);
+    if (latestTask && latestTask.status !== 'completed') {
+      void launchSingleTask(latestTask);
+    } else {
+      scheduleNextInQueue();
+    }
+  }
+
+  function startBatchQueue(tasksToRun: AccountTask[]) {
+    const runnable = tasksToRun.filter(t => t.status !== 'completed');
+    if (!runnable.length) return;
+
+    stopRequestedRef.current = false;
+    isQueueActiveRef.current = true;
+    setIsQueueActive(true);
+    setError('');
+
+    if (runningTaskIdRef.current || nextQueuedTaskIdRef.current) {
+      const existing = new Set([
+        ...(runningTaskIdRef.current ? [runningTaskIdRef.current] : []),
+        ...(nextQueuedTaskIdRef.current ? [nextQueuedTaskIdRef.current] : []),
+        ...queuedTaskIdsRef.current
+      ]);
+      const additions = runnable.map(t => t.id).filter(id => !existing.has(id));
+      if (additions.length) {
+        const nextQueue = [...queuedTaskIdsRef.current, ...additions];
+        queuedTaskIdsRef.current = nextQueue;
+        setQueuedTaskIds(nextQueue);
+      }
+      return;
+    }
+
+    const [firstTask, ...restTasks] = runnable;
+    const restIds = restTasks.map(t => t.id);
+    queuedTaskIdsRef.current = restIds;
+    setQueuedTaskIds(restIds);
+    void launchSingleTask(firstTask);
+  }
+
+  async function handleTaskFailureOrRetry(taskId: string, reason: string) {
+    if (stopRequestedRef.current) {
+      if (runningTaskIdRef.current === taskId) runningTaskIdRef.current = '';
+      setRunningTaskId(curr => (curr === taskId ? '' : curr));
+      return;
+    }
+
+    const currentAttempt = attemptCountRef.current[taskId] ?? 1;
+    const task = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === taskId);
+
+    if (task && currentAttempt < maxTaskAttempts) {
+      const nextAttempt = currentAttempt + 1;
+      attemptCountRef.current[taskId] = nextAttempt;
+      retryingTaskIdRef.current = taskId;
+      setRetryingTaskId(taskId);
+
+      const tried = triedProxiesRef.current[taskId] ?? (task.proxy ? [task.proxy] : []);
+      const { nextProxy, resolvedGroupId, rotated } = await resolveRotatedProxy(task, tried, proxiesRef.current);
+
+      if (stopRequestedRef.current) {
+        clearRetryTimer();
+        if (runningTaskIdRef.current === taskId) runningTaskIdRef.current = '';
+        setRunningTaskId(curr => (curr === taskId ? '' : curr));
+        return;
+      }
+
+      if (nextProxy) {
+        triedProxiesRef.current[taskId] = [...tried, nextProxy];
+      }
+
+      const updatedTask: AccountTask = {
+        ...task,
+        ...(nextProxy !== undefined && { proxy: nextProxy }),
+        ...(resolvedGroupId && !task.proxyGroupId && { proxyGroupId: resolvedGroupId })
+      };
+
+      updateTaskInQueue(taskId, t => ({
+        ...t,
+        ...(nextProxy !== undefined && { proxy: nextProxy }),
+        ...(resolvedGroupId && !t.proxyGroupId && { proxyGroupId: resolvedGroupId })
+      }));
+
+      const proxyNote = rotated
+        ? ` & rotated proxy (${redactProxyForLogs(nextProxy)})`
+        : nextProxy
+          ? ' & reconnecting proxy'
+          : '';
+      appendTaskLog(taskId, {
+        timestamp: new Date().toISOString(),
+        stage: 'retry',
+        message: `Attempt ${currentAttempt}/${maxTaskAttempts} failed (${reason || 'Error'}). Closed browser${proxyNote}. Retrying in ${retryCooldownMs / 1000}s (Attempt ${nextAttempt}/${maxTaskAttempts})...`
+      });
+      setTaskStatusMessages(prev => ({
+        ...prev,
+        [taskId]: `Attempt ${currentAttempt}/${maxTaskAttempts} failed — rotating proxy & retrying (${nextAttempt}/${maxTaskAttempts})...`
+      }));
+
+      retryTimeoutRef.current = setTimeout(() => {
+        retryTimeoutRef.current = null;
+        setRetryingTaskId('');
+        retryingTaskIdRef.current = '';
+        if (stopRequestedRef.current) {
+          if (runningTaskIdRef.current === taskId) runningTaskIdRef.current = '';
+          setRunningTaskId(curr => (curr === taskId ? '' : curr));
+          return;
+        }
+        const latestTask = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === taskId) ?? updatedTask;
+        runningTaskIdRef.current = '';
+        void launchSingleTask(latestTask, { isRetry: true, attempt: nextAttempt });
+      }, retryCooldownMs);
+      return;
+    }
+
+    delete attemptCountRef.current[taskId];
+    delete triedProxiesRef.current[taskId];
+    clearRetryTimer();
+
+    const finalLogs = appendTaskLog(taskId, {
+      timestamp: new Date().toISOString(),
+      stage: 'failed',
+      message: `All ${maxTaskAttempts} attempts failed. Last error: ${reason || 'Signup failed'}`
+    });
+
+    if (runningTaskIdRef.current === taskId) runningTaskIdRef.current = '';
+    setRunningTaskId(curr => (curr === taskId ? '' : curr));
+    updateTaskInQueue(taskId, t => ({
+      ...t,
+      status: 'failed',
+      lastStatusMessage: `Failed after ${maxTaskAttempts} tries: ${reason || 'Signup failed'}`,
+      lastLogs: finalLogs
+    }));
+    if (isQueueActiveRef.current && !stopRequestedRef.current) {
+      scheduleNextInQueueRef.current();
+    }
+  }
+
+  const handleTaskFailureOrRetryRef = useRef(handleTaskFailureOrRetry);
+  handleTaskFailureOrRetryRef.current = handleTaskFailureOrRetry;
+
+  async function handleStopQueue() {
+    stopRequestedRef.current = true;
+    isQueueActiveRef.current = false;
+    setIsQueueActive(false);
+    queuedTaskIdsRef.current = [];
+    setQueuedTaskIds([]);
+    clearStaggerTimer();
+    clearRetryTimer();
+
+    const activeId = runningTaskIdRef.current;
+    if (activeId) {
+      delete attemptCountRef.current[activeId];
+      delete triedProxiesRef.current[activeId];
+      try {
+        await window.desktopApp?.outlook?.stopSignupTask?.({ taskId: activeId });
+      } catch {
+        // ignore
+      }
+      runningTaskIdRef.current = '';
+      setRunningTaskId('');
+    }
+  }
+
+  async function handleShowBrowser(taskId: string) {
+    try {
+      const res = await window.desktopApp?.outlook?.showSignupBrowser?.({ taskId });
+      if (res?.value?.shown) {
+        showToast('Opened the signup browser window.');
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function removeTaskFromQueue(taskId: string) {
+    if (nextQueuedTaskIdRef.current === taskId) {
+      clearStaggerTimer();
+      if (isQueueActiveRef.current && !stopRequestedRef.current) {
+        scheduleNextInQueue();
+      }
+      return;
+    }
+    const nextQueue = queuedTaskIdsRef.current.filter(id => id !== taskId);
+    queuedTaskIdsRef.current = nextQueue;
+    setQueuedTaskIds(nextQueue);
+    if (nextQueue.length === 0 && !runningTaskIdRef.current && !nextQueuedTaskIdRef.current) {
+      isQueueActiveRef.current = false;
+      setIsQueueActive(false);
+    }
+  }
+
+  // Handle external run requests from Create Emails ("Assign & Run Now" or "Run Target Account")
+  useEffect(() => {
+    if (!externalRunRequest?.taskId) return;
+    const targetTask = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === externalRunRequest.taskId);
+    onClearExternalRun?.();
+    if (!targetTask) return;
+    if (runningTaskIdRef.current || nextQueuedTaskIdRef.current) {
+      startBatchQueue([targetTask]);
+    } else {
+      void launchSingleTask(targetTask);
+    }
+  }, [externalRunRequest]);
+
+  // Listen for progress updates belonging to Target account tasks
+  useEffect(() => {
+    const unsub = window.desktopApp?.outlook?.onSignupProgress?.(progress => {
+      if (!progress?.taskId) return;
+      const belongsHere = queueRef.current.groups.some(g => g.tasks.some(t => t.id === progress.taskId));
+      if (!belongsHere) return;
+
+      const entry: AccountTaskLogEntry = {
+        timestamp: progress.timestamp || new Date().toISOString(),
+        stage: progress.stage || 'info',
+        message: progress.message || ''
+      };
+      const nextLogs = appendTaskLog(progress.taskId, entry);
+
+      if (progress.stage !== 'log' && progress.stage !== 'stderr') {
+        setTaskStatusMessages(prev => ({ ...prev, [progress.taskId]: progress.message }));
+        setTaskStatusStages(prev => ({ ...prev, [progress.taskId]: progress.stage || 'info' }));
+      }
+
+      if (progress.status === 'completed') {
+        delete attemptCountRef.current[progress.taskId];
+        delete triedProxiesRef.current[progress.taskId];
+        clearRetryTimer();
+        if (runningTaskIdRef.current === progress.taskId) runningTaskIdRef.current = '';
+        setRunningTaskId(curr => (curr === progress.taskId ? '' : curr));
+        updateTaskInQueue(progress.taskId, t => ({
+          ...t,
+          status: 'completed',
+          lastStatusMessage: progress.message,
+          lastLogs: nextLogs
+        }));
+        if (isQueueActiveRef.current && !stopRequestedRef.current) {
+          scheduleNextInQueueRef.current();
+        }
+      } else if (progress.status === 'failed') {
+        void handleTaskFailureOrRetryRef.current(progress.taskId, progress.message);
+      } else if (progress.status === 'stopped' || progress.stage === 'stopped') {
+        delete attemptCountRef.current[progress.taskId];
+        delete triedProxiesRef.current[progress.taskId];
+        clearRetryTimer();
+        if (runningTaskIdRef.current === progress.taskId) runningTaskIdRef.current = '';
+        setRunningTaskId(curr => (curr === progress.taskId ? '' : curr));
+        updateTaskInQueue(progress.taskId, t => ({
+          ...t,
+          lastStatusMessage: progress.message,
+          lastLogs: nextLogs
+        }));
+      }
+    });
+    return () => unsub?.();
+  }, []);
+
+  function save(groups: AccountCreationGroup[]) {
+    if (queue.error) {
+      setError(queue.error);
+      return false;
+    }
+    if (saveAccountCreationQueue(groups)) {
+      queueRef.current = { groups, error: '' };
+      onQueueChange({ groups, error: '' });
+      setError('');
+      return true;
+    }
+    setError('Could not save the account creation queue on this computer.');
+    return false;
+  }
+
+  function closeForm() {
+    setError('');
+    if (newGroup) setNewGroup(false);
+    else onCloseTask();
+  }
+
+  function pickGroup(id: string, nextStatus: AccountTaskFilter = 'all') {
+    setSelectedId(id);
+    setSelectedStatus(nextStatus);
+    setTaskSearch('');
+    setSelectedTaskIds(new Set());
+    setError('');
+  }
+
+  function createGroup(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = String(new FormData(event.currentTarget).get('name') ?? '').trim();
+    if (!name || retailerGroups.some(item => item.name.toLowerCase() === name.toLowerCase())) {
+      setError(`Enter a unique ${retailerName} group name.`);
+      return;
+    }
+    const id = crypto.randomUUID();
+    if (save([{ id, retailer: selectedRetailer, name, tasks: [] }, ...queue.groups])) {
+      pickGroup(id);
+      closeForm();
+    }
+  }
+
+  function startRenameGroup(target: AccountCreationGroup) {
+    setError('');
+    setRenamingGroupId(target.id);
+    setRenameDraft(target.name);
+  }
+
+  function cancelRenameGroup() {
+    setRenamingGroupId('');
+    setRenameDraft('');
+  }
+
+  function commitRenameGroup(groupId: string) {
+    const cleanName = renameDraft.trim();
+    if (!cleanName) {
+      setError('Group name cannot be empty.');
+      return;
+    }
+    if (retailerGroups.some(item => item.id !== groupId && item.name.toLowerCase() === cleanName.toLowerCase())) {
+      setError(`Enter a unique ${retailerName} group name.`);
+      return;
+    }
+    if (save(queue.groups.map(item => (item.id === groupId ? { ...item, name: cleanName } : item)))) {
+      cancelRenameGroup();
+      showToast(`Renamed group to "${cleanName}".`);
+    }
+  }
+
+  function handleDeleteGroup(groupId: string) {
+    const target = queue.groups.find(item => item.id === groupId);
+    if (!target) return;
+    const count = target.tasks.length;
+    const targetRetailerLabel = retailerDisplayName(target.retailer);
+    const msg = count > 0
+      ? `Delete ${targetRetailerLabel} group "${target.name}" and all ${count} tasks in it? This cannot be undone.`
+      : `Delete ${targetRetailerLabel} group "${target.name}"?`;
+    if (!window.confirm(msg)) return;
+    const remaining = queue.groups.filter(item => item.id !== groupId);
+    const hasRetailerGroup = remaining.some(item => item.retailer === selectedRetailer);
+    const nextGroups = hasRetailerGroup ? remaining : [createPlaceholderAccountGroup(selectedRetailer), ...remaining];
+    if (save(nextGroups)) {
+      if (renamingGroupId === groupId) cancelRenameGroup();
+      if (selectedId === groupId) {
+        const nextForRetailer = nextGroups.find(item => item.retailer === selectedRetailer);
+        setSelectedId(nextForRetailer?.id ?? '');
+        setSelectedTaskIds(new Set());
+      }
+    }
+  }
+
+  function appendTasks(newTasks: AccountTask[], nextStatus: AccountTaskStatus = 'pending') {
+    if (!group) return;
+    if (save(queue.groups.map(item => (item.id === group.id ? { ...item, tasks: [...newTasks, ...item.tasks] } : item)))) {
+      pickGroup(group.id, nextStatus);
+      closeForm();
+    }
+  }
+
+  async function addSingleTask(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!group) return;
+    const form = new FormData(event.currentTarget);
+    const email = String(form.get('email') ?? '').trim().toLowerCase();
+    const password = String(form.get('password') ?? '').trim();
+    const firstName = String(form.get('firstName') ?? '').trim();
+    const lastName = String(form.get('lastName') ?? '').trim();
+    const month = Math.max(1, Math.min(12, parseInt(String(form.get('month') ?? '6'), 10) || 6));
+    const day = Math.max(1, Math.min(31, parseInt(String(form.get('day') ?? '15'), 10) || 15));
+    const year = Math.max(1940, Math.min(2007, parseInt(String(form.get('year') ?? '1995'), 10) || 1995));
+
+    if (!email || !email.includes('@')) {
+      setError('Enter a valid email address.');
+      return;
+    }
+    if (!password) {
+      setError(`Enter a password for this ${retailerName} account.`);
+      return;
+    }
+    if (group.tasks.some(t => t.email.toLowerCase() === email)) {
+      setError(`That email already has a ${retailerName} task in this group.`);
+      return;
+    }
+
+    let assignedProxy: string | undefined;
+    if (singleProxyGroupId) {
+      if (window.desktopApp?.outlook?.getGroupProxyLines) {
+        try {
+          const res = await window.desktopApp.outlook.getGroupProxyLines(singleProxyGroupId);
+          if (res?.value?.length) assignedProxy = res.value[0];
+        } catch {
+          // fallback
+        }
+      }
+      if (!assignedProxy) {
+        const pool = proxies?.proxies?.filter(p => p.groupId === singleProxyGroupId).map(formatProxyLine) ?? [];
+        assignedProxy = pool[0];
+      }
+    }
+
+    const chosenImap = singleImapAccountId
+      ? accounts?.find(a => a.id === singleImapAccountId)
+      : accounts?.find(a => a.email.toLowerCase() === email);
+    const task: AccountTask = {
+      id: crypto.randomUUID(),
+      retailer: selectedRetailer,
+      email,
+      password,
+      firstName: firstName || 'User',
+      lastName: lastName || 'Account',
+      birthdate: { month, day, year },
+      proxyGroupId: singleProxyGroupId || undefined,
+      proxy: assignedProxy,
+      imapAccountId: chosenImap?.id,
+      imapEmail: chosenImap?.email,
+      warmupEnabled: singleWarmup,
+      addedAt: Date.now(),
+      status: 'pending'
+    };
+    appendTasks([task], 'pending');
+  }
+
+  function handleImportFromCreatedEmails() {
+    if (!group || !emailQueue) return;
+    const sourceTasks = emailQueue.groups.flatMap(g => g.tasks).filter(t => importSelectedIds.has(t.id));
+    if (!sourceTasks.length) {
+      setError('Select at least one email account to import.');
+      return;
+    }
+    const existingEmails = new Set(group.tasks.map(t => t.email.toLowerCase()));
+    const toAdd: AccountTask[] = sourceTasks
+      .filter(t => !existingEmails.has(t.email.toLowerCase()))
+      .map(t => ({
+        id: crypto.randomUUID(),
+        retailer: selectedRetailer,
+        email: t.email,
+        password: t.password,
+        firstName: t.firstName,
+        lastName: t.lastName,
+        birthdate: t.birthdate,
+        proxy: t.proxy,
+        proxyGroupId: t.proxyGroupId,
+        imapAccountId: t.imapAccountId,
+        imapEmail: t.imapEmail,
+        sourceEmailTaskId: t.id,
+        warmupEnabled: singleWarmup,
+        addedAt: Date.now(),
+        status: 'pending'
+      }));
+    if (!toAdd.length) {
+      setError(`All selected emails already exist in this ${retailerName} group.`);
+      return;
+    }
+    setImportSelectedIds(new Set());
+    appendTasks(toAdd, 'pending');
+  }
+
+  async function handleStartTask(targetTask: AccountTask) {
+    if (runningTaskIdRef.current === targetTask.id) {
+      await handleStopQueue();
+      return;
+    }
+    if (nextQueuedTaskIdRef.current === targetTask.id || queuedTaskIdsRef.current.includes(targetTask.id)) {
+      removeTaskFromQueue(targetTask.id);
+      return;
+    }
+    if (runningTaskIdRef.current || nextQueuedTaskIdRef.current) {
+      stopRequestedRef.current = false;
+      isQueueActiveRef.current = true;
+      setIsQueueActive(true);
+      const nextQueue = [...queuedTaskIdsRef.current, targetTask.id];
+      queuedTaskIdsRef.current = nextQueue;
+      setQueuedTaskIds(nextQueue);
+      return;
+    }
+    await launchSingleTask(targetTask);
+  }
+
+  function toggleSelectTask(id: string) {
+    setSelectedTaskIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleSelectAll() {
+    if (tasks.every(t => selectedTaskIds.has(t.id))) setSelectedTaskIds(new Set());
+    else setSelectedTaskIds(new Set(tasks.map(t => t.id)));
+  }
+
+  function changeStatus(taskId: string, nextStatus: AccountTaskStatus) {
+    if (!group) return;
+    save(queue.groups.map(item => (item.id === group.id
+      ? { ...item, tasks: item.tasks.map(t => (t.id === taskId ? { ...t, status: nextStatus } : t)) }
+      : item)));
+  }
+
+  function deleteTask(taskId: string) {
+    if (!group) return;
+    save(queue.groups.map(item => (item.id === group.id
+      ? { ...item, tasks: item.tasks.filter(t => t.id !== taskId) }
+      : item)));
+  }
+
+  function bulkChangeStatus(nextStatus: AccountTaskStatus) {
+    if (!group || !selectedTaskIds.size) return;
+    save(queue.groups.map(item => (item.id === group.id
+      ? { ...item, tasks: item.tasks.map(t => (selectedTaskIds.has(t.id) ? { ...t, status: nextStatus } : t)) }
+      : item)));
+    setSelectedTaskIds(new Set());
+  }
+
+  function bulkDeleteTasks() {
+    if (!group || !selectedTaskIds.size) return;
+    save(queue.groups.map(item => (item.id === group.id
+      ? { ...item, tasks: item.tasks.filter(t => !selectedTaskIds.has(t.id)) }
+      : item)));
+    setSelectedTaskIds(new Set());
+  }
+
+  function openTaskContextMenu(event: MouseEvent, task: AccountTask) {
+    const isNextInQueue = nextQueuedTaskId === task.id && staggerCountdown > 0;
+    const isQueued = queuedTaskIds.includes(task.id);
+    const taskRetailerLabel = retailerDisplayName(task.retailer);
+    menu.open(event, [
+      ...(task.status !== 'completed'
+        ? [
+            {
+              label: runningTaskId === task.id
+                ? 'Stop task'
+                : isQueued || isNextInQueue
+                  ? 'Remove from queue'
+                  : runningTaskId || staggerCountdown > 0
+                    ? 'Add to queue'
+                    : `Start ${taskRetailerLabel} signup`,
+              onSelect: () => void handleStartTask(task)
+            },
+            ...(runningTaskId === task.id && retryingTaskId !== task.id
+              ? [{ label: 'Show browser', onSelect: () => void handleShowBrowser(task.id) }]
+              : [])
+          ]
+        : []),
+      { label: 'View logs', onSelect: () => setViewingLogsTaskId(task.id) },
+      { label: 'View details', onSelect: () => setViewingTask(task) },
+      { label: 'Edit task', onSelect: () => setEditingTask(task) },
+      { label: 'Copy email', onSelect: () => { void navigator.clipboard?.writeText(task.email); showToast('Copied email to clipboard.'); } },
+      ...(task.password
+        ? [
+            { label: 'Copy password', onSelect: () => { void navigator.clipboard?.writeText(task.password!); showToast('Copied password to clipboard.'); } },
+            { label: 'Copy email:password', onSelect: () => { void navigator.clipboard?.writeText(`${task.email}:${task.password}`); showToast('Copied email:password to clipboard.'); } }
+          ]
+        : []),
+      { label: 'Add to Saved Emails', onSelect: () => setSaveToLibraryTasks([task]) },
+      ...(task.status !== 'completed' ? [{ label: 'Mark as Completed', onSelect: () => changeStatus(task.id, 'completed') }] : []),
+      ...(task.status !== 'pending' ? [{ label: 'Mark as Pending', onSelect: () => changeStatus(task.id, 'pending') }] : []),
+      ...(task.status !== 'failed' ? [{ label: 'Mark as Failed', onSelect: () => changeStatus(task.id, 'failed') }] : []),
+      { label: 'Delete task', onSelect: () => deleteTask(task.id) }
+    ]);
+  }
+
+  const emailGroupsList = emailQueue?.groups ?? [];
+  const activeImportEmailGroup = emailGroupsList.find(g => g.id === importEmailGroupId) ?? emailGroupsList[0];
+  const importCandidates: EmailCreationTask[] = (activeImportEmailGroup?.tasks ?? []).filter(
+    t => !group?.tasks.some(existing => existing.email.toLowerCase() === t.email.toLowerCase())
+  );
+
+  return (
+    <>
+      <div className="account-creation-workspace">
+        <section className="email-panel account-retailer-strip" aria-label="Retailer accounts">
+          <div className="email-panel-heading">
+            <div>
+              <h2>Retailers</h2>
+              <p className="email-muted">Select a retailer to view its groups and tasks</p>
+            </div>
+          </div>
+          <ul className="account-retailer-list">
+            {RETAILERS.map(retailer => {
+              const count = queue.groups.filter(g => g.retailer === retailer.id).length;
+              const isSelected = selectedRetailer === retailer.id;
+              return (
+                <li
+                  key={retailer.id}
+                  className="account-retailer-item"
+                  data-current={isSelected ? 'true' : undefined}
+                  style={retailer.enabled ? undefined : { opacity: 0.55 }}
+                >
+                  <button
+                    type="button"
+                    disabled={!retailer.enabled}
+                    className="account-retailer-button"
+                    aria-current={isSelected ? 'true' : undefined}
+                    onClick={() => {
+                      if (!retailer.enabled || retailer.id === selectedRetailer) return;
+                      setSelectedRetailer(retailer.id);
+                      const nextGroups = queue.groups.filter(g => g.retailer === retailer.id);
+                      if (!nextGroups.length) {
+                        const created = createPlaceholderAccountGroup(retailer.id);
+                        save([created, ...queue.groups]);
+                        setSelectedId(created.id);
+                      } else {
+                        setSelectedId(nextGroups[0].id);
+                      }
+                      setSelectedStatus('all');
+                      setGroupSearch('');
+                      setTaskSearch('');
+                      setSelectedTaskIds(new Set());
+                      setError('');
+                    }}
+                  >
+                    <span className="email-avatar">
+                      <ShoppingBag size={15} aria-hidden="true" />
+                    </span>
+                    <span className="flex-1 min-w-0">
+                      <span className="flex items-center justify-between gap-2">
+                        <strong>{retailer.name}</strong>
+                        {!retailer.enabled ? (
+                          <span className="email-badge text-[10px]" data-tone="neutral">Soon</span>
+                        ) : (
+                          <span className="account-retailer-count">{count}</span>
+                        )}
+                      </span>
+                      <span className="email-muted text-[11px] truncate">{retailer.description}</span>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+
+        <div className="email-creation-layout account-creation-layout">
+        <section className="email-panel account-group-panel" aria-label={`${RETAILERS.find(item => item.id === selectedRetailer)?.name ?? 'Retailer'} groups`}>
+          <div className="email-panel-heading">
+            <div>
+              <h2>{retailerName} groups</h2>
+              <p className="email-muted">{retailerGroups.length.toLocaleString()} creation {retailerGroups.length === 1 ? 'queue' : 'queues'}</p>
+            </div>
+            <button
+              type="button"
+              className="email-control email-icon-control"
+              aria-label={`Add ${retailerName} group`}
+              title={`Add ${retailerName} group`}
+              onClick={() => { setError(''); setNewGroup(true); }}
+            >
+              <Plus size={16} aria-hidden="true" />
+            </button>
+          </div>
+          <label className="email-search account-group-search">
+            <Search size={15} aria-hidden="true" />
+            <input className="email-field" type="search" aria-label="Search account groups" placeholder="Search groups"
+              value={groupSearch} onChange={event => setGroupSearch(event.target.value)} />
+          </label>
+          {queue.error ? (
+            <p className="email-notice email-error" role="alert">{queue.error}</p>
+          ) : retailerGroups.length ? (
+            <ul className="email-creation-groups account-group-list">
+              {visibleRetailerGroups.map(item => (
+                <li key={item.id} className="email-creation-group group/item" data-current={group?.id === item.id}>
+                  {renamingGroupId === item.id ? (
+                    <form
+                      className="flex items-center gap-1 w-full"
+                      onSubmit={e => {
+                        e.preventDefault();
+                        commitRenameGroup(item.id);
+                      }}
+                    >
+                      <input
+                        aria-label={`Rename ${retailerName} group ${item.name}`}
+                        className="email-field flex-1 min-w-0 py-1 px-2 text-xs min-h-[28px]"
+                        value={renameDraft}
+                        onChange={e => setRenameDraft(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            cancelRenameGroup();
+                          }
+                        }}
+                        maxLength={60}
+                        autoFocus
+                      />
+                      <button
+                        type="submit"
+                        className="p-1.5 rounded-md hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 flex-none"
+                        title="Save group name"
+                        aria-label="Save group name"
+                      >
+                        <Check size={13} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="p-1.5 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 flex-none"
+                        title="Cancel rename"
+                        aria-label="Cancel rename"
+                        onClick={cancelRenameGroup}
+                      >
+                        <X size={13} aria-hidden="true" />
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="flex items-center justify-between gap-1 w-full">
+                      <button
+                        type="button"
+                        className="email-creation-group-name flex-1 min-w-0"
+                        onClick={() => pickGroup(item.id)}
+                        onDoubleClick={() => startRenameGroup(item)}
+                        aria-current={group?.id === item.id ? 'true' : undefined}
+                        title="Click to select · Double-click to rename"
+                      >
+                        <span className="email-avatar"><Folder size={15} aria-hidden="true" /></span>
+                        <span className="truncate"><strong>{item.name}</strong><span className="email-muted">{retailerDomain}</span></span>
+                      </button>
+                      <button
+                        type="button"
+                        className="opacity-0 group-hover/item:opacity-100 focus:opacity-100 p-1.5 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-violet-600 dark:hover:text-violet-400 transition-opacity flex-none"
+                        title={`Rename group "${item.name}"`}
+                        aria-label={`Rename group ${item.name}`}
+                        onClick={e => {
+                          e.stopPropagation();
+                          startRenameGroup(item);
+                        }}
+                      >
+                        <Pencil size={13} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="opacity-0 group-hover/item:opacity-100 focus:opacity-100 p-1.5 rounded-md hover:bg-red-50 dark:hover:bg-red-950/40 text-slate-400 hover:text-red-600 dark:hover:text-red-400 transition-opacity flex-none"
+                        title={`Delete group "${item.name}"`}
+                        aria-label={`Delete group ${item.name}`}
+                        onClick={e => {
+                          e.stopPropagation();
+                          handleDeleteGroup(item.id);
+                        }}
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+                  <div className="email-creation-counts">
+                    {accountStatuses.map(entry => {
+                      const count = item.tasks.filter(task => task.status === entry.value).length;
+                      return (
+                        <button
+                          key={entry.value}
+                          type="button"
+                          className="email-creation-count"
+                          data-tone={entry.tone}
+                          aria-label={count + ' ' + entry.label.toLowerCase() + (count === 1 ? ' task in ' : ' tasks in ') + item.name}
+                          aria-pressed={group?.id === item.id && selectedStatus === entry.value}
+                          onClick={() => pickGroup(item.id, entry.value)}
+                        >
+                          <strong>{count.toLocaleString()}</strong><span>{entry.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </li>
+              ))}
+              {!visibleRetailerGroups.length && <li className="email-empty">No groups match “{groupSearch}”.</li>}
+            </ul>
+          ) : (
+            <p className="email-empty">Create a {retailerName} group, or right-click an email in Create Emails to assign one.</p>
+          )}
+        </section>
+
+        <section className="email-panel account-queue-panel" aria-label={`${retailerName} account creation tasks`}>
+          <div className="email-panel-heading">
+            <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+              <div>
+                <div className="flex items-center gap-1.5">
+                  <h2>{group?.name ?? `${retailerName} account tasks`}</h2>
+                  {group && (
+                    <button
+                      type="button"
+                      className="p-1 rounded-md text-slate-400 hover:text-violet-600 dark:hover:text-violet-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      title={`Rename "${group.name}"`}
+                      aria-label={`Rename ${group.name}`}
+                      onClick={() => startRenameGroup(group)}
+                    >
+                      <Pencil size={13} aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+                {group && (
+                  <p className="email-muted" aria-live="polite">
+                    {tasks.length.toLocaleString()} {selectedStatus === 'all' ? 'total' : status.label.toLowerCase()} {tasks.length === 1 ? 'task' : 'tasks'}
+                  </p>
+                )}
+              </div>
+              {group && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <label
+                    className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none"
+                    title={`Run the browser hidden in the background while creating ${retailerName} accounts`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="rounded border-slate-300 text-violet-600 focus:ring-violet-500 cursor-pointer"
+                      checked={hideBrowser}
+                      onChange={e => {
+                        const next = e.target.checked;
+                        setHideBrowser(next);
+                        hideBrowserRef.current = next;
+                        try {
+                          localStorage.setItem(hideBrowserStorageKey, String(next));
+                        } catch {
+                          // ignore
+                        }
+                      }}
+                    />
+                    <span>Hide browser</span>
+                  </label>
+                  <label
+                    className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300"
+                    title="Delay between finishing one task and starting the next"
+                  >
+                    <span>Stagger:</span>
+                    <select
+                      aria-label={`Stagger delay between ${retailerName} tasks`}
+                      className="email-field py-1 px-2 text-xs min-h-[30px] w-auto"
+                      value={staggerSeconds}
+                      onChange={e => updateStaggerSeconds(Number(e.target.value))}
+                    >
+                      {staggerOptions.map(sec => (
+                        <option key={sec} value={sec}>
+                          {sec === 0 ? 'None (0s)' : `${sec}s`}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {isQueueActive || runningTaskId || staggerCountdown > 0 ? (
+                    <button
+                      type="button"
+                      className="email-control text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center gap-1.5"
+                      onClick={() => void handleStopQueue()}
+                    >
+                      <Square size={12} aria-hidden="true" />
+                      <span>{queuedTaskIds.length > 0 || staggerCountdown > 0 ? 'Stop Queue' : 'Stop Task'}</span>
+                    </button>
+                  ) : (
+                    (selectedStatus === 'failed' ? failedTasksInGroup.length > 0 : pendingTasksInGroup.length > 0) && (
+                      <button
+                        type="button"
+                        className="email-control email-primary text-xs flex items-center gap-1.5"
+                        onClick={() => startBatchQueue(selectedStatus === 'failed' ? failedTasksInGroup : pendingTasksInGroup)}
+                      >
+                        <Play size={13} aria-hidden="true" />
+                        <span>
+                          {selectedStatus === 'failed'
+                            ? `Run All Failed (${failedTasksInGroup.length})`
+                            : `Run All (${pendingTasksInGroup.length})`}
+                        </span>
+                      </button>
+                    )
+                  )}
+                  <button
+                    type="button"
+                    disabled={Boolean(runningTaskId || isQueueActive)}
+                    className="email-control text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center gap-1.5"
+                    title={runningTaskId || isQueueActive ? 'Stop active tasks before deleting group' : `Delete group "${group.name}"`}
+                    onClick={() => handleDeleteGroup(group.id)}
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                    <span>Delete group</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {group && (
+            <div className="account-queue-toolbar">
+              <div className="account-status-tabs" role="tablist" aria-label="Filter account tasks by status">
+                <button type="button" role="tab" aria-selected={selectedStatus === 'all'}
+                  onClick={() => { setSelectedStatus('all'); setSelectedTaskIds(new Set()); }}>
+                  All<span>{group.tasks.length.toLocaleString()}</span>
+                </button>
+                {(['pending', 'completed', 'failed'] as AccountTaskStatus[]).map(value => {
+                  const entry = accountStatuses.find(item => item.value === value)!;
+                  const count = group.tasks.filter(task => task.status === entry.value).length;
+                  return (
+                    <button key={entry.value} type="button" role="tab" aria-selected={selectedStatus === entry.value}
+                      onClick={() => { setSelectedStatus(entry.value); setSelectedTaskIds(new Set()); }}>
+                      {entry.label}<span>{count.toLocaleString()}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <label className="email-search account-task-search">
+                <Search size={15} aria-hidden="true" />
+                <input className="email-field" type="search" aria-label="Search account tasks" placeholder="Search tasks"
+                  value={taskSearch} onChange={event => setTaskSearch(event.target.value)} />
+              </label>
+            </div>
+          )}
+
+          {(isQueueActive || runningTaskId || staggerCountdown > 0) && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 mx-3 mt-3 mb-1 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/30 text-xs"
+              role="status"
+              aria-live="polite"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {staggerCountdown > 0 ? (
+                  <>
+                    <Clock size={14} className="text-amber-600 dark:text-amber-400 flex-none" aria-hidden="true" />
+                    <span className="text-amber-900 dark:text-amber-200 truncate">
+                      Stagger wait: starting {nextQueuedTask ? retailerDisplayName(nextQueuedTask.retailer) : retailerName} for <strong>{nextQueuedTask?.email ?? 'next task'}</strong> in{' '}
+                      <strong>{staggerCountdown}s</strong>
+                      {queuedTaskIds.length > 0 ? ` · ${queuedTaskIds.length} more queued` : ''}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Loader2 size={14} className="animate-spin text-amber-600 dark:text-amber-400 flex-none" aria-hidden="true" />
+                    <span className="text-amber-900 dark:text-amber-200 truncate">
+                      Running {runningTask ? retailerDisplayName(runningTask.retailer) : retailerName} (1 at a time): <strong>{runningTask?.email ?? 'Active task'}</strong>
+                      {queuedTaskIds.length > 0 ? ` · ${queuedTaskIds.length} queued (stagger: ${staggerSeconds}s)` : ''}
+                    </span>
+                  </>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 flex-none">
+                {runningTaskId && retryingTaskId !== runningTaskId && (
+                  <button
+                    type="button"
+                    className={`email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1 ${
+                      taskStatusStages[runningTaskId] === 'captcha_manual' ||
+                      taskStatusStages[runningTaskId] === 'code_manual' ||
+                      taskStatusStages[runningTaskId] === 'verify_link_manual'
+                        ? 'email-primary'
+                        : ''
+                    }`}
+                    onClick={() => void handleShowBrowser(runningTaskId)}
+                  >
+                    <Eye size={12} aria-hidden="true" />
+                    <span>Show Browser</span>
+                  </button>
+                )}
+                {staggerCountdown > 0 && (
+                  <button
+                    type="button"
+                    className="email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1"
+                    onClick={skipStaggerWait}
+                  >
+                    <SkipForward size={12} aria-hidden="true" />
+                    <span>Start Now</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="email-control email-control-sm text-xs py-1 px-2.5 text-red-600 dark:text-red-400"
+                  onClick={() => void handleStopQueue()}
+                >
+                  Stop
+                </button>
+              </div>
+            </div>
+          )}
+
+          {group && selectedTaskIds.size > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 mx-3 mt-3 mb-2 bg-violet-50 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800 rounded-xl text-xs">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-violet-900 dark:text-violet-200">
+                  {selectedTaskIds.size} {selectedTaskIds.size === 1 ? 'account' : 'accounts'} selected
+                </span>
+                <button
+                  type="button"
+                  className="text-violet-600 dark:text-violet-400 hover:underline cursor-pointer ml-1"
+                  onClick={() => setSelectedTaskIds(new Set())}
+                >
+                  Clear selection
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {tasks.some(t => selectedTaskIds.has(t.id) && t.status !== 'completed') && (
+                  <button
+                    type="button"
+                    className="email-control email-primary email-control-sm text-xs py-1 px-2.5 flex items-center gap-1"
+                    onClick={() => {
+                      const chosen = tasks.filter(t => selectedTaskIds.has(t.id) && t.status !== 'completed');
+                      if (chosen.length) {
+                        startBatchQueue(chosen);
+                        setSelectedTaskIds(new Set());
+                      }
+                    }}
+                  >
+                    <Play size={12} aria-hidden="true" />
+                    <span>Run Selected</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1"
+                  aria-haspopup="menu"
+                  onClick={event => {
+                    const chosen = tasks.filter(t => selectedTaskIds.has(t.id));
+                    if (!chosen.length) return;
+                    const withPasswords = chosen.filter(t => Boolean(t.password?.trim()));
+                    menu.open(event, [
+                      {
+                        label: `Copy Email (${chosen.length})`,
+                        onSelect: async () => {
+                          await navigator.clipboard?.writeText(chosen.map(t => t.email).join('\n'));
+                          showToast(`Copied ${chosen.length} ${chosen.length === 1 ? 'email' : 'emails'} to clipboard.`);
+                        }
+                      },
+                      {
+                        label: `Copy Password (${withPasswords.length})`,
+                        disabled: withPasswords.length === 0,
+                        onSelect: async () => {
+                          await navigator.clipboard?.writeText(withPasswords.map(t => t.password!).join('\n'));
+                          showToast(`Copied ${withPasswords.length} ${withPasswords.length === 1 ? 'password' : 'passwords'} to clipboard.`);
+                        }
+                      },
+                      {
+                        label: `Copy Email:Password (${chosen.length})`,
+                        onSelect: async () => {
+                          await navigator.clipboard?.writeText(
+                            chosen.map(t => (t.password ? `${t.email}:${t.password}` : t.email)).join('\n')
+                          );
+                          showToast(`Copied ${chosen.length} email:password ${chosen.length === 1 ? 'entry' : 'entries'} to clipboard.`);
+                        }
+                      }
+                    ]);
+                  }}
+                >
+                  <Copy size={12} aria-hidden="true" />
+                  <span>Copy</span>
+                  <ChevronDown size={12} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1 text-violet-700 dark:text-violet-300 font-medium"
+                  onClick={() => {
+                    const chosen = tasks.filter(t => selectedTaskIds.has(t.id));
+                    if (chosen.length) setSaveToLibraryTasks(chosen);
+                  }}
+                >
+                  <BookmarkPlus size={13} aria-hidden="true" />
+                  <span>Add to Saved Emails</span>
+                </button>
+                <button type="button" className="email-control email-control-sm text-xs py-1 px-2.5" onClick={() => bulkChangeStatus('completed')}>
+                  Mark as Completed
+                </button>
+                <button type="button" className="email-control email-control-sm text-xs py-1 px-2.5" onClick={() => bulkChangeStatus('pending')}>
+                  Mark as Pending
+                </button>
+                <button type="button" className="email-control email-control-sm text-xs py-1 px-2.5" onClick={() => bulkChangeStatus('failed')}>
+                  Mark as Failed
+                </button>
+                <button type="button" className="email-control email-control-sm text-xs py-1 px-2.5 text-red-600 dark:text-red-400" onClick={bulkDeleteTasks}>
+                  Delete selected
+                </button>
+              </div>
+            </div>
+          )}
+
+          {group && tasks.length > 0 ? (
+            <div className="email-task-list">
+              <table className="email-table">
+                <thead>
+                  <tr>
+                    <th className="email-col-select">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all accounts"
+                        checked={tasks.length > 0 && tasks.every(t => selectedTaskIds.has(t.id))}
+                        onChange={toggleSelectAll}
+                        className="rounded border-slate-300 text-violet-600 focus:ring-violet-500 cursor-pointer"
+                      />
+                    </th>
+                    <th className="email-col-account">{retailerName} Account</th>
+                    <th className="email-col-date">Added</th>
+                    <th className="email-col-status">Status</th>
+                    <th className="email-col-actions"><span className="sr-only">Actions</span></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {tasks.map(task => {
+                    const isNextInQueue = nextQueuedTaskId === task.id && staggerCountdown > 0;
+                    const isQueued = queuedTaskIds.includes(task.id);
+                    const proxyGroupLabel = proxyGroupDisplay(task, proxies);
+                    const taskStatus = accountStatuses.find(item => item.value === task.status)!;
+                    const taskRetailerLabel = retailerDisplayName(task.retailer);
+
+                    return (
+                      <tr
+                        key={task.id}
+                        className={selectedTaskIds.has(task.id) ? 'bg-violet-50/50 dark:bg-violet-950/20' : undefined}
+                        onContextMenu={event => {
+                          event.preventDefault();
+                          openTaskContextMenu(event, task);
+                        }}
+                      >
+                        <td className="email-col-select">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${task.email}`}
+                            checked={selectedTaskIds.has(task.id)}
+                            onChange={() => toggleSelectTask(task.id)}
+                            className="rounded border-slate-300 text-violet-600 focus:ring-violet-500 cursor-pointer"
+                          />
+                        </td>
+                        <td className="email-col-account">
+                          <div className="flex items-baseline gap-2 flex-wrap">
+                            <span className="font-semibold text-slate-900 dark:text-slate-100 text-[13px]">{task.email}</span>
+                            {(task.firstName || task.lastName) && (
+                              <span className="text-xs text-slate-500 dark:text-slate-400 font-normal">
+                                {task.firstName} {task.lastName}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-x-2 gap-y-0.5 flex-wrap mt-0.5">
+                            {task.retailer === 'target' && task.birthdate && (
+                              <span>
+                                Circle DOB: {String(task.birthdate.month).padStart(2, '0')}/{String(task.birthdate.day).padStart(2, '0')}
+                              </span>
+                            )}
+                            {task.retailer === 'topps' && task.imapEmail && (
+                              <span className="text-[11px] truncate max-w-[220px]" title={`Verification Inbox: ${task.imapEmail}`}>
+                                Inbox: {task.imapEmail}
+                              </span>
+                            )}
+                            {((task.retailer === 'target' && task.birthdate) || (task.retailer === 'topps' && task.imapEmail)) && proxyGroupLabel && (
+                              <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
+                            )}
+                            {proxyGroupLabel && (
+                              <span className="text-[11px] truncate max-w-[240px]" title={`Proxy Group: ${proxyGroupLabel}`}>
+                                Proxy: {proxyGroupLabel}
+                              </span>
+                            )}
+                            {!proxyGroupLabel && (
+                              <span className="text-[11px]">Proxy: Direct</span>
+                            )}
+                          </div>
+
+                          {runningTaskId === task.id && taskStatusMessages[task.id] && (
+                            <div className="text-xs text-amber-600 dark:text-amber-400 font-medium flex items-center gap-1.5 mt-1">
+                              <Loader2 size={12} className="animate-spin flex-none" />
+                              <span className="truncate" title={taskStatusMessages[task.id]}>{taskStatusMessages[task.id]}</span>
+                              {retryingTaskId !== task.id && (
+                                <button
+                                  type="button"
+                                  className={`text-[11px] flex-none ml-1 cursor-pointer hover:underline ${
+                                    taskStatusStages[task.id] === 'captcha_manual' ||
+                                    taskStatusStages[task.id] === 'code_manual' ||
+                                    taskStatusStages[task.id] === 'verify_link_manual'
+                                      ? 'font-bold text-amber-700 dark:text-amber-300 underline'
+                                      : 'text-violet-600 dark:text-violet-400'
+                                  }`}
+                                  onClick={() => void handleShowBrowser(task.id)}
+                                >
+                                  Show browser
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="text-[11px] text-violet-600 dark:text-violet-400 hover:underline flex-none ml-1 cursor-pointer"
+                                onClick={() => setViewingLogsTaskId(task.id)}
+                              >
+                                View logs
+                              </button>
+                            </div>
+                          )}
+
+                          {runningTaskId !== task.id && task.lastStatusMessage && (
+                            <div className={`text-xs flex items-center gap-1.5 mt-1 ${task.status === 'failed' ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                              <span className="truncate max-w-[460px]" title={task.lastStatusMessage}>{task.lastStatusMessage}</span>
+                              {((taskLogs[task.id]?.length ?? 0) > 0 || (task.lastLogs?.length ?? 0) > 0) && (
+                                <button
+                                  type="button"
+                                  className="text-[11px] text-violet-600 dark:text-violet-400 hover:underline flex-none cursor-pointer"
+                                  onClick={() => setViewingLogsTaskId(task.id)}
+                                >
+                                  View logs
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="email-col-date">
+                          <time dateTime={new Date(task.addedAt).toISOString()}>{taskDateFormat.format(task.addedAt)}</time>
+                        </td>
+                        <td className="email-col-status">
+                          <span
+                            className="email-badge"
+                            data-tone={
+                              runningTaskId === task.id || isNextInQueue
+                                ? 'active'
+                                : isQueued
+                                  ? 'warning'
+                                  : taskStatus.tone
+                            }
+                          >
+                            {retryingTaskId === task.id
+                              ? `Retrying (${attemptCountRef.current[task.id] ?? 2}/${maxTaskAttempts})`
+                              : runningTaskId === task.id
+                                ? (attemptCountRef.current[task.id] ?? 1) > 1
+                                  ? `Running (${attemptCountRef.current[task.id]}/${maxTaskAttempts})`
+                                  : 'Running'
+                                : isNextInQueue
+                                  ? `Next (${staggerCountdown}s)`
+                                  : isQueued
+                                    ? 'Queued'
+                                    : taskStatus.label}
+                          </span>
+                        </td>
+                        <td className="email-col-actions">
+                          <div className="flex items-center justify-end gap-1">
+                            {task.status !== 'completed' && (
+                              <button
+                                type="button"
+                                className="email-quiet email-icon-control"
+                                title={
+                                  runningTaskId === task.id
+                                    ? 'Pause task'
+                                    : isQueued || isNextInQueue
+                                      ? 'Remove from queue'
+                                      : runningTaskId || staggerCountdown > 0
+                                        ? 'Add to queue'
+                                        : `Start ${taskRetailerLabel} signup`
+                                }
+                                aria-label={(runningTaskId === task.id ? 'Pause task' : `Start ${taskRetailerLabel} signup`) + ' for ' + task.email}
+                                onClick={() => void handleStartTask(task)}
+                              >
+                                {runningTaskId === task.id ? (
+                                  <Pause size={16} className="text-amber-500" aria-hidden="true" />
+                                ) : isQueued || isNextInQueue ? (
+                                  <Clock size={16} className="text-amber-600 dark:text-amber-400" />
+                                ) : (
+                                  <Play size={16} className="text-emerald-600 hover:text-emerald-500 dark:text-emerald-400" />
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="email-quiet email-icon-control"
+                              title="View task logs"
+                              aria-label={'View logs for ' + task.email}
+                              onClick={() => setViewingLogsTaskId(task.id)}
+                            >
+                              <FileText
+                                size={15}
+                                aria-hidden="true"
+                                className={((taskLogs[task.id]?.length ?? 0) > 0 || (task.lastLogs?.length ?? 0) > 0) ? 'text-violet-600 dark:text-violet-400' : 'opacity-60'}
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              className="email-quiet email-icon-control"
+                              aria-haspopup="menu"
+                              aria-label={'Actions for ' + task.email}
+                              onClick={event => openTaskContextMenu(event, task)}
+                            >
+                              <Ellipsis size={17} aria-hidden="true" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="email-empty">
+              <ListChecks size={24} aria-hidden="true" />
+              <p>
+                {group
+                  ? taskSearch.trim()
+                    ? `No tasks match “${taskSearch.trim()}”.`
+                    : selectedStatus === 'all'
+                      ? `No ${retailerName} tasks`
+                      : 'No ' + status.label.toLowerCase() + ' ' + retailerName + ' tasks'
+                  : `Create a ${retailerName} group, or right-click a created email in Create Emails to assign it here.`}
+              </p>
+            </div>
+          )}
+        </section>
+      </div>
+      </div>
+
+      {menu.menu}
+
+      {viewingTask && (
+        <AccountTaskDetailsDialog task={viewingTask} proxies={proxies} onClose={() => setViewingTask(null)} />
+      )}
+
+      {viewingLogsTask && (
+        <SharedTaskLogsDialog
+          task={viewingLogsTask}
+          headerLabel={`${retailerDisplayName(viewingLogsTask.retailer)} Account Creation Logs`}
+          proxies={proxies}
+          liveLogs={taskLogs[viewingLogsTask.id]}
+          isRunning={runningTaskId === viewingLogsTask.id}
+          onClose={() => setViewingLogsTaskId('')}
+        />
+      )}
+
+      {editingTask && (
+        <AccountTaskEditDialog
+          task={editingTask}
+          proxies={proxies}
+          accounts={accounts}
+          onSave={updated => {
+            if (!group) return;
+            save(queue.groups.map(item => (item.id === group.id
+              ? { ...item, tasks: item.tasks.map(t => (t.id === updated.id ? updated : t)) }
+              : item)));
+            setEditingTask(null);
+          }}
+          onClose={() => setEditingTask(null)}
+        />
+      )}
+
+      {saveToLibraryTasks && saveToLibraryTasks.length > 0 && (
+        <SaveToSavedEmailsDialog
+          selectedTasks={saveToLibraryTasks}
+          defaultGroupName={group?.name}
+          onClose={() => setSaveToLibraryTasks(null)}
+          onSaved={() => {
+            setSaveToLibraryTasks(null);
+            setSelectedTaskIds(new Set());
+          }}
+        />
+      )}
+
+      {newGroup && (
+        <EmailDialog title={`New ${retailerName} group`} onClose={closeForm}>
+          <form className="space-y-3" onSubmit={createGroup}>
+            <label className="email-form-field">
+              Group name
+              <input className="email-field" name="name" placeholder={defaultGroupName} maxLength={60} required autoFocus />
+            </label>
+            <div className="email-form-field"><span>Retailer</span><p>{retailerDomain}</p></div>
+            {error && <p role="alert" className="email-error">{error}</p>}
+            <button type="submit" className="email-control email-primary">Create group</button>
+          </form>
+        </EmailDialog>
+      )}
+
+      {addingTask && group && (
+        <EmailDialog
+          title={`Add ${retailerName} account task`}
+          onClose={closeForm}
+          className={addMode === 'from-emails' ? 'w-[min(48rem,calc(100%-2rem))]' : 'w-[min(38rem,calc(100%-2rem))]'}
+        >
+          <div className="email-task-modes mb-3" role="group" aria-label="Task source">
+            <button
+              type="button"
+              className="email-control"
+              aria-pressed={addMode === 'from-emails'}
+              onClick={() => { setError(''); setAddMode('from-emails'); }}
+            >
+              From Created Emails
+            </button>
+            <button
+              type="button"
+              className="email-control"
+              aria-pressed={addMode === 'single'}
+              onClick={() => { setError(''); setAddMode('single'); }}
+            >
+              Single task
+            </button>
+          </div>
+
+          {addMode === 'from-emails' ? (
+            <div className="space-y-3">
+              {emailGroupsList.length === 0 ? (
+                <p className="email-muted text-xs">No email creation groups found yet. Create or import emails in Create Emails first, or use Single task.</p>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="email-form-field flex-1">
+                      Source Email Group
+                      <select
+                        className="email-field"
+                        value={activeImportEmailGroup?.id ?? ''}
+                        onChange={e => { setImportEmailGroupId(e.target.value); setImportSelectedIds(new Set()); }}
+                      >
+                        {emailGroupsList.map(eg => (
+                          <option key={eg.id} value={eg.id}>
+                            {eg.name} ({eg.tasks.length} emails)
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="flex items-center gap-2 pt-4">
+                      <button
+                        type="button"
+                        className="email-control text-xs"
+                        onClick={() => {
+                          if (importCandidates.every(c => importSelectedIds.has(c.id))) {
+                            setImportSelectedIds(new Set());
+                          } else {
+                            setImportSelectedIds(new Set(importCandidates.map(c => c.id)));
+                          }
+                        }}
+                      >
+                        {importCandidates.length > 0 && importCandidates.every(c => importSelectedIds.has(c.id))
+                          ? 'Deselect all'
+                          : `Select all (${importCandidates.length})`}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="max-h-[260px] overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 divide-y divide-slate-200 dark:divide-slate-700 text-xs">
+                    {importCandidates.length === 0 ? (
+                      <p className="p-4 text-center email-muted">All emails in this group are already added to {group.name}.</p>
+                    ) : (
+                      importCandidates.map(cand => (
+                        <label key={cand.id} className="flex items-center gap-2.5 p-2.5 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/60">
+                          <input
+                            type="checkbox"
+                            className="rounded border-slate-300 text-violet-600 focus:ring-violet-500"
+                            checked={importSelectedIds.has(cand.id)}
+                            onChange={() => {
+                              setImportSelectedIds(prev => {
+                                const next = new Set(prev);
+                                if (next.has(cand.id)) next.delete(cand.id);
+                                else next.add(cand.id);
+                                return next;
+                              });
+                            }}
+                          />
+                          <div className="flex-1 min-w-0">
+                            <div className="font-medium truncate">{cand.email}</div>
+                            <div className="email-muted truncate">
+                              {[cand.firstName, cand.lastName].filter(Boolean).join(' ') || 'No name'} · Status: {cand.status}
+                            </div>
+                          </div>
+                        </label>
+                      ))
+                    )}
+                  </div>
+
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      className="rounded border-slate-300 text-violet-600 focus:ring-violet-500"
+                      checked={singleWarmup}
+                      onChange={e => setSingleWarmup(e.target.checked)}
+                    />
+                    <span>Enable post-signup random product search warmup</span>
+                  </label>
+
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button type="button" className="email-control" onClick={closeForm}>Cancel</button>
+                    <button
+                      type="button"
+                      className="email-control email-primary"
+                      disabled={importSelectedIds.size === 0}
+                      onClick={handleImportFromCreatedEmails}
+                    >
+                      Add {importSelectedIds.size || ''} to {group.name}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : (
+            <form className="space-y-3" onSubmit={e => void addSingleTask(e)}>
+              <label className="email-form-field">
+                Email Address
+                <input className="email-field" type="email" name="email" maxLength={254} required autoFocus />
+              </label>
+              <label className="email-form-field">
+                Password
+                <input className="email-field font-mono text-xs" type="text" name="password" required />
+              </label>
+              <div className="grid grid-cols-2 gap-3">
+                <label className="email-form-field">
+                  First Name
+                  <input className="email-field" type="text" name="firstName" placeholder="Parker" />
+                </label>
+                <label className="email-form-field">
+                  Last Name
+                  <input className="email-field" type="text" name="lastName" placeholder="Torres" />
+                </label>
+              </div>
+              {selectedRetailer === 'target' ? (
+                <div className="grid grid-cols-3 gap-2">
+                  <label className="email-form-field">
+                    Birth Month
+                    <input className="email-field" type="number" name="month" min={1} max={12} defaultValue={6} />
+                  </label>
+                  <label className="email-form-field">
+                    Birth Day
+                    <input className="email-field" type="number" name="day" min={1} max={31} defaultValue={15} />
+                  </label>
+                  <label className="email-form-field">
+                    Birth Year
+                    <input className="email-field" type="number" name="year" min={1940} max={2007} defaultValue={1995} />
+                  </label>
+                </div>
+              ) : (
+                <label className="email-form-field">
+                  Verification IMAP Inbox (optional — auto-matches connected Outlook/IMAP)
+                  <select className="email-field" value={singleImapAccountId} onChange={e => setSingleImapAccountId(e.target.value)}>
+                    <option value="">Auto-match email address (or manual)</option>
+                    {connectedImapAccounts.map(acc => (
+                      <option key={acc.id} value={acc.id}>{acc.email} ({acc.provider})</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <label className="email-form-field">
+                Proxy Group
+                <select className="email-field" value={singleProxyGroupId} onChange={e => setSingleProxyGroupId(e.target.value)}>
+                  <option value="">Direct (no proxy)</option>
+                  {proxies?.groups?.map(g => (
+                    <option key={g.id} value={g.id}>{g.name} ({g.count})</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="rounded border-slate-300 text-violet-600 focus:ring-violet-500"
+                  checked={singleWarmup}
+                  onChange={e => setSingleWarmup(e.target.checked)}
+                />
+                <span>Enable post-signup browsing warmup</span>
+              </label>
+              <button type="submit" className="email-control email-primary">Add {retailerName} task</button>
+            </form>
+          )}
+
+          {error && <p role="alert" className="email-error mt-2">{error}</p>}
+        </EmailDialog>
+      )}
+
+      {error && !newGroup && !addingTask && <p role="alert" className="email-notice email-error">{error}</p>}
+    </>
+  );
+}

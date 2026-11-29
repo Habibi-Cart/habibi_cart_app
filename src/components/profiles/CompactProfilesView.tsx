@@ -1,0 +1,48 @@
+import {compactProfileActions} from './profileUiActions';
+import {useCallback,useEffect,useMemo,useRef,useState} from 'react';
+import {MoreHorizontal, Pencil, UserRound, MapPin, CreditCard, SlidersHorizontal, StickyNote} from 'lucide-react';
+
+import type {Profile} from '../../types';
+import {useProfileStore} from '../../store/useProfileStore';
+import {SingleProfileModal} from './SingleProfileModal';
+import {GroupEmblem,ProfileStatusBadge} from './ProfilePresentation';
+import {useContextMenu} from '../common/ContextMenu';
+import {profileMenuItems} from './profileActions';
+import {allowProfileNavigation,registerProfileNavigationGuard} from './profileUiPreferences';
+import {ProfilePagination,useProfilePage} from './ProfilePagination';
+
+export function CompactProfilesView({profiles,pageKey,showGroup=false}:{profiles:Profile[];pageKey:string;showGroup?:boolean}){
+ const groups=useProfileStore(s=>s.groups),selected=useProfileStore(s=>s.selectedProfileIds),toggle=useProfileStore(s=>s.toggleSelectProfile);
+ const groupMap=useMemo(()=>new Map(groups.map(g=>[g.id,g])),[groups]);const [id,setId]=useState(profiles[0]?.id),[revision,setRevision]=useState(0),[dirty,setDirty]=useState(false),[editing,setEditing]=useState(false),[tab,setTab]=useState('Details');const dirtyRef=useRef(false);const context=useContextMenu();
+ const current=profiles.find(p=>p.id===id)||profiles[0],pagination=useProfilePage(profiles.length,pageKey),visible=profiles.slice(pagination.start,pagination.end);
+ const orderedIds=useMemo(()=>profiles.map(p=>p.id),[profiles]);
+ const selectedSet=useMemo(()=>new Set(selected),[selected]);
+ const select=useCallback((profileId:string,shiftKey:boolean)=>toggle(profileId,{orderedIds,shiftKey,scopeKey:'compact:'+pageKey}),[toggle,orderedIds,pageKey]);
+ const reset=useCallback(()=>{dirtyRef.current=false;setDirty(false);setEditing(false);setRevision(n=>n+1);},[]);
+ const changeDirty=useCallback((value:boolean)=>{dirtyRef.current=value;setDirty(value);},[]);
+ useEffect(()=>registerProfileNavigationGuard(()=>{if(!dirtyRef.current)return true;if(!window.confirm('You have unsaved profile changes. Choose Cancel to keep editing and save your changes, or OK to discard them.'))return false;dirtyRef.current=false;setDirty(false);setEditing(false);setRevision(n=>n+1);return true;}),[]);
+ useEffect(()=>{const leave=(e:BeforeUnloadEvent)=>{if(dirtyRef.current){e.preventDefault();e.returnValue='';}};window.addEventListener('beforeunload',leave);return ()=>window.removeEventListener('beforeunload',leave);},[]);
+ const menuFor=(profile:Profile)=>[{label:'Edit profile',icon:Pencil,onSelect:()=>{if(current?.id===profile.id&&editing)return;if(allowProfileNavigation()){setId(profile.id);setEditing(true);}}},...compactProfileActions(profileMenuItems(profile,profiles))];
+ return <div className="hc-compact"><section className="hc-profile-list hc-panel" aria-label="Compact profile list"><div className="hc-list-scroll">{visible.map(p=><div data-profile-card key={p.id} className={`hc-profile-row ${current?.id===p.id?'is-current':''} ${selectedSet.has(p.id)?'is-selected':''}`} onContextMenu={e=>context.open(e,menuFor(p))}>
+ <button className="hc-profile-choice" aria-label={'Review profile '+p.profileName} aria-description={showGroup ? groupMap.get(p.groupId)?.name || 'Unassigned' : undefined} aria-pressed={current?.id===p.id} onClick={e=>{if(e.shiftKey){e.preventDefault();select(p.id,true);return;}if(current?.id!==p.id&&allowProfileNavigation()){setEditing(false);setId(p.id);}}}><GroupEmblem group={groupMap.get(p.groupId)}/><span className="hc-profile-identity"><strong>{p.profileName}</strong>{showGroup&&<small title={groupMap.get(p.groupId)?.name}>{groupMap.get(p.groupId)?.name||'Unassigned'}</small>}<small>{p.shippingName || (p.email!==p.profileName?p.email:'No recipient name assigned')}</small></span></button>
+ {!showGroup&&<span className="hc-group"><i style={{background:groupMap.get(p.groupId)?.color||'#7c3aed'}}/>{groupMap.get(p.groupId)?.name||'Unassigned'}</span>}<ProfileStatusBadge profile={p}/><button className="hc-icon" aria-label={'Actions for '+p.profileName} onClick={e=>context.open(e,menuFor(p))}><MoreHorizontal size={19}/></button><button className="hc-row-selection hc-check" aria-label={'Select profile '+p.profileName} aria-pressed={selectedSet.has(p.id)} title="Shift-click to select or clear a range" onClick={e=>select(p.id,e.shiftKey)}>{selectedSet.has(p.id)?'✓':''}</button>
+ </div>)}{!profiles.length&&<div className="hc-empty"><strong>No profiles found</strong><p>{showGroup?'Try another name, email, or city.':'Adjust your filters or create a profile.'}</p></div>}</div><ProfilePagination {...pagination}/></section>
+ <div className="hc-detail-slot">{current?<><span className="hc-unsaved" role="status">{dirty?'Unsaved changes':''}</span>{editing ? <SingleProfileModal key={current.id+':'+revision} panelProfileId={current.id} onDismiss={reset} onDirtyChange={changeDirty} initialPanelTab={tab}/> : <ProfileReadOnlyPanel profile={current} group={groupMap.get(current.groupId)} tab={tab} onTab={setTab} onEdit={()=>setEditing(true)} onMenu={e=>context.open(e,menuFor(current))}/> }</>:<div className="hc-panel hc-empty"><h2>Select a profile</h2><p>Its editable details will appear here.</p></div>}</div>{context.menu}</div>;
+}
+
+const profileTabs = [ ['Details',UserRound], ['Shipping',MapPin], ['Billing',CreditCard], ['Settings',SlidersHorizontal], ['Notes',StickyNote] ] as const;
+function ProfileReadOnlyPanel({profile:p,group,tab,onTab,onEdit,onMenu}:{profile:Profile;group?:import('../../types').Group;tab:string;onTab:(tab:string)=>void;onEdit:()=>void;onMenu:(event:React.MouseEvent<HTMLButtonElement>)=>void}){
+ const card=useProfileStore(s=>s.cards.find(c=>c.id===p.cardId));
+ const field=(name:string,value?:string)=> <div className="hc-view-field" key={name}><dt>{name}</dt><dd>{value?.trim()||'—'}</dd></div>;
+ const section=(heading:string,fields:React.ReactNode)=> <section className="hc-details-section"><h3>{heading}</h3><dl className="hc-details-grid">{fields}</dl></section>;
+ return <section className="hc-editor hc-panel hc-profile-readonly" aria-label="Selected profile details"><div className="hc-editor-inner flex flex-col min-h-0 w-full">
+ <header className="hc-editor-header"><GroupEmblem group={group} large/><div className="min-w-0 flex-1"><h2 title={p.profileName}>{p.profileName}</h2><ProfileStatusBadge profile={p}/></div><button type="button" className="hc-button" onClick={onEdit}><Pencil size={15}/>Edit</button><button type="button" className="hc-icon" aria-label="Selected profile actions" onClick={onMenu}><MoreHorizontal size={21}/></button></header>
+ <nav className="hc-editor-tabs" role="tablist" aria-label="Profile details tabs" onKeyDown={e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();const names=profileTabs.map(([label])=>label),i=names.indexOf(tab as typeof names[number]),next=e.key==='Home'?0:e.key==='End'?names.length-1:(i+(e.key==='ArrowRight'?1:names.length-1))%names.length;onTab(names[next]);e.currentTarget.querySelectorAll('button')[next]?.focus();}}>{profileTabs.map(([name,Icon])=><button type="button" key={name} role="tab" aria-selected={tab===name} tabIndex={tab===name?0:-1} onClick={()=>onTab(name)}><Icon size={15}/>{name}</button>)}</nav>
+ <div className="hc-profile-readonly-body" role="tabpanel" aria-label={tab}>
+ {tab==='Details'&&<>{section('Profile information',[field('Profile name',p.profileName),field('Group',group?.name),field('Status',p.status==='incomplete'?'Incomplete':'Active')])}{section('Contact information',[field('First name',p.shippingFirstName),field('Last name',p.shippingLastName),field('Shipping name',p.shippingName),field('Billing name',p.billingName||(p.billingSameAsShipping?p.shippingName:undefined)),field('Email address',p.email),field('Phone',p.shippingPhone)])}</>}
+ {tab==='Shipping'&&section('Shipping address',[field('Recipient',p.shippingName),field('Phone',p.shippingPhone),field('Street address',p.shippingAddress1),field('Address line 2',p.shippingAddress2),field('City',p.shippingCity),field('State',p.shippingState),field('ZIP / Postal code',p.shippingZip),field('Country',p.shippingCountry)])}
+ {tab==='Billing'&&<>{section('Billing information',[field('Billing name',p.billingName||(p.billingSameAsShipping?p.shippingName:undefined)),field('Billing phone',p.billingSameAsShipping?p.shippingPhone:p.billingPhone),field('Billing address',p.billingSameAsShipping?'Same as shipping address':p.billingAddress1),!p.billingSameAsShipping&&field('Address line 2',p.billingAddress2),!p.billingSameAsShipping&&field('City',p.billingCity),!p.billingSameAsShipping&&field('State',p.billingState),!p.billingSameAsShipping&&field('ZIP / Postal code',p.billingZip),!p.billingSameAsShipping&&field('Country',p.billingCountry)])}{section('Payment reference',[field('Saved card',card?.nickname||p.cardNickname||'Unassigned'),field('Card ending',card?.last4?'•••• '+card.last4:p.cardNumberLast4?'•••• '+p.cardNumberLast4:undefined),field('Cardholder',card?.cardholderName||p.nameOnCard),field('Card type',card?.brand||p.cardType)])}</>}
+ {tab==='Settings'&&section('Profile options',[field('Group',group?.name),field('Status',p.status==='incomplete'?'Incomplete':'Active'),field('Only one checkout',p.onlyOneCheckout?'Yes':'No')])}
+ {tab==='Notes'&&<section className="hc-details-section"><h3>Profile notes</h3>{p.notes?.length?p.notes.map(n=><p key={n.id} className="hc-view-note">{n.text}</p>):<p className="text-xs text-slate-500">No notes yet. Click Edit to add a note.</p>}</section>}
+ </div><footer className="hc-profile-readonly-footer"><span>Read-only · Click Edit to make changes</span></footer></div></section>;
+}
