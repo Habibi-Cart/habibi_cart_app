@@ -1,27 +1,23 @@
 {
-  "version": "2.9.36",
-  "label": "v2.9.36 (Beta)",
-  "intro": "The Creator workspace now matches the approved Thanksgiving design with cleaner creation groups, tighter task queues, and a more focused account-creation flow. Existing tasks, data, and actions stay in place.",
+  "version": "2.9.37",
+  "label": "v2.9.37 (Beta)",
+  "intro": "This update fixes the Windows shortcut migration for users coming from the older side-by-side Habibi Cart installation. The approved v2.9.36 interface and all saved data remain unchanged.",
   "highlights": [
     [
-      "Create Emails",
-      "A tighter two-column workspace makes creation groups and queued tasks easier to scan, with smaller controls and clearer task actions."
+      "Correct app launch",
+      "Desktop and Start Menu shortcuts are refreshed during installation so they open the newly installed version instead of an older build."
     ],
     [
-      "Create Accounts",
-      "Retailers now appear in a compact horizontal selector, with matching group and task panels below that are ready to support additional retailers."
+      "Legacy migration",
+      "Users updating from the previous side-by-side installer are moved onto the current Windows update path without deleting the older program folder."
     ],
     [
-      "Queue controls",
-      "Task rows include clear play or pause and log controls, while account queues add search and All, Pending, Completed, and Failed views."
+      "Saved data preserved",
+      "Profiles, orders, cards, inboxes, settings, and other local data continue using the same application data location."
     ],
     [
-      "Thanksgiving UI completion",
-      "The remaining approved Emails and Saved Library interactions are included so the refreshed menus behave consistently across the app."
-    ],
-    [
-      "Reliability",
-      "Existing right-click actions, queue persistence, account data, and creation workflows are preserved and covered by the full regression suite."
+      "Thanksgiving interface",
+      "All Creator and Thanksgiving Final Design updates from v2.9.36 remain included."
     ]
   ]
 }

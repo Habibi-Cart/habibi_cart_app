@@ -150,3 +150,17 @@ test('public releases carry only the installers and the Windows update manifest'
   assert.deepEqual(publicReleaseFiles(files), ['/r/Habibi-Cart-Setup-2.1.0.exe', '/r/latest.yml', '/m/Habibi-Cart-2.1.0-mac-universal.dmg']);
   assert.deepEqual(publicReleaseFiles([String.raw`C:\release\latest.yml`, String.raw`C:\release\latest-mac.yml`]), [String.raw`C:\release\latest.yml`]);
 });
+
+test('the Windows installer always migrates legacy shortcuts to the current build', async () => {
+  const [builder, include] = await Promise.all([
+    readFile(new URL('./build-installer.mjs', import.meta.url), 'utf8'),
+    readFile(new URL('../desktop/installer.nsh', import.meta.url), 'utf8')
+  ]);
+  assert.match(builder, /include:\s*path\.join\(projectRoot, 'desktop\/installer\.nsh'\)/);
+  assert.match(builder, /createDesktopShortcut:\s*'always'/);
+  assert.match(include, /!macro customInstall/);
+  assert.match(include, /\$DESKTOP\\\$\{SHORTCUT_NAME\}\.lnk/);
+  assert.match(include, /\$SMPROGRAMS\\\$\{SHORTCUT_NAME\}\.lnk/);
+  assert.equal((include.match(/\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}/g) || []).length >= 4, true);
+  assert.equal((include.match(/WinShell::SetLnkAUMI/g) || []).length, 2);
+});

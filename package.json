@@ -1,7 +1,7 @@
 {
   "name": "habibi-j1gs",
   "private": true,
-  "version": "2.9.36",
+  "version": "2.9.37",
   "description": "Habibi Cart desktop profile dashboard",
   "main": "desktop/main.cjs",
   "type": "module",

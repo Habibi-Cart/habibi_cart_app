@@ -44,10 +44,11 @@ try {
       win: { target: ['nsis'], icon: path.join(projectRoot, 'desktop/icon.ico') },
       nsis: {
         guid: '49a6d1dd-8059-4a19-8379-e8a28b13aa42',
+        include: path.join(projectRoot, 'desktop/installer.nsh'),
         oneClick: true,
         perMachine: false,
         allowElevation: false,
-        createDesktopShortcut: true,
+        createDesktopShortcut: 'always',
         createStartMenuShortcut: true,
         shortcutName: 'Habibi Cart',
         deleteAppDataOnUninstall: false,
