@@ -9,7 +9,9 @@ import { formatAccount } from '../../utils/quickGeneration';
 import { generateRandomFirstName, generateRandomLastName } from '../../data/sampleData';
 import {
   RETAILERS,
+  type AccountCreationGroup,
   type AccountCreationQueueState,
+  type AccountTask,
   type RetailerId
 } from '../../utils/accountCreationStorage';
 import type { EmailAccount, ProxySettings } from '../../types/desktop';
@@ -98,6 +100,12 @@ export interface CreationGroup {
 export interface CreationQueue {
   groups: CreationGroup[];
   error: string;
+}
+
+interface AssignedRetailerEntry {
+  group: AccountCreationGroup;
+  accountTask: AccountTask;
+  label: string;
 }
 
 export function createPlaceholderEmailGroup(): CreationGroup {
@@ -1576,6 +1584,105 @@ function AssignToAccountDialog({
   );
 }
 
+function TaskConnectionsDialog({
+  task,
+  account,
+  retailerEntries,
+  connecting,
+  onConnectEmail,
+  onOpenInbox,
+  onOpenAccountGroup,
+  onRunAccountTask,
+  onClose
+}: {
+  task: Task;
+  account?: EmailAccount;
+  retailerEntries: AssignedRetailerEntry[];
+  connecting: boolean;
+  onConnectEmail?: () => void;
+  onOpenInbox?: () => void;
+  onOpenAccountGroup?: (groupId: string) => void;
+  onRunAccountTask?: (accountTaskId: string) => void;
+  onClose: () => void;
+}) {
+  const emailState = connecting
+    ? 'Connecting to Habibi Cart…'
+    : account?.connected
+      ? 'Email connected'
+      : account
+        ? 'Email added, connection required'
+        : 'Email not connected';
+
+  return (
+    <EmailDialog title={`Connections — ${task.email}`} onClose={onClose}>
+      <div className="space-y-4">
+        <section className="email-info-card" aria-label="Habibi Cart email connection">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 font-semibold">
+                <Link2 size={15} className={account?.connected ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'} aria-hidden="true" />
+                <span>{emailState}</span>
+              </div>
+              <p className="email-muted text-xs mt-1">
+                {account?.connected
+                  ? 'Habibi Cart can read this mailbox in Inboxes.'
+                  : 'Connect this mailbox before Habibi Cart can read its messages.'}
+              </p>
+            </div>
+            {account?.connected && onOpenInbox ? (
+              <button type="button" className="email-control text-xs flex-none" onClick={onOpenInbox}>Open inbox</button>
+            ) : onConnectEmail ? (
+              <button type="button" className="email-control email-primary text-xs flex-none" disabled={connecting} onClick={onConnectEmail}>
+                {connecting ? 'Connecting…' : 'Connect email'}
+              </button>
+            ) : null}
+          </div>
+        </section>
+
+        <section aria-label="Retailer account connections">
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <h3 className="font-semibold text-sm">Retailer accounts</h3>
+            <span className="email-muted text-xs">
+              {retailerEntries.filter(entry => entry.accountTask.status === 'completed').length} connected
+            </span>
+          </div>
+          {retailerEntries.length ? (
+            <div className="space-y-2">
+              {retailerEntries.map(({ group, accountTask, label }) => (
+                <div key={accountTask.id} className="email-info-card flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <ShoppingBag size={14} className={accountTask.status === 'completed' ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'} aria-hidden="true" />
+                      <strong>{label}</strong>
+                      <span className="email-badge" data-tone={accountTask.status === 'completed' ? 'positive' : accountTask.status === 'failed' ? 'danger' : 'warning'}>
+                        {accountTask.status === 'completed' ? 'Connected' : accountTask.status === 'failed' ? 'Failed' : 'Pending'}
+                      </span>
+                    </div>
+                    <p className="email-muted text-xs mt-1">Group: {group.name}</p>
+                  </div>
+                  <div className="flex items-center gap-2 flex-none">
+                    {accountTask.status !== 'completed' && onRunAccountTask && (
+                      <button type="button" className="email-control text-xs" onClick={() => onRunAccountTask(accountTask.id)}>Run</button>
+                    )}
+                    {onOpenAccountGroup && (
+                      <button type="button" className="email-control text-xs" onClick={() => onOpenAccountGroup(group.id)}>Open group</button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="email-empty py-5">
+              <ShoppingBag size={20} aria-hidden="true" />
+              <p>No retailer accounts are assigned to this email yet.</p>
+            </div>
+          )}
+        </section>
+      </div>
+    </EmailDialog>
+  );
+}
+
 export function EmailCreationQueue({
   queue,
   onQueueChange,
@@ -1623,6 +1730,7 @@ export function EmailCreationQueue({
   const [error, setError] = useState('');
   const [viewingTask, setViewingTask] = useState<Task | null>(null);
   const [viewingLogsTaskId, setViewingLogsTaskId] = useState<string>('');
+  const [viewingConnectionsTaskId, setViewingConnectionsTaskId] = useState<string>('');
   const [editingTask, setEditingTask] = useState<Task | null>(null);
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
   const [bulkImapOpen, setBulkImapOpen] = useState(false);
@@ -1682,6 +1790,9 @@ export function EmailCreationQueue({
   const viewingLogsTask = viewingLogsTaskId
     ? allTasks.find(t => t.id === viewingLogsTaskId) ?? null
     : null;
+  const viewingConnectionsTask = viewingConnectionsTaskId
+    ? allTasks.find(t => t.id === viewingConnectionsTaskId) ?? null
+    : null;
   const date = new Date();
   const defaultName = 'Outlook ' + (date.getMonth() + 1) + '/' + date.getDate();
 
@@ -1694,6 +1805,15 @@ export function EmailCreationQueue({
     } catch {
       // ignore
     }
+  }
+
+  function retailerEntriesFor(task: Task): AssignedRetailerEntry[] {
+    return (accountQueue?.groups ?? []).flatMap(targetGroup => {
+      const matched = targetGroup.tasks.find(accountTask => accountTask.email.toLowerCase() === task.email.toLowerCase());
+      if (!matched) return [];
+      const label = RETAILERS.find(retailer => retailer.id === targetGroup.retailer)?.name ?? targetGroup.retailer;
+      return [{ group: targetGroup, accountTask: matched, label }];
+    });
   }
 
   function clearStaggerTimer() {
@@ -2908,12 +3028,8 @@ export function EmailCreationQueue({
                     const isNextInQueue = nextQueuedTaskId === task.id && staggerCountdown > 0;
                     const isQueued = queuedTaskIds.includes(task.id);
                     const proxyGroupLabel = proxyGroupDisplay(task, proxies);
-                    const assignedRetailerEntries = (accountQueue?.groups ?? []).flatMap(g => {
-                      const matched = g.tasks.find(at => at.email.toLowerCase() === task.email.toLowerCase());
-                      if (!matched) return [];
-                      const label = RETAILERS.find(r => r.id === g.retailer)?.name ?? g.retailer;
-                      return [{ group: g, accountTask: matched, label }];
-                    });
+                    const assignedRetailerEntries = retailerEntriesFor(task);
+                    const completedRetailerEntries = assignedRetailerEntries.filter(entry => entry.accountTask.status === 'completed');
 
                     const openRowMenu = (event: MouseEvent) => menu.open(event, [
                       ...(task.status === 'completed'
@@ -3064,47 +3180,59 @@ export function EmailCreationQueue({
                             )}
                           </div>
                         )}
-                        {runningTaskId !== task.id && !isConnectingAccount && task.status === 'completed' && isConnectedAccount && matchedAccount && (
-                          <div className="text-xs text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-1.5 mt-1">
-                            <Check size={12} className="flex-none" />
-                            <span>Connected in Inboxes</span>
-                            {onOpenInbox && (
+                        {runningTaskId !== task.id && (task.status === 'completed' || assignedRetailerEntries.length > 0) && (
+                          <div className="email-task-connections" aria-label={`Connections for ${task.email}`}>
+                            {task.status === 'completed' && (
                               <button
                                 type="button"
-                                className="text-[11px] text-violet-600 dark:text-violet-400 hover:underline flex-none cursor-pointer"
-                                onClick={() => onOpenInbox(matchedAccount)}
+                                className="email-connection-chip"
+                                data-tone={isConnectedAccount ? 'positive' : isConnectingAccount ? 'active' : 'muted'}
+                                disabled={isConnectingAccount}
+                                onClick={() => {
+                                  if (isConnectedAccount && matchedAccount && onOpenInbox) onOpenInbox(matchedAccount);
+                                  else if (!isConnectingAccount) void onConnectTasks?.([task]);
+                                }}
                               >
-                                Open inbox
+                                {isConnectingAccount ? <Loader2 size={11} className="animate-spin" aria-hidden="true" />
+                                  : isConnectedAccount ? <Check size={11} aria-hidden="true" />
+                                    : <Plus size={11} aria-hidden="true" />}
+                                <span>{isConnectingAccount ? 'Email connecting' : isConnectedAccount ? 'Email connected' : 'Email not connected'}</span>
+                              </button>
+                            )}
+                            {assignedRetailerEntries.length === 1 ? (
+                              <button
+                                type="button"
+                                className="email-connection-chip"
+                                data-tone={assignedRetailerEntries[0].accountTask.status === 'completed' ? 'positive' : assignedRetailerEntries[0].accountTask.status === 'failed' ? 'danger' : 'warning'}
+                                onClick={() => onOpenAccountGroup?.(assignedRetailerEntries[0].group.id)}
+                              >
+                                <ShoppingBag size={11} aria-hidden="true" />
+                                <span>{assignedRetailerEntries[0].label} {assignedRetailerEntries[0].accountTask.status === 'completed' ? 'connected' : assignedRetailerEntries[0].accountTask.status}</span>
+                              </button>
+                            ) : assignedRetailerEntries.length > 1 ? (
+                              <button
+                                type="button"
+                                className="email-connection-chip"
+                                data-tone={completedRetailerEntries.length === assignedRetailerEntries.length ? 'positive' : 'active'}
+                                onClick={() => setViewingConnectionsTaskId(task.id)}
+                              >
+                                <ShoppingBag size={11} aria-hidden="true" />
+                                <span>{completedRetailerEntries.length === assignedRetailerEntries.length
+                                  ? `${completedRetailerEntries.length} accounts connected`
+                                  : `${completedRetailerEntries.length} of ${assignedRetailerEntries.length} accounts connected`}</span>
+                              </button>
+                            ) : null}
+                            {(assignedRetailerEntries.length === 1 || (assignedRetailerEntries.length === 0 && (isConnectedAccount || matchedAccount))) && (
+                              <button
+                                type="button"
+                                className="email-connection-details"
+                                onClick={() => setViewingConnectionsTaskId(task.id)}
+                              >
+                                Details
                               </button>
                             )}
                           </div>
                         )}
-                        {assignedRetailerEntries.map(({ group: rGroup, accountTask: rTask, label }) => (
-                          <div key={rTask.id} className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1.5 mt-1">
-                            <ShoppingBag size={11} className={rGroup.retailer === 'topps' ? 'text-blue-500 flex-none' : 'text-red-500 flex-none'} aria-hidden="true" />
-                            <span>
-                              {label} ({rGroup.name}): <strong className="capitalize">{rTask.status}</strong>
-                            </span>
-                            {rTask.status !== 'completed' && onRunAccountTask && (
-                              <button
-                                type="button"
-                                className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium cursor-pointer"
-                                onClick={() => onRunAccountTask(rTask.id)}
-                              >
-                                Run {label}
-                              </button>
-                            )}
-                            {onOpenAccountGroup && (
-                              <button
-                                type="button"
-                                className="text-violet-600 dark:text-violet-400 hover:underline cursor-pointer"
-                                onClick={() => onOpenAccountGroup(rGroup.id)}
-                              >
-                                View
-                              </button>
-                            )}
-                          </div>
-                        ))}
                         {runningTaskId !== task.id && !isConnectingAccount && task.lastStatusMessage && !(task.status === 'completed' && isConnectedAccount) && (
                           <div className={`text-xs flex items-center gap-1.5 mt-1 ${task.status === 'failed' ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'}`}>
                             <span className="truncate max-w-[460px]" title={task.lastStatusMessage}>{task.lastStatusMessage}</span>
@@ -3154,7 +3282,7 @@ export function EmailCreationQueue({
                           {task.status === 'completed' ? (
                             <button
                               type="button"
-                              className="email-quiet email-icon-control"
+                              className={`email-quiet email-icon-control ${!isConnectedAccount && !isConnectingAccount ? 'email-connect-action' : ''}`}
                               disabled={isConnectingAccount}
                               title={
                                 isConnectingAccount
@@ -3273,6 +3401,25 @@ export function EmailCreationQueue({
           onClose={() => setViewingLogsTaskId('')}
         />
       )}
+
+      {viewingConnectionsTask && (() => {
+        const matchedAccount = accounts?.find(account => account.email.toLowerCase() === viewingConnectionsTask.email.toLowerCase());
+        const retailerEntries = retailerEntriesFor(viewingConnectionsTask);
+        const connecting = Boolean(matchedAccount && connectingAccountIds?.includes(matchedAccount.id));
+        return (
+          <TaskConnectionsDialog
+            task={viewingConnectionsTask}
+            account={matchedAccount}
+            retailerEntries={retailerEntries}
+            connecting={connecting}
+            onConnectEmail={onConnectTasks ? () => void onConnectTasks([viewingConnectionsTask]) : undefined}
+            onOpenInbox={matchedAccount?.connected && onOpenInbox ? () => onOpenInbox(matchedAccount) : undefined}
+            onOpenAccountGroup={onOpenAccountGroup}
+            onRunAccountTask={onRunAccountTask}
+            onClose={() => setViewingConnectionsTaskId('')}
+          />
+        );
+      })()}
 
       {saveToLibraryTasks && saveToLibraryTasks.length > 0 && (
         <SaveToSavedEmailsDialog

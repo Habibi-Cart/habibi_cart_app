@@ -477,6 +477,36 @@
 .email-col-actions { width: 108px; min-width: 108px; white-space: nowrap; text-align: right; padding-right: 10px !important; }
 .email-task-address { font-weight: 600; }
 .email-task-date { color: var(--email-muted); font-size: 12px; }
+.email-task-connections { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 5px; }
+.email-connection-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  padding: 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--email-tone, var(--email-muted)) 24%, var(--email-line));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--email-tone, var(--email-muted)) 8%, var(--email-panel));
+  color: var(--email-tone, var(--email-muted));
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.email-connection-chip[data-tone="positive"] { --email-tone: #059669; }
+.email-connection-chip[data-tone="active"] { --email-tone: var(--email-accent); }
+.email-connection-chip[data-tone="warning"] { --email-tone: #d97706; }
+.email-connection-chip[data-tone="danger"] { --email-tone: #dc2626; }
+.email-connection-chip[data-tone="muted"] { --email-tone: var(--email-muted); }
+.email-connection-chip:not(:disabled):hover { filter: brightness(.97); border-color: var(--email-tone); }
+.email-connection-chip:disabled { cursor: wait; opacity: .82; }
+.email-connection-details { color: var(--email-accent); font-size: 10px; font-weight: 650; }
+.email-connection-details:hover { text-decoration: underline; }
+.email-connect-action {
+  border-color: color-mix(in srgb, var(--email-accent) 38%, var(--email-line));
+  background: var(--email-selected);
+  color: var(--email-accent);
+}
 .email-task-modes, .email-test-batch-controls, .email-test-batch-footer { display: flex; flex-wrap: wrap; gap: 8px; }
 .email-task-modes { margin-bottom: 12px; }
 .email-task-modes .email-control[aria-pressed="true"] {

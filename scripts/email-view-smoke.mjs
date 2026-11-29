@@ -202,19 +202,48 @@ try {
   assert.equal(await addTaskButton.isEnabled(), true);
   assert.equal(await page.getByRole('region', { name: 'Email creation tasks', exact: true })
     .getByRole('button', { name: 'Add task', exact: false }).count(), 0);
-  for (const name of ['done', 'failed', 'waiting', 'next']) await addTask(name + '@outlook.com');
-  for (const name of ['done', 'failed']) {
+  for (const name of ['done', 'person000', 'failed', 'waiting', 'next']) await addTask(name + '@outlook.com');
+  for (const name of ['done', 'person000', 'failed']) {
     await page.getByRole('button', { name: 'Actions for ' + name + '@outlook.com', exact: true }).click();
-    await page.getByRole('menuitem', { name: name === 'done' ? 'Mark as Completed' : 'Mark as Failed', exact: true }).click();
+    await page.getByRole('menuitem', { name: name === 'failed' ? 'Mark as Failed' : 'Mark as Completed', exact: true }).click();
   }
   const taskPanel = () => page.getByRole('region', { name: 'Email creation tasks', exact: true });
   await taskPanel().getByText('2 pending tasks', { exact: true }).waitFor();
-  await page.getByRole('button', { name: '1 completed task in Outlook 11/27', exact: true }).click();
+  await page.getByRole('button', { name: '2 completed tasks in Outlook 11/27', exact: true }).click();
   await taskPanel().getByText('done@outlook.com', { exact: true }).waitFor();
+  const disconnectedTask = taskPanel().getByText('done@outlook.com', { exact: true }).locator('xpath=ancestor::tr');
+  const connectedTask = taskPanel().getByText('person000@outlook.com', { exact: true }).locator('xpath=ancestor::tr');
+  assert.match(await disconnectedTask.textContent(), /Email not connected/);
+  assert.equal(await disconnectedTask.getByRole('button', { name: 'Add and connect to Connected Emails for done@outlook.com', exact: true }).count(), 1);
+  assert.match(await connectedTask.textContent(), /Email connected/);
+  assert.equal(await connectedTask.getByRole('button', { name: 'Open inbox for person000@outlook.com', exact: true }).count(), 1);
   await page.getByRole('button', { name: '1 failed task in Outlook 11/27', exact: true }).click();
   await taskPanel().getByText('failed@outlook.com', { exact: true }).waitFor();
   await page.getByRole('button', { name: '2 pending tasks in Outlook 11/27', exact: true }).click();
   assert.equal(await taskPanel().getByText('done@outlook.com', { exact: true }).count(), 0);
+
+  await page.evaluate(() => localStorage.setItem('habibi-retailer-creation-v1', JSON.stringify([
+    { id: 'target-links', retailer: 'target', name: 'Target connected', tasks: [
+      { id: 'target-done-link', retailer: 'target', email: 'done@outlook.com', addedAt: Date.now(), status: 'completed' }
+    ] },
+    { id: 'topps-links', retailer: 'topps', name: 'Topps connected', tasks: [
+      { id: 'topps-done-link', retailer: 'topps', email: 'done@outlook.com', addedAt: Date.now(), status: 'completed' }
+    ] }
+  ])));
+  await page.reload();
+  await go('Creator');
+  await createTab().click();
+  await page.getByRole('button', { name: '2 completed tasks in Outlook 11/27', exact: true }).click();
+  const multiConnectionTask = taskPanel().getByText('done@outlook.com', { exact: true }).locator('xpath=ancestor::tr');
+  await multiConnectionTask.getByRole('button', { name: '2 accounts connected', exact: true }).click();
+  const connections = dialog('Connections — done@outlook.com');
+  await connections.waitFor();
+  assert.equal(await connections.getByText('Target', { exact: true }).count(), 1);
+  assert.equal(await connections.getByText('Topps', { exact: true }).count(), 1);
+  assert.equal(await connections.getByText('Connected', { exact: true }).count(), 2);
+  await page.screenshot({ path: path.join(root, 'build', 'email-creation-connections-light.png') });
+  await connections.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('button', { name: '2 pending tasks in Outlook 11/27', exact: true }).click();
 
   await addCreationGroup('Test batch fixture');
   const savedCreationQueue = () => page.evaluate(() => localStorage.getItem('habibi-email-creation-v1'));
