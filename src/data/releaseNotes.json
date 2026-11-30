@@ -1,23 +1,27 @@
 {
-  "version": "2.9.37",
-  "label": "v2.9.37 (Beta)",
-  "intro": "This update fixes the Windows shortcut migration for users coming from the older side-by-side Habibi Cart installation. The approved v2.9.36 interface and all saved data remain unchanged.",
+  "version": "2.9.38",
+  "label": "v2.9.38 (Beta)",
+  "intro": "This update refreshes Creator with clearer email and account creation flows, stronger queue controls, and the same reliable workflows and saved data.",
   "highlights": [
     [
-      "Correct app launch",
-      "Desktop and Start Menu shortcuts are refreshed during installation so they open the newly installed version instead of an older build."
+      "UI revamp",
+      "Creator has been tightened and polished for a cleaner, faster overall experience."
     ],
     [
-      "Legacy migration",
-      "Users updating from the previous side-by-side installer are moved onto the current Windows update path without deleting the older program folder."
+      "Create Emails",
+      "A smoother flow lets you create emails, connect them to Inboxes, and reuse them for retailer account tasks."
     ],
     [
-      "Saved data preserved",
-      "Profiles, orders, cards, inboxes, settings, and other local data continue using the same application data location."
+      "Create Accounts",
+      "Retailer account creation now supports Target and Topps with clear retailer, group, and task views."
     ],
     [
-      "Thanksgiving interface",
-      "All Creator and Thanksgiving Final Design updates from v2.9.36 remain included."
+      "Queue controls",
+      "Task rows now include play or pause and log controls, plus All, Pending, Completed, and Failed views."
+    ],
+    [
+      "Reliability",
+      "Right-click actions, queue persistence, account data, and creation workflows were preserved and regression-tested."
     ]
   ]
 }

@@ -1300,16 +1300,16 @@ export function AccountCreationQueue({
         </section>
 
         <div className="email-creation-layout account-creation-layout">
-        <section className="email-panel account-group-panel" aria-label={`${RETAILERS.find(item => item.id === selectedRetailer)?.name ?? 'Retailer'} groups`}>
+        <section className="email-panel account-group-panel" aria-label="Groups">
           <div className="email-panel-heading">
             <div>
-              <h2>{retailerName} groups</h2>
+              <h2>Groups</h2>
               <p className="email-muted">{retailerGroups.length.toLocaleString()} creation {retailerGroups.length === 1 ? 'queue' : 'queues'}</p>
             </div>
             <button
               type="button"
               className="email-control email-icon-control"
-              aria-label={`Add ${retailerName} group`}
+              aria-label="Add group"
               title={`Add ${retailerName} group`}
               onClick={() => { setError(''); setNewGroup(true); }}
             >

@@ -435,25 +435,22 @@
   border-color: color-mix(in srgb, var(--email-accent) 42%, var(--email-line));
   background: var(--email-selected);
 }
-.account-creation-layout { grid-template-columns: clamp(210px, 27%, 260px) minmax(0, 1fr); min-height: 0; }
+.account-creation-layout { grid-template-columns: clamp(225px, 32%, 325px) minmax(0, 1fr); min-height: 0; }
 .account-group-panel > .email-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-block: 8px; }
 .account-group-panel > .email-panel-heading h2 { font-size: 14px; }
 .account-group-panel > .email-panel-heading p { font-size: 11px; }
-.account-group-search { flex: none; margin: 6px; }
-.account-group-list { gap: 5px; padding: 0 5px 5px; }
+.account-group-search { flex: none; margin: 7px; }
+.account-group-list { gap: 5px; padding: 5px; }
 .account-group-list .email-creation-group {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 6px;
-  min-height: 57px;
-  padding: 6px;
+  display: block;
+  min-height: 0;
+  padding: 7px;
 }
 .account-group-list .email-creation-group > form { grid-column: 1 / -1; }
-.account-group-list .email-creation-counts { display: flex; gap: 2px; margin-top: 0; }
-.account-group-list .email-creation-count { width: 22px; height: 22px; padding: 0; }
-.account-group-list .email-creation-count strong { font-size: 11px; }
-.account-group-list .email-creation-count span { display: none; }
+.account-group-list .email-creation-counts { display: grid; grid-template-columns: repeat(3, minmax(59px, 1fr)); gap: 5px; margin-top: 7px; }
+.account-group-list .email-creation-count { width: auto; height: auto; padding: 3px 2px; }
+.account-group-list .email-creation-count strong { font-size: 14px; }
+.account-group-list .email-creation-count span { display: block; }
 .account-queue-panel { min-width: 0; }
 .account-queue-panel > .email-panel-heading { padding-block: 8px; }
 .account-queue-toolbar { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 9px; border-bottom: 1px solid var(--email-line); }
