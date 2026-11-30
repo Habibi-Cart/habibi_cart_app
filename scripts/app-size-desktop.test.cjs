@@ -39,7 +39,10 @@ async function fixture() {
     session: { defaultSession: { setPermissionRequestHandler() {}, setPermissionCheckHandler() {} } },
     safeStorage: {}, shell: {}
   };
-  const service = { listProxies: async () => [], resumeBridge: async () => {}, closeBridge() {}, closeLoginTasks() {}, resumeOrders() {}, closeOrders() {} };
+  const service = {
+    listProxies: async () => [], resumeBridge: async () => {}, closeBridge() {}, closeLoginTasks() {},
+    resumeOrders() {}, closeOrders() {}, activeSignupTaskCount: () => 0, stopAllSignupTasks() {}
+  };
   const modules = {
     electron,
     './card-vault.cjs': {}, './updater.cjs': {}, './online-updater.cjs': {},
@@ -48,7 +51,17 @@ async function fixture() {
     './outlook.cjs': { createOutlook: () => service }, './outlook-login-task.cjs': {}, './orders.cjs': {},
     './tracking-pages.cjs': { createTrackingPageReader: () => async () => {} },
     './tracking-scraper.cjs': { createScrapedTrackingReader: () => async () => {} },
-    './product-photo-prepare.cjs': { createProductPhotoPreparer: () => async () => {} }
+    './product-photo-prepare.cjs': { createProductPhotoPreparer: () => async () => {} },
+    './sms-providers.cjs': {
+      createSmsProviderService: () => ({
+        list: async () => ({ defaultProvider: null, providers: [] }),
+        saveProvider: async () => ({}),
+        removeProvider: async () => ({}),
+        setDefault: async () => ({}),
+        checkBalance: async () => ({})
+      }),
+      SmsProviderError: class extends Error {}
+    }
   };
   vm.runInNewContext(mainSource, {
     require: name => Object.hasOwn(modules, name) ? modules[name] : require(name),

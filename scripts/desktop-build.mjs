@@ -36,6 +36,8 @@ export async function prepareDesktopStage(projectRoot, platform) {
     const signupHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/signup-task.py')), { level: 9 }).toString('base64');
     const targetSignupHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/target-signup-task.py')), { level: 9 }).toString('base64');
     const toppsSignupHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/topps-signup-task.py')), { level: 9 }).toString('base64');
+    const riotSignupHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/riot-signup-task.py')), { level: 9 }).toString('base64');
+    const pbandaiSignupHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/pbandai-signup-task.py')), { level: 9 }).toString('base64');
     const bundled = await bundle({
       absWorkingDir: projectRoot,
       entryPoints: ['desktop/main.cjs', 'desktop/preload.cjs'],
@@ -54,7 +56,10 @@ export async function prepareDesktopStage(projectRoot, platform) {
         __PACKED_OUTLOOK_HELPER__: JSON.stringify(outlookHelper),
         __PACKED_SIGNUP_HELPER__: JSON.stringify(signupHelper),
         __PACKED_TARGET_SIGNUP_HELPER__: JSON.stringify(targetSignupHelper),
-        __PACKED_TOPPS_SIGNUP_HELPER__: JSON.stringify(toppsSignupHelper)
+        __PACKED_TOPPS_SIGNUP_HELPER__: JSON.stringify(toppsSignupHelper),
+        __PACKED_RIOT_SIGNUP_HELPER__: JSON.stringify(riotSignupHelper),
+        __PACKED_PBANDAI_SIGNUP_HELPER__: JSON.stringify(pbandaiSignupHelper),
+        __HABIBI_STATS_INGEST_TOKEN__: JSON.stringify(process.env.HABIBI_STATS_INGEST_TOKEN || '')
       }
     });
     const packageRoots = new Set();

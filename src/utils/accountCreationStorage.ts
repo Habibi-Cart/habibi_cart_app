@@ -1,6 +1,7 @@
 import type { TaskBirthdate } from './batchProfileGenerator';
+import type { SmsProviderId } from '../types/desktop';
 
-export type RetailerId = 'target' | 'topps' | 'riot';
+export type RetailerId = 'target' | 'topps' | 'riot' | 'pbandai';
 
 export interface RetailerDefinition {
   id: RetailerId;
@@ -12,7 +13,8 @@ export interface RetailerDefinition {
 export const RETAILERS: readonly RetailerDefinition[] = [
   { id: 'target', name: 'Target', enabled: true, description: 'Target.com account + Target Circle' },
   { id: 'topps', name: 'Topps', enabled: true, description: 'Topps.com (Fanatics ONE) + Email Verify' },
-  { id: 'riot', name: 'Riot Games', enabled: false, description: 'Coming soon' }
+  { id: 'riot', name: 'Riot Games', enabled: true, description: 'Riot Merch + Email OTP' },
+  { id: 'pbandai', name: 'Premium Bandai', enabled: true, description: 'P-Bandai US + Email & SMS OTP' }
 ] as const;
 
 export type AccountTaskStatus = 'pending' | 'completed' | 'failed';
@@ -28,6 +30,9 @@ export interface AccountTask {
   retailer: RetailerId;
   email: string;
   password?: string;
+  username?: string;
+  phone?: string;
+  smsProvider?: SmsProviderId;
   firstName?: string;
   lastName?: string;
   birthdate?: TaskBirthdate;
@@ -38,6 +43,7 @@ export interface AccountTask {
   sourceEmailTaskId?: string;
   warmupEnabled?: boolean;
   addedAt: number;
+  completedAt?: number;
   status: AccountTaskStatus;
   lastStatusMessage?: string;
   lastLogs?: AccountTaskLogEntry[];
@@ -89,13 +95,24 @@ export function readAccountCreationQueue(): AccountCreationQueueState {
     }
     if (raw.length === 0) {
       return {
-        groups: [createPlaceholderAccountGroup('target'), createPlaceholderAccountGroup('topps')],
+        groups: [
+          createPlaceholderAccountGroup('target'),
+          createPlaceholderAccountGroup('topps'),
+          createPlaceholderAccountGroup('riot'),
+          createPlaceholderAccountGroup('pbandai')
+        ],
         error: ''
       };
     }
     const groups: AccountCreationGroup[] = [...raw];
     if (!groups.some(g => g.retailer === 'topps')) {
       groups.push(createPlaceholderAccountGroup('topps'));
+    }
+    if (!groups.some(g => g.retailer === 'riot')) {
+      groups.push(createPlaceholderAccountGroup('riot'));
+    }
+    if (!groups.some(g => g.retailer === 'pbandai')) {
+      groups.push(createPlaceholderAccountGroup('pbandai'));
     }
     return { groups, error: '' };
   } catch {

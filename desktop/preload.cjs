@@ -86,6 +86,13 @@ contextBridge.exposeInMainWorld('desktopApp', {
     disconnect: id => ipcRenderer.invoke('outlook:disconnect', id),
     disconnectMany: input => ipcRenderer.invoke('outlook:disconnectMany', input)
   },
+  sms: {
+    list: () => ipcRenderer.invoke('sms:list'),
+    saveProvider: input => ipcRenderer.invoke('sms:saveProvider', input),
+    removeProvider: input => ipcRenderer.invoke('sms:removeProvider', input),
+    setDefault: input => ipcRenderer.invoke('sms:setDefault', input),
+    checkBalance: input => ipcRenderer.invoke('sms:checkBalance', input)
+  },
   encryptCardCvv: cvv => ipcRenderer.invoke('cards:encryptCvv', cvv),
   decryptCardCvv: encrypted => ipcRenderer.invoke('cards:decryptCvv', encrypted),
   encryptCardNumber: number => ipcRenderer.invoke('cards:encrypt', number),
@@ -101,5 +108,6 @@ contextBridge.exposeInMainWorld('desktopApp', {
   },
   minimize: () => ipcRenderer.send('window:minimize'),
   toggleMaximize: () => ipcRenderer.send('window:toggleMaximize'),
-  close: () => ipcRenderer.send('window:close')
+  close: () => ipcRenderer.send('window:close'),
+  setActiveTasksState: state => ipcRenderer.send('window:activeTasksState', state)
 });

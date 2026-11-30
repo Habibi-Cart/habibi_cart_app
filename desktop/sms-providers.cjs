@@ -1,0 +1,912 @@
+const { createServer } = require('node:http');
+const { randomBytes } = require('node:crypto');
+const { mkdir, readFile, rename, writeFile } = require('node:fs/promises');
+const path = require('node:path');
+
+const SMS_PROVIDERS = [
+  { id: '5sim', name: '5sim', requiresUsername: false, supportsCustomBaseUrl: false, docsHint: '5sim.net API Key' },
+  { id: 'smspool', name: 'SMSPool', requiresUsername: false, supportsCustomBaseUrl: false, docsHint: 'SMSPool API Key' },
+  { id: 'wealthsms', name: 'Wealth SMS', requiresUsername: false, supportsCustomBaseUrl: true, docsHint: 'Wealth SMS API Key' },
+  { id: 'textverified', name: 'TextVerified', requiresUsername: true, supportsCustomBaseUrl: false, docsHint: 'TextVerified v2 API Key + Account Email' }
+];
+
+const VALID_PROVIDER_IDS = new Set(SMS_PROVIDERS.map(p => p.id));
+
+class SmsProviderError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'SmsProviderError';
+  }
+}
+
+function normalizeUsPhone(raw) {
+  const digits = String(raw || '').replace(/\D+/g, '');
+  if (digits.length === 11 && digits.startsWith('1')) return digits.slice(1);
+  if (digits.length >= 10) return digits.slice(-10);
+  return digits;
+}
+
+function extractSixDigitCode(text) {
+  const str = String(text || '');
+  const six = str.match(/\b(\d{6})\b/);
+  if (six) return six[1];
+  const fourToEight = str.match(/\b(\d{4,8})\b/);
+  return fourToEight ? fourToEight[1] : null;
+}
+
+function resolveRelativeUrl(href, base) {
+  if (!href) return '';
+  try {
+    return new URL(String(href), base).toString();
+  } catch {
+    return String(href);
+  }
+}
+
+function maskSecret(secret) {
+  const value = String(secret || '').trim();
+  if (!value) return '';
+  if (value.length <= 6) return '••••••';
+  return `${value.slice(0, 3)}••••${value.slice(-4)}`;
+}
+
+function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = globalThis.fetch }) {
+  let stateCache = null;
+  let writeLock = Promise.resolve();
+  const tvTokenCache = new Map();
+  const serviceListCache = new Map();
+
+  const encryptSecret = value => {
+    const clean = String(value || '').trim();
+    if (!clean) return '';
+    if (safeStorage && typeof safeStorage.isEncryptionAvailable === 'function' && safeStorage.isEncryptionAvailable()) {
+      return `enc:${safeStorage.encryptString(clean).toString('base64')}`;
+    }
+    throw new SmsProviderError('Encrypted OS storage is unavailable for saving SMS API keys.');
+  };
+
+  const decryptSecret = stored => {
+    const raw = String(stored || '');
+    if (!raw) return '';
+    if (raw.startsWith('enc:')) {
+      if (!safeStorage || typeof safeStorage.isEncryptionAvailable !== 'function' || !safeStorage.isEncryptionAvailable()) {
+        throw new SmsProviderError('Could not unlock saved SMS API key on this computer.');
+      }
+      return safeStorage.decryptString(Buffer.from(raw.slice(4), 'base64'));
+    }
+    return raw;
+  };
+
+  const loadState = async () => {
+    if (stateCache) return stateCache;
+    try {
+      const text = await readFile(storePath, 'utf8');
+      const parsed = JSON.parse(text);
+      stateCache = {
+        defaultProvider: VALID_PROVIDER_IDS.has(parsed?.defaultProvider) ? parsed.defaultProvider : null,
+        providers: parsed?.providers && typeof parsed.providers === 'object' ? parsed.providers : {}
+      };
+    } catch {
+      stateCache = { defaultProvider: null, providers: {} };
+    }
+    return stateCache;
+  };
+
+  const persistState = async state => {
+    const dir = path.dirname(storePath);
+    await mkdir(dir, { recursive: true });
+    const tmp = `${storePath}.${randomBytes(6).toString('hex')}.tmp`;
+    await writeFile(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+    await rename(tmp, storePath);
+  };
+
+  const withLock = fn => {
+    const next = writeLock.then(fn, fn);
+    writeLock = next.catch(() => {});
+    return next;
+  };
+
+  const sanitizeProvider = (def, record, defaultProvider) => {
+    let configured = false;
+    let maskedKey = '';
+    if (record?.apiKey) {
+      try {
+        const plain = decryptSecret(record.apiKey);
+        configured = Boolean(plain) && (!def.requiresUsername || Boolean(String(record.username || '').trim()));
+        maskedKey = maskSecret(plain);
+      } catch {
+        configured = false;
+      }
+    }
+    return {
+      id: def.id,
+      name: def.name,
+      requiresUsername: def.requiresUsername,
+      supportsCustomBaseUrl: def.supportsCustomBaseUrl,
+      docsHint: def.docsHint,
+      configured,
+      maskedKey,
+      username: record?.username || '',
+      baseUrl: record?.baseUrl || '',
+      isDefault: defaultProvider === def.id,
+      lastBalance: record?.lastBalance ?? null,
+      lastCurrency: record?.lastCurrency || 'USD',
+      lastCheckedAt: record?.lastCheckedAt || null
+    };
+  };
+
+  const list = async () => {
+    const state = await loadState();
+    return {
+      defaultProvider: state.defaultProvider,
+      providers: SMS_PROVIDERS.map(def => sanitizeProvider(def, state.providers[def.id], state.defaultProvider))
+    };
+  };
+
+  const getCredentials = async providerId => {
+    const state = await loadState();
+    const resolvedId = providerId && VALID_PROVIDER_IDS.has(providerId) ? providerId : state.defaultProvider;
+    if (!resolvedId) {
+      throw new SmsProviderError('No SMS provider selected and no default SMS provider is configured in Settings → SMS Providers.');
+    }
+    const def = SMS_PROVIDERS.find(p => p.id === resolvedId);
+    const rec = state.providers[resolvedId];
+    if (!rec?.apiKey) {
+      throw new SmsProviderError(`${def?.name || resolvedId} is not configured. Add its API key in Settings → SMS Providers.`);
+    }
+    const apiKey = decryptSecret(rec.apiKey);
+    if (!apiKey) {
+      throw new SmsProviderError(`${def?.name || resolvedId} API key is empty. Re-enter it in Settings → SMS Providers.`);
+    }
+    if (def.requiresUsername && !String(rec.username || '').trim()) {
+      throw new SmsProviderError(`${def.name} requires your account email/username alongside the API key.`);
+    }
+    return {
+      id: resolvedId,
+      name: def.name,
+      apiKey,
+      username: String(rec.username || '').trim(),
+      baseUrl: String(rec.baseUrl || '').trim().replace(/\/+$/, '')
+    };
+  };
+
+  const httpJson = async (url, options = {}) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs || 20000);
+    try {
+      const response = await fetchImpl(url, { ...options, signal: controller.signal });
+      const text = await response.text();
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = null;
+      }
+      return { ok: response.ok, status: response.status, headers: response.headers, text, data };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // --- TextVerified v2 Bearer auth ---
+  const getTextVerifiedToken = async creds => {
+    const cacheKey = `${creds.username}:${creds.apiKey.slice(0, 8)}`;
+    const cached = tvTokenCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now() + 30000) {
+      return cached.token;
+    }
+    const res = await httpJson('https://www.textverified.com/api/pub/v2/auth', {
+      method: 'POST',
+      headers: {
+        'X-API-KEY': creds.apiKey,
+        'X-API-USERNAME': creds.username,
+        'Accept': 'application/json'
+      }
+    });
+    if (!res.ok) {
+      throw new SmsProviderError(`TextVerified auth failed (HTTP ${res.status}). Check your API key and account email.`);
+    }
+    const token = res.data?.token || res.data?.bearer_token || res.data?.access_token;
+    if (!token) {
+      throw new SmsProviderError('TextVerified auth did not return a bearer token.');
+    }
+    const expiresAt = res.data?.expiresAt ? Date.parse(res.data.expiresAt) : Date.now() + 14 * 60 * 1000;
+    tvTokenCache.set(cacheKey, { token, expiresAt: Number.isFinite(expiresAt) ? expiresAt : Date.now() + 14 * 60 * 1000 });
+    return token;
+  };
+
+  const resolveSmsPoolServiceId = async (creds, serviceHint = 'pbandai') => {
+    const cacheKey = `smspool:${serviceHint}`;
+    if (serviceListCache.has(cacheKey)) return serviceListCache.get(cacheKey);
+    try {
+      const body = new URLSearchParams({ key: creds.apiKey });
+      const res = await httpJson('https://api.smspool.net/service/retrieve_all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Authorization': `Bearer ${creds.apiKey}` },
+        body: body.toString()
+      });
+      if (res.ok && Array.isArray(res.data)) {
+        const lowerHint = String(serviceHint || '').toLowerCase();
+        const keywords = lowerHint.includes('bandai')
+          ? ['premium bandai', 'p-bandai', 'pbandai', 'bandai']
+          : [lowerHint];
+        const exact = res.data.find(item => {
+          const name = String(item?.name || '').toLowerCase();
+          return keywords.some(k => name.includes(k));
+        });
+        if (exact?.ID != null) {
+          const resolved = String(exact.ID);
+          serviceListCache.set(cacheKey, resolved);
+          return resolved;
+        }
+        const fallback = res.data.find(item => {
+          const name = String(item?.name || '').toLowerCase();
+          return name.includes('not listed') || name === 'other' || name === 'any';
+        });
+        if (fallback?.ID != null) {
+          const resolved = String(fallback.ID);
+          serviceListCache.set(cacheKey, resolved);
+          return resolved;
+        }
+      }
+    } catch {
+      // fall through
+    }
+    return 'Not listed';
+  };
+
+  const resolveTextVerifiedServiceName = async (creds, token, serviceHint = 'pbandai') => {
+    const cacheKey = `textverified:${serviceHint}`;
+    if (serviceListCache.has(cacheKey)) return serviceListCache.get(cacheKey);
+    try {
+      const res = await httpJson(
+        'https://www.textverified.com/api/pub/v2/services?numberType=mobile&reservationType=verification',
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
+        }
+      );
+      const listData = Array.isArray(res.data) ? res.data : Array.isArray(res.data?.data) ? res.data.data : [];
+      if (res.ok && listData.length) {
+        const lowerHint = String(serviceHint || '').toLowerCase();
+        const keywords = lowerHint.includes('bandai')
+          ? ['premium bandai', 'p-bandai', 'pbandai', 'bandai']
+          : [lowerHint];
+        const match = listData.find(item => {
+          const name = String(item?.serviceName || item?.name || '').toLowerCase();
+          return keywords.some(k => name.includes(k));
+        });
+        if (match) {
+          const resolved = String(match.serviceName || match.name);
+          serviceListCache.set(cacheKey, resolved);
+          return resolved;
+        }
+        const fallback = listData.find(item => {
+          const name = String(item?.serviceName || item?.name || '').toLowerCase();
+          return name.includes('not listed') || name === 'other';
+        });
+        if (fallback) {
+          const resolved = String(fallback.serviceName || fallback.name);
+          serviceListCache.set(cacheKey, resolved);
+          return resolved;
+        }
+      }
+    } catch {
+      // fall through
+    }
+    return 'Service Not Listed';
+  };
+
+  // --- Provider Operations ---
+  const fetchProviderBalance = async creds => {
+    if (creds.id === '5sim') {
+      const res = await httpJson('https://5sim.net/v1/user/profile', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${creds.apiKey}`, Accept: 'application/json' }
+      });
+      if (!res.ok) {
+        throw new SmsProviderError(`5sim rejected the API key (HTTP ${res.status}).`);
+      }
+      const balance = Number(res.data?.balance);
+      if (!Number.isFinite(balance)) {
+        throw new SmsProviderError('5sim did not return a numeric balance.');
+      }
+      return { balance, currency: 'RUB', formatted: `${balance.toFixed(2)} RUB` };
+    }
+
+    if (creds.id === 'smspool') {
+      const body = new URLSearchParams({ key: creds.apiKey });
+      const res = await httpJson('https://api.smspool.net/request/balance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Bearer ${creds.apiKey}` },
+        body: body.toString()
+      });
+      if (!res.ok || res.data?.success === 0) {
+        throw new SmsProviderError(res.data?.message || `SMSPool balance check failed (HTTP ${res.status}).`);
+      }
+      const balance = Number(res.data?.balance);
+      if (!Number.isFinite(balance)) {
+        throw new SmsProviderError('SMSPool did not return a numeric balance.');
+      }
+      return { balance, currency: 'USD', formatted: `$${balance.toFixed(2)}` };
+    }
+
+    if (creds.id === 'textverified') {
+      const token = await getTextVerifiedToken(creds);
+      const res = await httpJson('https://www.textverified.com/api/pub/v2/account/me', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
+      });
+      if (!res.ok) {
+        throw new SmsProviderError(`TextVerified balance check failed (HTTP ${res.status}).`);
+      }
+      const balance = Number(res.data?.currentBalance ?? res.data?.balance);
+      if (!Number.isFinite(balance)) {
+        throw new SmsProviderError('TextVerified did not return a numeric balance.');
+      }
+      return { balance, currency: 'USD', formatted: `$${balance.toFixed(2)}` };
+    }
+
+    if (creds.id === 'wealthsms') {
+      const base = creds.baseUrl || 'https://api.wealthsms.com';
+      const headers = {
+        Authorization: `Bearer ${creds.apiKey}`,
+        'X-API-Key': creds.apiKey,
+        Accept: 'application/json'
+      };
+      const candidates = [
+        `${base}/v1/balance`,
+        `${base}/api/v1/balance`,
+        `${base}/v1/account/balance`,
+        `${base}/v1/user/balance`,
+        `${base}/balance`,
+        `${base}/stubs/handler_api.php?api_key=${encodeURIComponent(creds.apiKey)}&action=getBalance`
+      ];
+      let lastErr = 'Could not reach Wealth SMS balance endpoint.';
+      for (const url of candidates) {
+        try {
+          const res = await httpJson(url, { method: 'GET', headers });
+          if (res.ok) {
+            if (typeof res.text === 'string' && res.text.startsWith('ACCESS_BALANCE:')) {
+              const balance = Number(res.text.split(':')[1]);
+              if (Number.isFinite(balance)) {
+                return { balance, currency: 'USD', formatted: `$${balance.toFixed(2)}` };
+              }
+            }
+            const rawBal = res.data?.balance ?? res.data?.credits ?? res.data?.data?.balance ?? res.data?.wallet?.balance;
+            const balance = Number(rawBal);
+            if (Number.isFinite(balance)) {
+              const currency = String(res.data?.currency || 'USD').toUpperCase();
+              const formatted = currency === 'USD' ? `$${balance.toFixed(2)}` : `${balance.toFixed(2)} ${currency}`;
+              return { balance, currency, formatted };
+            }
+          } else if (res.status === 401 || res.status === 403) {
+            throw new SmsProviderError(`Wealth SMS rejected the API key (HTTP ${res.status}).`);
+          } else {
+            lastErr = `HTTP ${res.status} from ${url}`;
+          }
+        } catch (err) {
+          if (err instanceof SmsProviderError) throw err;
+          lastErr = err?.message || lastErr;
+        }
+      }
+      throw new SmsProviderError(`Wealth SMS balance check failed (${lastErr}). Check the API Key or set your Wealth SMS API Base URL.`);
+    }
+
+    throw new SmsProviderError(`Unsupported SMS provider: ${creds.id}`);
+  };
+
+  const requestNumber = async (providerId, serviceHint = 'pbandai') => {
+    const creds = await getCredentials(providerId);
+
+    if (creds.id === '5sim') {
+      const products = String(serviceHint || '').toLowerCase().includes('bandai')
+        ? ['premiumbandai', 'other']
+        : [String(serviceHint || 'other').toLowerCase(), 'other'];
+      let lastErr = 'No US numbers available on 5sim.';
+      for (const product of products) {
+        const res = await httpJson(
+          `https://5sim.net/v1/user/buy/activation/usa/any/${encodeURIComponent(product)}`,
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${creds.apiKey}`, Accept: 'application/json' }
+          }
+        );
+        if (res.ok && res.data?.id && res.data?.phone) {
+          const phone = normalizeUsPhone(res.data.phone);
+          return {
+            provider: '5sim',
+            orderId: String(res.data.id),
+            phone,
+            rawPhone: String(res.data.phone),
+            meta: {}
+          };
+        }
+        lastErr = res.text?.trim() || `5sim HTTP ${res.status}`;
+      }
+      throw new SmsProviderError(`5sim could not allocate a US number: ${lastErr}`);
+    }
+
+    if (creds.id === 'smspool') {
+      const serviceId = await resolveSmsPoolServiceId(creds, serviceHint);
+      const body = new URLSearchParams({
+        key: creds.apiKey,
+        country: '1',
+        service: serviceId
+      });
+      const res = await httpJson('https://api.smspool.net/purchase/sms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Bearer ${creds.apiKey}` },
+        body: body.toString()
+      });
+      if (!res.ok || res.data?.success === 0 || !res.data?.order_id) {
+        throw new SmsProviderError(res.data?.message || `SMSPool number order failed (HTTP ${res.status}).`);
+      }
+      const rawPhone = String(res.data.phonenumber || res.data.number || '');
+      const phone = normalizeUsPhone(rawPhone);
+      if (phone.length < 10) {
+        throw new SmsProviderError('SMSPool returned an invalid phone number.');
+      }
+      return {
+        provider: 'smspool',
+        orderId: String(res.data.order_id),
+        phone,
+        rawPhone,
+        meta: {}
+      };
+    }
+
+    if (creds.id === 'textverified') {
+      const token = await getTextVerifiedToken(creds);
+      const serviceName = await resolveTextVerifiedServiceName(creds, token, serviceHint);
+      const res = await httpJson('https://www.textverified.com/api/pub/v2/verifications', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify({ serviceName, capability: 'sms' })
+      });
+      if (!res.ok) {
+        throw new SmsProviderError(res.data?.errorDescription || res.data?.message || `TextVerified verification request failed (HTTP ${res.status}).`);
+      }
+      const rawLocation = res.headers?.get?.('location') || res.data?.href || '';
+      const locationUrl = resolveRelativeUrl(rawLocation, 'https://www.textverified.com');
+      let details = res.data;
+      if (locationUrl) {
+        const detailRes = await httpJson(locationUrl, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
+        });
+        if (detailRes.ok && detailRes.data) {
+          details = detailRes.data;
+        }
+      }
+      const rawPhone = String(details?.number || details?.phoneNumber || '');
+      const phone = normalizeUsPhone(rawPhone);
+      const orderId = String(details?.id || locationUrl || randomBytes(8).toString('hex'));
+      if (phone.length < 10) {
+        throw new SmsProviderError('TextVerified did not return a valid US phone number.');
+      }
+      return {
+        provider: 'textverified',
+        orderId,
+        phone,
+        rawPhone,
+        meta: {
+          href: locationUrl || resolveRelativeUrl(details?.href || '', 'https://www.textverified.com'),
+          smsHref: resolveRelativeUrl(details?.sms?.href || '', 'https://www.textverified.com'),
+          cancelHref: resolveRelativeUrl(details?.cancel?.href || '', 'https://www.textverified.com'),
+          cancelMethod: details?.cancel?.method || 'POST'
+        }
+      };
+    }
+
+    if (creds.id === 'wealthsms') {
+      const base = creds.baseUrl || 'https://api.wealthsms.com';
+      const headers = {
+        Authorization: `Bearer ${creds.apiKey}`,
+        'X-API-Key': creds.apiKey,
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      };
+      // Try standard REST allocation first, then SMS-Activate compatible endpoint
+      const restCandidates = [
+        `${base}/v1/orders`,
+        `${base}/v1/activations`,
+        `${base}/v1/numbers/order`,
+        `${base}/api/v1/orders`
+      ];
+      for (const url of restCandidates) {
+        try {
+          const res = await httpJson(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ service: serviceHint, country: 'US' })
+          });
+          if (res.ok && (res.data?.phone || res.data?.number || res.data?.data?.phone)) {
+            const rawPhone = String(res.data?.phone || res.data?.number || res.data?.data?.phone);
+            const orderId = String(res.data?.id || res.data?.order_id || res.data?.orderId || res.data?.data?.id || '');
+            return {
+              provider: 'wealthsms',
+              orderId,
+              phone: normalizeUsPhone(rawPhone),
+              rawPhone,
+              meta: { mode: 'rest', baseUrl: url }
+            };
+          }
+        } catch {
+          // try next
+        }
+      }
+      const stubRes = await httpJson(
+        `${base}/stubs/handler_api.php?api_key=${encodeURIComponent(creds.apiKey)}&action=getNumber&service=ot&country=187`,
+        { method: 'GET' }
+      );
+      if (stubRes.ok && typeof stubRes.text === 'string' && stubRes.text.startsWith('ACCESS_NUMBER:')) {
+        const [, orderId, rawPhone] = stubRes.text.split(':');
+        return {
+          provider: 'wealthsms',
+          orderId: String(orderId || ''),
+          phone: normalizeUsPhone(rawPhone),
+          rawPhone: String(rawPhone || ''),
+          meta: { mode: 'stub' }
+        };
+      }
+      throw new SmsProviderError('Wealth SMS could not allocate a US number. Verify your API key and Wealth SMS endpoint configuration.');
+    }
+
+    throw new SmsProviderError(`Unsupported SMS provider: ${creds.id}`);
+  };
+
+  const checkSmsCode = async (providerId, orderId, meta = {}) => {
+    const creds = await getCredentials(providerId);
+
+    if (creds.id === '5sim') {
+      const res = await httpJson(`https://5sim.net/v1/user/check/${encodeURIComponent(orderId)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${creds.apiKey}`, Accept: 'application/json' }
+      });
+      if (!res.ok) return { code: null, status: `http_${res.status}`, terminal: false };
+      const smsList = Array.isArray(res.data?.sms) ? res.data.sms : [];
+      for (const item of smsList) {
+        const code = extractSixDigitCode(item?.code || item?.text || '');
+        if (code) return { code, status: String(res.data?.status || 'RECEIVED'), terminal: false };
+      }
+      const st = String(res.data?.status || 'PENDING').toUpperCase();
+      return { code: null, status: st, terminal: ['CANCELED', 'BANNED', 'TIMEOUT'].includes(st) };
+    }
+
+    if (creds.id === 'smspool') {
+      const body = new URLSearchParams({ key: creds.apiKey, orderid: String(orderId) });
+      const res = await httpJson('https://api.smspool.net/sms/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Bearer ${creds.apiKey}` },
+        body: body.toString()
+      });
+      if (!res.ok) return { code: null, status: `http_${res.status}`, terminal: false };
+      const code = extractSixDigitCode(res.data?.sms || res.data?.full_sms || '');
+      const st = String(res.data?.status ?? 'pending');
+      return { code, status: st, terminal: !code && (st === '6' || st.toLowerCase() === 'refunded' || st.toLowerCase() === 'expired') };
+    }
+
+    if (creds.id === 'textverified') {
+      const token = await getTextVerifiedToken(creds);
+      const url = meta?.smsHref
+        || `https://www.textverified.com/api/pub/v2/sms?ReservationId=${encodeURIComponent(orderId)}`;
+      const res = await httpJson(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
+      });
+      if (!res.ok) return { code: null, status: `http_${res.status}`, terminal: false };
+      const items = Array.isArray(res.data) ? res.data : Array.isArray(res.data?.data) ? res.data.data : [];
+      for (const item of items) {
+        const code = extractSixDigitCode(item?.parsedCode || item?.smsContent || item?.text || '');
+        if (code) return { code, status: 'received', terminal: false };
+      }
+      return { code: null, status: 'pending', terminal: false };
+    }
+
+    if (creds.id === 'wealthsms') {
+      const base = creds.baseUrl || 'https://api.wealthsms.com';
+      if (meta?.mode === 'stub') {
+        const res = await httpJson(
+          `${base}/stubs/handler_api.php?api_key=${encodeURIComponent(creds.apiKey)}&action=getStatus&id=${encodeURIComponent(orderId)}`,
+          { method: 'GET' }
+        );
+        if (res.ok && typeof res.text === 'string' && res.text.startsWith('STATUS_OK:')) {
+          return { code: extractSixDigitCode(res.text.slice('STATUS_OK:'.length)), status: 'received', terminal: false };
+        }
+        const st = res.text?.trim() || 'pending';
+        return { code: null, status: st, terminal: st === 'STATUS_CANCEL' };
+      }
+      const headers = { Authorization: `Bearer ${creds.apiKey}`, 'X-API-Key': creds.apiKey, Accept: 'application/json' };
+      const checkUrl = meta?.baseUrl ? `${meta.baseUrl}/${encodeURIComponent(orderId)}` : `${base}/v1/orders/${encodeURIComponent(orderId)}`;
+      const res = await httpJson(checkUrl, { method: 'GET', headers });
+      if (res.ok && res.data) {
+        const code = extractSixDigitCode(res.data?.code || res.data?.sms || res.data?.message || res.data?.data?.code || '');
+        const st = String(res.data?.status || (code ? 'received' : 'pending'));
+        return { code, status: st, terminal: !code && ['cancelled', 'canceled', 'expired', 'failed'].includes(st.toLowerCase()) };
+      }
+      return { code: null, status: 'pending', terminal: false };
+    }
+
+    return { code: null, status: 'unsupported', terminal: false };
+  };
+
+  const cancelOrder = async (providerId, orderId, meta = {}) => {
+    try {
+      const creds = await getCredentials(providerId);
+      if (creds.id === '5sim') {
+        await httpJson(`https://5sim.net/v1/user/cancel/${encodeURIComponent(orderId)}`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${creds.apiKey}`, Accept: 'application/json' }
+        });
+        return true;
+      }
+      if (creds.id === 'smspool') {
+        const body = new URLSearchParams({ key: creds.apiKey, orderid: String(orderId) });
+        await httpJson('https://api.smspool.net/sms/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Bearer ${creds.apiKey}` },
+          body: body.toString()
+        });
+        return true;
+      }
+      if (creds.id === 'textverified') {
+        const token = await getTextVerifiedToken(creds);
+        const url = meta?.cancelHref || `https://www.textverified.com/api/pub/v2/verifications/${encodeURIComponent(orderId)}/cancel`;
+        await httpJson(url, {
+          method: meta?.cancelMethod || 'POST',
+          headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
+        });
+        return true;
+      }
+      if (creds.id === 'wealthsms') {
+        const base = creds.baseUrl || 'https://api.wealthsms.com';
+        if (meta?.mode === 'stub') {
+          await httpJson(
+            `${base}/stubs/handler_api.php?api_key=${encodeURIComponent(creds.apiKey)}&action=setStatus&status=8&id=${encodeURIComponent(orderId)}`,
+            { method: 'GET' }
+          );
+          return true;
+        }
+        const cancelUrl = meta?.baseUrl
+          ? `${meta.baseUrl}/${encodeURIComponent(orderId)}/cancel`
+          : `${base}/v1/orders/${encodeURIComponent(orderId)}/cancel`;
+        await httpJson(cancelUrl, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${creds.apiKey}`, 'X-API-Key': creds.apiKey, Accept: 'application/json' }
+        });
+        return true;
+      }
+    } catch {
+      // best-effort cancel
+    }
+    return false;
+  };
+
+  const finishOrder = async (providerId, orderId, meta = {}) => {
+    try {
+      const creds = await getCredentials(providerId);
+      if (creds.id === '5sim') {
+        await httpJson(`https://5sim.net/v1/user/finish/${encodeURIComponent(orderId)}`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${creds.apiKey}`, Accept: 'application/json' }
+        });
+        return true;
+      }
+      if (creds.id === 'wealthsms' && meta?.mode === 'stub') {
+        const base = creds.baseUrl || 'https://api.wealthsms.com';
+        await httpJson(
+          `${base}/stubs/handler_api.php?api_key=${encodeURIComponent(creds.apiKey)}&action=setStatus&status=6&id=${encodeURIComponent(orderId)}`,
+          { method: 'GET' }
+        );
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    return true;
+  };
+
+  // --- Management Actions for Settings UI ---
+  const saveProvider = async input => withLock(async () => {
+    const providerId = String(input?.providerId || '').trim();
+    if (!VALID_PROVIDER_IDS.has(providerId)) {
+      throw new SmsProviderError('Unknown SMS provider.');
+    }
+    const def = SMS_PROVIDERS.find(p => p.id === providerId);
+    const state = await loadState();
+    const existing = state.providers[providerId] || {};
+    const apiKey = typeof input?.apiKey === 'string' ? input.apiKey.trim() : '';
+    const username = typeof input?.username === 'string' ? input.username.trim() : (existing.username || '');
+    const baseUrl = typeof input?.baseUrl === 'string' ? input.baseUrl.trim().replace(/\/+$/, '') : (existing.baseUrl || '');
+
+    if (!apiKey && !existing.apiKey) {
+      throw new SmsProviderError(`Enter an API key for ${def.name}.`);
+    }
+    if (def.requiresUsername && !username) {
+      throw new SmsProviderError(`${def.name} requires your account email or username.`);
+    }
+
+    state.providers[providerId] = {
+      ...existing,
+      apiKey: apiKey ? encryptSecret(apiKey) : existing.apiKey,
+      username,
+      baseUrl
+    };
+
+    if (input?.setAsDefault || !state.defaultProvider) {
+      state.defaultProvider = providerId;
+    }
+    tvTokenCache.clear();
+    await persistState(state);
+    return list();
+  });
+
+  const removeProvider = async input => withLock(async () => {
+    const providerId = String(input?.providerId || input || '').trim();
+    if (!VALID_PROVIDER_IDS.has(providerId)) {
+      throw new SmsProviderError('Unknown SMS provider.');
+    }
+    const state = await loadState();
+    delete state.providers[providerId];
+    if (state.defaultProvider === providerId) {
+      const nextConfigured = SMS_PROVIDERS.find(def => Boolean(state.providers[def.id]?.apiKey));
+      state.defaultProvider = nextConfigured ? nextConfigured.id : null;
+    }
+    tvTokenCache.clear();
+    await persistState(state);
+    return list();
+  });
+
+  const setDefault = async input => withLock(async () => {
+    const providerId = String(input?.providerId || input || '').trim();
+    if (!VALID_PROVIDER_IDS.has(providerId)) {
+      throw new SmsProviderError('Unknown SMS provider.');
+    }
+    const state = await loadState();
+    if (!state.providers[providerId]?.apiKey) {
+      throw new SmsProviderError('Connect this SMS provider with an API key before setting it as default.');
+    }
+    state.defaultProvider = providerId;
+    await persistState(state);
+    return list();
+  });
+
+  const checkBalance = async input => withLock(async () => {
+    const providerId = String(input?.providerId || input || '').trim();
+    if (!VALID_PROVIDER_IDS.has(providerId)) {
+      throw new SmsProviderError('Unknown SMS provider.');
+    }
+    const creds = await getCredentials(providerId);
+    const result = await fetchProviderBalance(creds);
+    const state = await loadState();
+    if (state.providers[providerId]) {
+      state.providers[providerId].lastBalance = result.formatted;
+      state.providers[providerId].lastCurrency = result.currency;
+      state.providers[providerId].lastCheckedAt = new Date().toISOString();
+      await persistState(state);
+    }
+    return {
+      providerId,
+      balance: result.balance,
+      currency: result.currency,
+      formatted: result.formatted,
+      settings: await list()
+    };
+  });
+
+  // --- Loopback HTTP bridge so Python workers never receive raw API keys ---
+  const createLocalEndpoint = async ({ providerId, serviceHint = 'pbandai' } = {}) => {
+    const creds = await getCredentials(providerId);
+    const token = randomBytes(16).toString('hex');
+    const orderMetaMap = new Map();
+
+    const readJsonBody = req => new Promise(resolve => {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        try { resolve(body ? JSON.parse(body) : {}); }
+        catch { resolve({}); }
+      });
+    });
+
+    const server = createServer(async (req, res) => {
+      const send = (status, payload) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(payload));
+      };
+      try {
+        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        if (reqUrl.searchParams.get('token') !== token) {
+          send(403, { error: 'Forbidden' });
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/sms/request') {
+          const body = await readJsonBody(req);
+          const order = await requestNumber(creds.id, body.service || serviceHint);
+          orderMetaMap.set(order.orderId, order.meta || {});
+          send(200, { ok: true, provider: creds.name, providerId: creds.id, orderId: order.orderId, phone: order.phone });
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/sms/code') {
+          const orderId = reqUrl.searchParams.get('orderId') || '';
+          const meta = orderMetaMap.get(orderId) || {};
+          const result = await checkSmsCode(creds.id, orderId, meta);
+          send(200, { ok: true, code: result.code, status: result.status, terminal: Boolean(result.terminal) });
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/sms/cancel') {
+          const body = await readJsonBody(req);
+          const orderId = String(body.orderId || '');
+          const meta = orderMetaMap.get(orderId) || {};
+          const cancelled = await cancelOrder(creds.id, orderId, meta);
+          orderMetaMap.delete(orderId);
+          send(200, { ok: cancelled });
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/sms/finish') {
+          const body = await readJsonBody(req);
+          const orderId = String(body.orderId || '');
+          const meta = orderMetaMap.get(orderId) || {};
+          const finished = await finishOrder(creds.id, orderId, meta);
+          orderMetaMap.delete(orderId);
+          send(200, { ok: finished });
+          return;
+        }
+        send(404, { error: 'Not found' });
+      } catch (err) {
+        send(200, { ok: false, error: err instanceof Error ? err.message : 'SMS request failed.' });
+      }
+    });
+
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+
+    return {
+      providerId: creds.id,
+      providerName: creds.name,
+      endpoint: {
+        baseUrl: `http://127.0.0.1:${server.address().port}`,
+        token,
+        providerName: creds.name,
+        providerId: creds.id
+      },
+      close: () => {
+        // Best-effort auto-cancel any unfinished SMS orders so user gets refunded if task stops/crashes
+        for (const [pendingOrderId, meta] of orderMetaMap.entries()) {
+          void cancelOrder(creds.id, pendingOrderId, meta).catch(() => {});
+        }
+        orderMetaMap.clear();
+        try {
+          server.close();
+          server.closeIdleConnections?.();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  };
+
+  return {
+    list,
+    saveProvider,
+    removeProvider,
+    setDefault,
+    checkBalance,
+    getCredentials,
+    createLocalEndpoint
+  };
+}
+
+module.exports = {
+  SMS_PROVIDERS,
+  SmsProviderError,
+  createSmsProviderService,
+  normalizeUsPhone,
+  extractSixDigitCode
+};

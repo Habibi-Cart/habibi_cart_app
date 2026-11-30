@@ -16,6 +16,9 @@ const { createImapBridge } = require('./imap-bridge.cjs');
 const { runSignupTask } = require('./signup-task.cjs');
 const { runTargetSignupTask } = require('./target-signup-task.cjs');
 const { runToppsSignupTask } = require('./topps-signup-task.cjs');
+const { runRiotSignupTask } = require('./riot-signup-task.cjs');
+const { runPbandaiSignupTask } = require('./pbandai-signup-task.cjs');
+const { createCreationStatsReporter } = require('./creation-stats.cjs');
 
 const CLIENT_ID = '8d44c764-f493-4852-b1b8-beb09629be3c';
 const AUTHORITY = 'https://login.microsoftonline.com/common/oauth2/v2.0';
@@ -194,7 +197,7 @@ const sameImapServer = (left, right) => left?.host === right?.host && left?.port
 const publicImportRow = ({ line, email, provider, backupEmail, issue, backupIssue, proxyIssue }) =>
   ({ line, email, provider, backupEmail, issue, backupIssue, proxyIssue });
 
-function createOutlook({ storePath, safeStorage, openExternal, openLoginTask, saveAccountExport, displayAccountPassword, onSignupProgress, readTrackingPage, readScrapedTracking, prepareProductPhoto, fetch = globalThis.fetch, ImapClient,
+function createOutlook({ storePath, safeStorage, smsService, openExternal, openLoginTask, saveAccountExport, displayAccountPassword, onSignupProgress, readTrackingPage, readScrapedTracking, prepareProductPhoto, fetch = globalThis.fetch, ImapClient,
   completeOutlookSetup = false,
   retainedSessionMs = RETAINED_SESSION_MS, loginTaskTimeoutMs = 480_000, ownerWaitMs = OWNER_WAIT_MS,
   testMailTimeoutMs = 20_000, messageMoveTimeoutMs = 20_000 }) {
@@ -216,6 +219,7 @@ function createOutlook({ storePath, safeStorage, openExternal, openLoginTask, sa
   const movingAccounts = new Set();
   const deletionRequests = new Map();
   const activeSignupTasks = new Map();
+  const reportCreationStat = createCreationStatsReporter({ fetch });
   let exportingAccounts = false;
 
   function testEmailView(account) {
@@ -1106,10 +1110,21 @@ function createOutlook({ storePath, safeStorage, openExternal, openLoginTask, sa
 
       const isTargetTask = task.retailer === 'target';
       const isToppsTask = task.retailer === 'topps';
-      const isRetailerTask = isTargetTask || isToppsTask;
-      const retailerLabel = isToppsTask ? 'Topps' : isTargetTask ? 'Target' : '';
+      const isRiotTask = task.retailer === 'riot';
+      const isPbandaiTask = task.retailer === 'pbandai';
+      const isRetailerTask = isTargetTask || isToppsTask || isRiotTask || isPbandaiTask;
+      const retailerLabel = isPbandaiTask ? 'Premium Bandai' : isRiotTask ? 'Riot' : isToppsTask ? 'Topps' : isTargetTask ? 'Target' : '';
+      const statsType = isRetailerTask ? task.retailer : 'outlook';
+      let creationStatQueued = false;
+      const reportTaskCompletion = () => {
+        if (creationStatQueued) return;
+        creationStatQueued = true;
+        void reportCreationStat({ eventId: task.id, type: statsType });
+      };
       let otpServer = null;
       let otpEndpoint = null;
+      let smsBridge = null;
+      let smsEndpoint = null;
 
       const decodeHtmlEntities = str => String(str || '')
         .replace(/&amp;/gi, '&')
@@ -1173,7 +1188,7 @@ function createOutlook({ storePath, safeStorage, openExternal, openLoginTask, sa
               const sinceMs = Number(reqUrl.searchParams.get('since') || 0);
               const kind = reqUrl.searchParams.get('kind') || 'code';
               const retailerParam = reqUrl.searchParams.get('retailer') || task.retailer || 'target';
-              const selectFields = retailerParam === 'topps'
+              const selectFields = retailerParam === 'topps' || retailerParam === 'riot' || retailerParam === 'pbandai'
                 ? 'subject,from,receivedDateTime,bodyPreview,body'
                 : 'subject,from,receivedDateTime,bodyPreview';
               const payload = await withGraph(targetMailbox.id, async accessToken => graphRequest(
@@ -1212,6 +1227,24 @@ function createOutlook({ storePath, safeStorage, openExternal, openLoginTask, sa
                       break;
                     }
                   }
+                } else if (retailerParam === 'pbandai') {
+                  const hay = `${sender} ${subject} ${preview}`.toLowerCase();
+                  if (!hay.includes('bandai') && !hay.includes('p-bandai')) continue;
+                  const strippedBody = rawBody.replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ');
+                  const match = `${msg.subject || ''} ${preview} ${strippedBody}`.match(/\b(\d{6})\b/);
+                  if (match) {
+                    foundCode = match[1];
+                    break;
+                  }
+                } else if (retailerParam === 'riot') {
+                  const hay = `${sender} ${subject} ${preview}`.toLowerCase();
+                  if (!hay.includes('riot') && !hay.includes('riotgames')) continue;
+                  const strippedBody = rawBody.replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ');
+                  const match = `${msg.subject || ''} ${preview} ${strippedBody}`.match(/\b(\d{6})\b/);
+                  if (match) {
+                    foundCode = match[1];
+                    break;
+                  }
                 } else {
                   if (!sender.includes('target') && !subject.includes('target')) continue;
                   const match = `${msg.subject || ''} ${preview}`.match(/\b(\d{6})\b/);
@@ -1237,32 +1270,56 @@ function createOutlook({ storePath, safeStorage, openExternal, openLoginTask, sa
         }
       }
 
+      if (isPbandaiTask) {
+        if (!smsService) {
+          throw new OutlookError('SMS provider service is unavailable in this session.');
+        }
+        try {
+          smsBridge = await smsService.createLocalEndpoint({
+            providerId: task.smsProvider || undefined,
+            serviceHint: 'pbandai'
+          });
+          smsEndpoint = smsBridge.endpoint;
+        } catch (smsErr) {
+          if (otpServer) {
+            try { otpServer.close(); otpServer.closeIdleConnections?.(); } catch { /* ignore */ }
+            otpServer = null;
+          }
+          throw new OutlookError(smsErr?.message || 'Configure an SMS provider in Settings → SMS Providers before running Premium Bandai tasks.');
+        }
+      }
+
       const closeOtpServer = () => {
         if (otpServer) {
           try { otpServer.close(); otpServer.closeIdleConnections?.(); } catch { /* ignore */ }
           otpServer = null;
         }
+        if (smsBridge) {
+          try { smsBridge.close(); } catch { /* ignore */ }
+          smsBridge = null;
+        }
       };
 
       const controller = new AbortController();
-      activeSignupTasks.set(task.id, { controller, status: 'Starting browser...', accountCreated: false, closeOtpServer });
+      activeSignupTasks.set(task.id, { controller, status: 'Starting browser...', accountCreated: false, closeOtpServer, reportTaskCompletion });
 
       if (onSignupProgress) {
         onSignupProgress({
           taskId: task.id,
           stage: 'starting',
           message: isRetailerTask
-            ? `Queued ${retailerLabel} signup for ${task.email}${otpEndpoint ? ' (Connected Outlook)' : imap ? ` (IMAP: ${imap.email})` : ''}`
+            ? `Queued ${retailerLabel} signup for ${task.email}${otpEndpoint ? ' (Connected Outlook)' : imap ? ` (IMAP: ${imap.email})` : ''}${smsBridge ? ` | SMS: ${smsBridge.providerName}` : ''}`
             : `Queued signup for ${task.email}${imap ? ` (IMAP: ${imap.email})` : ' (manual verification)'}`,
           timestamp: new Date().toISOString()
         });
       }
 
-      const runner = isToppsTask ? runToppsSignupTask : isTargetTask ? runTargetSignupTask : runSignupTask;
+      const runner = isPbandaiTask ? runPbandaiSignupTask : isRiotTask ? runRiotSignupTask : isToppsTask ? runToppsSignupTask : isTargetTask ? runTargetSignupTask : runSignupTask;
       void runner({
         task,
         imap,
         otpEndpoint,
+        smsEndpoint,
         runtimeDir: join(dirname(storePath), 'signup-runtime'),
         signal: controller.signal,
         onRegisterControls: controls => {
@@ -1284,13 +1341,15 @@ function createOutlook({ storePath, safeStorage, openExternal, openLoginTask, sa
               taskId: task.id,
               stage: status.stage,
               message: status.message,
-              timestamp: status.timestamp || new Date().toISOString()
+              timestamp: status.timestamp || new Date().toISOString(),
+              ...(status.credentials ? { credentials: status.credentials } : {})
             });
           }
         }
       }).then(() => {
         closeOtpServer();
         activeSignupTasks.delete(task.id);
+        reportTaskCompletion();
         if (onSignupProgress) {
           onSignupProgress({
             taskId: task.id,
@@ -1307,6 +1366,7 @@ function createOutlook({ storePath, safeStorage, openExternal, openLoginTask, sa
         activeSignupTasks.delete(task.id);
         if (onSignupProgress) {
           if (alreadyCreated) {
+            reportTaskCompletion();
             onSignupProgress({
               taskId: task.id,
               stage: 'completed',
@@ -1336,6 +1396,7 @@ function createOutlook({ storePath, safeStorage, openExternal, openLoginTask, sa
         active.closeOtpServer?.();
         active.controller.abort();
         activeSignupTasks.delete(taskId);
+        if (alreadyCreated) active.reportTaskCompletion?.();
         if (onSignupProgress) {
           onSignupProgress(alreadyCreated
             ? { taskId, stage: 'completed', message: 'Stopped after account creation succeeded. Marked as completed.', status: 'completed', timestamp: new Date().toISOString() }
@@ -1349,6 +1410,14 @@ function createOutlook({ storePath, safeStorage, openExternal, openLoginTask, sa
       const taskId = input?.taskId;
       const active = activeSignupTasks.get(taskId);
       return { running: !!active, status: active?.status };
+    },
+    activeSignupTaskCount: () => activeSignupTasks.size,
+    stopAllSignupTasks: () => {
+      for (const [taskId, active] of activeSignupTasks.entries()) {
+        try { active.closeOtpServer?.(); } catch { /* ignore */ }
+        try { active.controller.abort(); } catch { /* ignore */ }
+        activeSignupTasks.delete(taskId);
+      }
     },
     showSignupBrowser: async input => {
       const taskId = input?.taskId;

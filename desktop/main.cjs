@@ -13,6 +13,7 @@ const { OrdersError } = require('./orders.cjs');
 const { createTrackingPageReader } = require('./tracking-pages.cjs');
 const { createScrapedTrackingReader } = require('./tracking-scraper.cjs');
 const { createProductPhotoPreparer } = require('./product-photo-prepare.cjs');
+const { createSmsProviderService, SmsProviderError } = require('./sms-providers.cjs');
 
 app.setName('Habibi Cart');
 if (process.platform === 'win32') app.setAppUserModelId('com.habibij1gs.desktop');
@@ -53,6 +54,11 @@ const contentSecurityPolicy = [
 ].join('; ');
 
 let mainWindow;
+let activeSignupGuard = () => 0;
+let stopActiveSignupTasks = () => {};
+let rendererActiveTasks = { active: false, runningCount: 0, queuedCount: 0 };
+let forceClosing = false;
+let closeDialogOpen = false;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -83,7 +89,45 @@ function createWindow() {
     appWindow.webContents.send('appearance:viewport', { width, height });
   });
   mainWindow.once('ready-to-show', () => mainWindow.show());
-  mainWindow.on('closed', () => { mainWindow = null; });
+  appWindow.on('close', event => {
+    if (forceClosing) return;
+    const runningMain = Number(activeSignupGuard?.() || 0);
+    const runningTotal = Math.max(runningMain, Number(rendererActiveTasks.runningCount || 0));
+    const queuedTotal = Number(rendererActiveTasks.queuedCount || 0);
+    const hasActive = runningTotal > 0 || queuedTotal > 0 || Boolean(rendererActiveTasks.active);
+    if (!hasActive) return;
+
+    event.preventDefault();
+    if (closeDialogOpen) return;
+    closeDialogOpen = true;
+    const summaryParts = [];
+    if (runningTotal > 0) summaryParts.push(`${runningTotal} running`);
+    if (queuedTotal > 0) summaryParts.push(`${queuedTotal} queued`);
+    const detail = summaryParts.length
+      ? `There are still ${summaryParts.join(' and ')} creation tasks active. Closing Habibi Cart now will stop all running and queued tasks.`
+      : 'Account creation tasks are still running or queued. Closing Habibi Cart now will stop all active tasks.';
+    void dialog.showMessageBox(appWindow, {
+      type: 'warning',
+      title: 'Tasks are still running',
+      message: 'Stop running tasks and close Habibi Cart?',
+      detail,
+      buttons: ['Keep running', 'Stop tasks & close'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true
+    }).then(({ response }) => {
+      closeDialogOpen = false;
+      if (response === 1) {
+        try { stopActiveSignupTasks(); } catch { /* ignore */ }
+        rendererActiveTasks = { active: false, runningCount: 0, queuedCount: 0 };
+        forceClosing = true;
+        if (!appWindow.isDestroyed()) appWindow.close();
+      }
+    }).catch(() => {
+      closeDialogOpen = false;
+    });
+  });
+  mainWindow.on('closed', () => { mainWindow = null; forceClosing = false; closeDialogOpen = false; });
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (url !== APP_URL) event.preventDefault();
@@ -149,6 +193,17 @@ if (!app.requestSingleInstanceLock()) {
         }
       });
     }
+    ipcMain.on('window:activeTasksState', (event, input) => {
+      if (mainWindow && event.sender === mainWindow.webContents &&
+          event.senderFrame === mainWindow.webContents.mainFrame &&
+          event.senderFrame.url === APP_URL) {
+        rendererActiveTasks = {
+          active: Boolean(input?.active),
+          runningCount: Math.max(0, Number(input?.runningCount) || 0),
+          queuedCount: Math.max(0, Number(input?.queuedCount) || 0)
+        };
+      }
+    });
 
     const onlineUpdates = app.isPackaged && existsSync(path.join(process.resourcesPath, 'app-update.yml'));
     const updater = createUpdateService({ platform: process.platform, online: onlineUpdates,
@@ -191,10 +246,15 @@ if (!app.requestSingleInstanceLock()) {
         return { error: 'Could not change the app size. Try again.' };
       }
     });
+    const smsService = createSmsProviderService({
+      storePath: path.join(app.getPath('userData'), 'sms-providers.json'),
+      safeStorage
+    });
     const outlook = createOutlook({
       completeOutlookSetup: true,
       storePath: path.join(app.getPath('userData'), 'outlook-accounts.enc'),
       safeStorage,
+      smsService,
       readTrackingPage: createTrackingPageReader({ BrowserWindow }),
       readScrapedTracking: createScrapedTrackingReader({
         runtimePath: app.isPackaged ? path.join(process.resourcesPath, 'tracking-runtime') : path.join(__dirname, 'tracking-runtime'),
@@ -231,13 +291,16 @@ if (!app.requestSingleInstanceLock()) {
         }
       }
     });
-    const { resumeBridge, closeBridge, closeLoginTasks, resumeOrders, closeOrders, ...outlookActions } = outlook;
+    const { resumeBridge, closeBridge, closeLoginTasks, resumeOrders, closeOrders, activeSignupTaskCount, stopAllSignupTasks, ...outlookActions } = outlook;
+    activeSignupGuard = activeSignupTaskCount;
+    stopActiveSignupTasks = stopAllSignupTasks;
     // Serialized, atomic migration; errors remain visible through the Proxies screen.
     void outlook.listProxies().catch(() => {});
     void resumeBridge().catch(() => {});
     app.once('before-quit', closeBridge);
     app.once('before-quit', closeLoginTasks);
     app.once('before-quit', closeOrders);
+    app.once('before-quit', stopAllSignupTasks);
     for (const [action, operation] of Object.entries(outlookActions)) {
       ipcMain.handle(`outlook:${action}`, async (event, id) => {
         if (!trustedRequest(event)) throw new Error('Invalid Outlook request');
@@ -245,6 +308,22 @@ if (!app.requestSingleInstanceLock()) {
           return { value: await operation(id) };
         } catch (error) {
           return { error: error instanceof OutlookError || error instanceof OrdersError ? error.message : 'Could not complete the email account request. Try again shortly.' };
+        }
+      });
+    }
+    for (const [action, operation] of Object.entries({
+      list: () => smsService.list(),
+      saveProvider: input => smsService.saveProvider(input),
+      removeProvider: input => smsService.removeProvider(input),
+      setDefault: input => smsService.setDefault(input),
+      checkBalance: input => smsService.checkBalance(input)
+    })) {
+      ipcMain.handle(`sms:${action}`, async (event, input) => {
+        if (!trustedRequest(event)) throw new Error('Invalid SMS provider request');
+        try {
+          return { value: await operation(input) };
+        } catch (error) {
+          return { error: error instanceof SmsProviderError ? error.message : 'Could not complete the SMS provider request. Try again shortly.' };
         }
       });
     }

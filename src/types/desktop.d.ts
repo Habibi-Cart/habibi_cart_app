@@ -131,6 +131,37 @@ export interface LoginTaskProgress {
   browserActive?: boolean;
 }
 
+export type SmsProviderId = '5sim' | 'smspool' | 'wealthsms' | 'textverified';
+
+export interface SmsProviderInfo {
+  id: SmsProviderId;
+  name: string;
+  requiresUsername: boolean;
+  supportsCustomBaseUrl: boolean;
+  docsHint: string;
+  configured: boolean;
+  maskedKey: string;
+  username: string;
+  baseUrl: string;
+  isDefault: boolean;
+  lastBalance: string | null;
+  lastCurrency: string;
+  lastCheckedAt: string | null;
+}
+
+export interface SmsSettingsState {
+  defaultProvider: SmsProviderId | null;
+  providers: SmsProviderInfo[];
+}
+
+export interface SmsBalanceResult {
+  providerId: SmsProviderId;
+  balance: number;
+  currency: string;
+  formatted: string;
+  settings: SmsSettingsState;
+}
+
 type EmailResult<T> = { value: T; error?: never } | { error: string; value?: never };
 
 declare global {
@@ -178,7 +209,14 @@ declare global {
         stopSignupTask?: (input: { taskId: string }) => Promise<EmailResult<{ stopped: boolean }>>;
         signupTaskStatus?: (input: { taskId: string }) => Promise<EmailResult<{ running: boolean; status?: string }>>;
         showSignupBrowser?: (input: { taskId: string }) => Promise<EmailResult<{ shown: boolean }>>;
-        onSignupProgress?: (listener: (progress: { taskId: string; stage: string; message: string; status?: string; timestamp?: string }) => void) => () => void;
+        onSignupProgress?: (listener: (progress: {
+          taskId: string;
+          stage: string;
+          message: string;
+          status?: string;
+          timestamp?: string;
+          credentials?: { password?: string; phone?: string; username?: string };
+        }) => void) => () => void;
         importProxies: (input: string | { text: string; groupId: string }) => Promise<EmailResult<ProxyImportResult>>;
         createProxyGroup: (name: string) => Promise<EmailResult<ProxySettings>>;
         renameProxyGroup: (input: { id: string; name: string }) => Promise<EmailResult<ProxySettings>>;
@@ -220,6 +258,19 @@ declare global {
         disconnectMany: (input: { ids: string[]; links: { accountId: string; backupAccountId: string }[] }) =>
           Promise<EmailResult<EmailAccount[]>>;
       };
+      sms?: {
+        list: () => Promise<EmailResult<SmsSettingsState>>;
+        saveProvider: (input: {
+          providerId: SmsProviderId;
+          apiKey?: string;
+          username?: string;
+          baseUrl?: string;
+          setAsDefault?: boolean;
+        }) => Promise<EmailResult<SmsSettingsState>>;
+        removeProvider: (input: { providerId: SmsProviderId }) => Promise<EmailResult<SmsSettingsState>>;
+        setDefault: (input: { providerId: SmsProviderId }) => Promise<EmailResult<SmsSettingsState>>;
+        checkBalance: (input: { providerId: SmsProviderId }) => Promise<EmailResult<SmsBalanceResult>>;
+      };
       encryptCardCvv: (cvv: string) => Promise<{ value?: string; error?: string }>;
       decryptCardCvv: (encrypted: string) => Promise<{ value?: string; error?: string }>;
       encryptCardNumber: (number: string) => Promise<{ value?: string; error?: string }>;
@@ -233,6 +284,7 @@ declare global {
       minimize: () => void;
       toggleMaximize: () => void;
       close: () => void;
+      setActiveTasksState?: (state: { active: boolean; runningCount: number; queuedCount: number }) => void;
     };
   }
 }

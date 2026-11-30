@@ -265,18 +265,21 @@ class BrowserWindowController:
 def parse_proxy(proxy_string: str):
     if not proxy_string:
         return None
-    clean = re.sub(r"^[a-z0-9]+://", "", proxy_string.strip(), flags=re.I)
+    raw = proxy_string.strip()
+    scheme_match = re.match(r"^([a-z0-9]+)://", raw, flags=re.I)
+    scheme = scheme_match.group(1).lower() if scheme_match else "http"
+    clean = raw[scheme_match.end():] if scheme_match else raw
     parts = clean.split(":")
     if len(parts) < 2:
         return None
     host, port = parts[0], parts[1]
     if len(parts) >= 4:
         return {
-            "server": f"http://{host}:{port}",
+            "server": f"{scheme}://{host}:{port}",
             "username": parts[2],
-            "password": parts[3],
+            "password": ":".join(parts[3:]),
         }
-    return {"server": f"http://{host}:{port}"}
+    return {"server": f"{scheme}://{host}:{port}"}
 
 
 def human_move_and_click(page, locator):
@@ -302,8 +305,13 @@ def human_move_and_click(page, locator):
         time.sleep(random.uniform(0.15, 0.4))
         page.mouse.move(x_center, y_center, steps=2)
         time.sleep(random.uniform(0.1, 0.3))
-    # Finally click
-    locator.click()
+        page.mouse.click(x_center, y_center)
+        return
+    try:
+        locator.click()
+    except Exception as exc:
+        if "mouseup landed on" not in str(exc) and "did not reach the element" not in str(exc):
+            raise
 
 
 

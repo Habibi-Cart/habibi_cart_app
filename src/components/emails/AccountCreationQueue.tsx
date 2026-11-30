@@ -54,7 +54,14 @@ import {
   staggerStorageKey,
   taskDateFormat
 } from './creationQueueShared';
-import type { EmailAccount, ProxySettings } from '../../types/desktop';
+import type { EmailAccount, ProxySettings, SmsProviderId, SmsSettingsState } from '../../types/desktop';
+
+const smsProviderLabels: Record<SmsProviderId, string> = {
+  '5sim': '5sim',
+  smspool: 'SMSPool',
+  wealthsms: 'Wealth SMS',
+  textverified: 'TextVerified'
+};
 
 const accountStatuses = [
   { value: 'completed', label: 'Completed', tone: 'positive' },
@@ -70,6 +77,8 @@ function retailerDisplayName(retailer: RetailerId): string {
 function retailerDomainLabel(retailer: RetailerId): string {
   if (retailer === 'topps') return 'Topps.com';
   if (retailer === 'target') return 'Target.com';
+  if (retailer === 'riot') return 'merch.riotgames.com';
+  if (retailer === 'pbandai') return 'p-bandai.com/us';
   return retailerDisplayName(retailer);
 }
 
@@ -139,19 +148,60 @@ function AccountTaskDetailsDialog({
               )}
             </div>
           </div>
-          {task.retailer === 'target' ? (
+          {(task.retailer === 'target' || task.retailer === 'riot' || task.retailer === 'pbandai') && (
             <div>
-              <span className="email-muted text-xs block">Birthday (Target Circle)</span>
+              <span className="email-muted text-xs block">
+                {task.retailer === 'target' ? 'Birthday (Target Circle)' : 'Birthdate'}
+              </span>
               <span>
                 {task.birthdate
                   ? `${String(task.birthdate.month).padStart(2, '0')}/${String(task.birthdate.day).padStart(2, '0')}/${task.birthdate.year}`
                   : '—'}
               </span>
             </div>
-          ) : (
+          )}
+          {task.retailer !== 'target' && (
             <div>
               <span className="email-muted text-xs block">Verification Inbox</span>
               <span className="text-xs break-all">{task.imapEmail || 'Auto-match email / manual'}</span>
+            </div>
+          )}
+          {task.username && (
+            <div>
+              <span className="email-muted text-xs block">Username</span>
+              <div className="flex items-center gap-1 font-mono text-xs font-semibold">
+                <span className="break-all">{task.username}</span>
+                <button
+                  type="button"
+                  className="email-quiet p-1"
+                  title="Copy username"
+                  onClick={() => void copyValue('username', task.username)}
+                >
+                  {copiedKey === 'username' ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
+                </button>
+              </div>
+            </div>
+          )}
+          {task.phone && (
+            <div>
+              <span className="email-muted text-xs block">Verified Phone</span>
+              <div className="flex items-center gap-1 font-mono text-xs font-semibold">
+                <span className="break-all">{task.phone}</span>
+                <button
+                  type="button"
+                  className="email-quiet p-1"
+                  title="Copy phone"
+                  onClick={() => void copyValue('phone', task.phone)}
+                >
+                  {copiedKey === 'phone' ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
+                </button>
+              </div>
+            </div>
+          )}
+          {task.retailer === 'pbandai' && (
+            <div>
+              <span className="email-muted text-xs block">SMS Provider</span>
+              <span className="text-xs">{task.smsProvider ? smsProviderLabels[task.smsProvider] : 'Default (Settings)'}</span>
             </div>
           )}
           <div>
@@ -166,10 +216,16 @@ function AccountTaskDetailsDialog({
             <span className="email-muted text-xs block">Post-Signup Warmup</span>
             <span className="text-xs">{task.warmupEnabled !== false ? 'Enabled' : 'Disabled'}</span>
           </div>
-          <div className="col-span-2">
+          <div className={task.completedAt ? undefined : 'col-span-2'}>
             <span className="email-muted text-xs block">Added At</span>
             <span>{taskDateFormat.format(task.addedAt)}</span>
           </div>
+          {task.completedAt && (
+            <div>
+              <span className="email-muted text-xs block">Completed At</span>
+              <span>{taskDateFormat.format(task.completedAt)}</span>
+            </div>
+          )}
         </div>
 
         <div className="flex justify-end pt-2">
@@ -184,12 +240,14 @@ function AccountTaskEditDialog({
   task,
   proxies,
   accounts,
+  smsSettings,
   onSave,
   onClose
 }: {
   task: AccountTask;
   proxies?: ProxySettings;
   accounts?: EmailAccount[];
+  smsSettings?: SmsSettingsState | null;
   onSave: (updated: AccountTask) => void;
   onClose: () => void;
 }) {
@@ -202,11 +260,13 @@ function AccountTaskEditDialog({
   const [day, setDay] = useState(String(task.birthdate?.day ?? 15));
   const [year, setYear] = useState(String(task.birthdate?.year ?? 1995));
   const [imapAccountId, setImapAccountId] = useState(task.imapAccountId ?? '');
+  const [smsProvider, setSmsProvider] = useState<SmsProviderId | ''>(task.smsProvider ?? '');
   const [proxyGroupId, setProxyGroupId] = useState(task.proxyGroupId ?? '');
   const [warmupEnabled, setWarmupEnabled] = useState(task.warmupEnabled !== false);
   const [status, setStatus] = useState<AccountTaskStatus>(task.status);
   const [error, setError] = useState('');
   const connectedImapAccounts = (accounts ?? []).filter(a => a.provider !== 'outlook' && a.connected);
+  const defaultSmsLabel = smsSettings?.defaultProvider ? smsProviderLabels[smsSettings.defaultProvider] : 'Not configured';
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -252,10 +312,12 @@ function AccountTaskEditDialog({
       birthdate: { month: m, day: d, year: y },
       imapAccountId: chosenImap?.id,
       imapEmail: chosenImap?.email,
+      smsProvider: smsProvider || undefined,
       proxyGroupId: proxyGroupId || undefined,
       proxy: nextProxy,
       warmupEnabled,
-      status
+      status,
+      completedAt: status === 'completed' ? (task.completedAt ?? Date.now()) : undefined
     });
   }
 
@@ -283,7 +345,7 @@ function AccountTaskEditDialog({
           <input className="email-field font-mono text-xs" type="text" value={password} onChange={e => setPassword(e.target.value)} />
         </label>
 
-        {task.retailer === 'target' ? (
+        {(task.retailer === 'target' || task.retailer === 'riot' || task.retailer === 'pbandai') && (
           <div className="grid grid-cols-3 gap-2">
             <label className="email-form-field">
               Birth Month
@@ -298,7 +360,8 @@ function AccountTaskEditDialog({
               <input className="email-field" type="number" min={1940} max={2007} value={year} onChange={e => setYear(e.target.value)} />
             </label>
           </div>
-        ) : (
+        )}
+        {task.retailer !== 'target' && (
           <label className="email-form-field">
             Verification IMAP Inbox (optional — auto-matches connected Outlook/IMAP email)
             <select className="email-field" value={imapAccountId} onChange={e => setImapAccountId(e.target.value)}>
@@ -306,6 +369,26 @@ function AccountTaskEditDialog({
               {connectedImapAccounts.map(acc => (
                 <option key={acc.id} value={acc.id}>{acc.email} ({acc.provider})</option>
               ))}
+            </select>
+          </label>
+        )}
+        {task.retailer === 'pbandai' && (
+          <label className="email-form-field">
+            SMS Provider
+            <select
+              className="email-field"
+              value={smsProvider}
+              onChange={e => setSmsProvider(e.target.value as SmsProviderId | '')}
+            >
+              <option value="">Use Default ({defaultSmsLabel})</option>
+              {(Object.keys(smsProviderLabels) as SmsProviderId[]).map(id => {
+                const info = smsSettings?.providers.find(p => p.id === id);
+                return (
+                  <option key={id} value={id}>
+                    {smsProviderLabels[id]}{info?.configured ? (info.lastBalance ? ` (${info.lastBalance})` : ' (Connected)') : ' (Not connected)'}
+                  </option>
+                );
+              })}
             </select>
           </label>
         )}
@@ -361,7 +444,8 @@ export function AccountCreationQueue({
   accounts,
   focusGroupId,
   externalRunRequest,
-  onClearExternalRun
+  onClearExternalRun,
+  onActiveStateChange
 }: {
   queue: AccountCreationQueueState;
   onQueueChange: (queue: AccountCreationQueueState) => void;
@@ -373,6 +457,7 @@ export function AccountCreationQueue({
   focusGroupId?: string;
   externalRunRequest?: { taskId: string; nonce: number } | null;
   onClearExternalRun?: () => void;
+  onActiveStateChange?: (state: { runningCount: number; queuedCount: number }) => void;
 }) {
   const [selectedRetailer, setSelectedRetailer] = useState<RetailerId>('target');
   const [selectedId, setSelectedId] = useState('');
@@ -405,8 +490,30 @@ export function AccountCreationQueue({
   const [taskStatusMessages, setTaskStatusMessages] = useState<Record<string, string>>({});
   const [taskStatusStages, setTaskStatusStages] = useState<Record<string, string>>({});
   const [taskLogs, setTaskLogs] = useState<Record<string, AccountTaskLogEntry[]>>({});
+  const [smsSettings, setSmsSettings] = useState<SmsSettingsState | null>(null);
+  const [singleSmsProvider, setSingleSmsProvider] = useState<SmsProviderId | ''>('');
   const showToast = useProfileStore(s => s.showToast);
   const menu = useContextMenu();
+  const onActiveStateChangeRef = useRef(onActiveStateChange);
+  onActiveStateChangeRef.current = onActiveStateChange;
+
+  useEffect(() => {
+    const runningCount = runningTaskId || retryingTaskId ? 1 : 0;
+    const queuedCount = queuedTaskIds.length + (nextQueuedTaskId ? 1 : 0);
+    onActiveStateChangeRef.current?.({ runningCount, queuedCount });
+  }, [runningTaskId, retryingTaskId, queuedTaskIds.length, nextQueuedTaskId, isQueueActive, staggerCountdown]);
+
+  useEffect(() => () => {
+    onActiveStateChangeRef.current?.({ runningCount: 0, queuedCount: 0 });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    window.desktopApp?.sms?.list().then(res => {
+      if (active && res?.value) setSmsSettings(res.value);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [addingTask, editingTask]);
 
   const queueRef = useRef(queue);
   queueRef.current = queue;
@@ -588,10 +695,28 @@ export function AccountCreationQueue({
         task: { ...targetTask, retailer: taskRetailer, headless: hideBrowserRef.current }
       });
       if (res.error) {
+        const failLogs = appendTaskLog(targetTask.id, {
+          timestamp: new Date().toISOString(),
+          stage: 'failed',
+          message: res.error
+        });
         setError(res.error);
+        setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: res.error! }));
         runningTaskIdRef.current = '';
         setRunningTaskId('');
-        if (isQueueActiveRef.current && !stopRequestedRef.current) {
+        const isConfigError = /SMS provider|not configured|unavailable/i.test(res.error);
+        if (isConfigError) {
+          isQueueActiveRef.current = false;
+          setIsQueueActive(false);
+          queuedTaskIdsRef.current = [];
+          setQueuedTaskIds([]);
+          clearStaggerTimer();
+          updateTaskInQueue(targetTask.id, t => ({
+            ...t,
+            lastStatusMessage: res.error,
+            lastLogs: failLogs
+          }));
+        } else if (isQueueActiveRef.current && !stopRequestedRef.current) {
           scheduleNextInQueue();
         }
       }
@@ -887,9 +1012,19 @@ export function AccountCreationQueue({
       };
       const nextLogs = appendTaskLog(progress.taskId, entry);
 
-      if (progress.stage !== 'log' && progress.stage !== 'stderr') {
+      if (progress.stage !== 'log' && progress.stage !== 'stderr' && progress.stage !== 'credentials') {
         setTaskStatusMessages(prev => ({ ...prev, [progress.taskId]: progress.message }));
         setTaskStatusStages(prev => ({ ...prev, [progress.taskId]: progress.stage || 'info' }));
+      }
+
+      if (progress.credentials) {
+        const { password, phone, username } = progress.credentials;
+        updateTaskInQueue(progress.taskId, t => ({
+          ...t,
+          ...(password ? { password } : {}),
+          ...(phone ? { phone } : {}),
+          ...(username ? { username } : {})
+        }));
       }
 
       if (progress.status === 'completed') {
@@ -901,6 +1036,7 @@ export function AccountCreationQueue({
         updateTaskInQueue(progress.taskId, t => ({
           ...t,
           status: 'completed',
+          completedAt: Date.now(),
           lastStatusMessage: progress.message,
           lastLogs: nextLogs
         }));
@@ -1041,7 +1177,7 @@ export function AccountCreationQueue({
       setError('Enter a valid email address.');
       return;
     }
-    if (!password) {
+    if (!password && selectedRetailer !== 'pbandai') {
       setError(`Enter a password for this ${retailerName} account.`);
       return;
     }
@@ -1073,7 +1209,8 @@ export function AccountCreationQueue({
       id: crypto.randomUUID(),
       retailer: selectedRetailer,
       email,
-      password,
+      password: password || undefined,
+      smsProvider: selectedRetailer === 'pbandai' ? (singleSmsProvider || undefined) : undefined,
       firstName: firstName || 'User',
       lastName: lastName || 'Account',
       birthdate: { month, day, year },
@@ -1103,6 +1240,7 @@ export function AccountCreationQueue({
         retailer: selectedRetailer,
         email: t.email,
         password: t.password,
+        smsProvider: selectedRetailer === 'pbandai' ? (singleSmsProvider || undefined) : undefined,
         firstName: t.firstName,
         lastName: t.lastName,
         birthdate: t.birthdate,
@@ -1160,8 +1298,14 @@ export function AccountCreationQueue({
 
   function changeStatus(taskId: string, nextStatus: AccountTaskStatus) {
     if (!group) return;
+    const now = Date.now();
     save(queue.groups.map(item => (item.id === group.id
-      ? { ...item, tasks: item.tasks.map(t => (t.id === taskId ? { ...t, status: nextStatus } : t)) }
+      ? {
+          ...item,
+          tasks: item.tasks.map(t => (t.id === taskId
+            ? { ...t, status: nextStatus, completedAt: nextStatus === 'completed' ? (t.completedAt ?? now) : undefined }
+            : t))
+        }
       : item)));
   }
 
@@ -1174,8 +1318,14 @@ export function AccountCreationQueue({
 
   function bulkChangeStatus(nextStatus: AccountTaskStatus) {
     if (!group || !selectedTaskIds.size) return;
+    const now = Date.now();
     save(queue.groups.map(item => (item.id === group.id
-      ? { ...item, tasks: item.tasks.map(t => (selectedTaskIds.has(t.id) ? { ...t, status: nextStatus } : t)) }
+      ? {
+          ...item,
+          tasks: item.tasks.map(t => (selectedTaskIds.has(t.id)
+            ? { ...t, status: nextStatus, completedAt: nextStatus === 'completed' ? (t.completedAt ?? now) : undefined }
+            : t))
+        }
       : item)));
     setSelectedTaskIds(new Set());
   }
@@ -1219,6 +1369,12 @@ export function AccountCreationQueue({
             { label: 'Copy password', onSelect: () => { void navigator.clipboard?.writeText(task.password!); showToast('Copied password to clipboard.'); } },
             { label: 'Copy email:password', onSelect: () => { void navigator.clipboard?.writeText(`${task.email}:${task.password}`); showToast('Copied email:password to clipboard.'); } }
           ]
+        : []),
+      ...(task.username
+        ? [{ label: 'Copy username', onSelect: () => { void navigator.clipboard?.writeText(task.username!); showToast('Copied username to clipboard.'); } }]
+        : []),
+      ...(task.phone
+        ? [{ label: 'Copy phone', onSelect: () => { void navigator.clipboard?.writeText(task.phone!); showToast('Copied phone number to clipboard.'); } }]
         : []),
       { label: 'Add to Saved Emails', onSelect: () => setSaveToLibraryTasks([task]) },
       ...(task.status !== 'completed' ? [{ label: 'Mark as Completed', onSelect: () => changeStatus(task.id, 'completed') }] : []),
@@ -1741,7 +1897,9 @@ export function AccountCreationQueue({
                       />
                     </th>
                     <th className="email-col-account">{retailerName} Account</th>
-                    <th className="email-col-date">Added</th>
+                    <th className="email-col-date">
+                      {selectedStatus === 'completed' ? 'Completed' : selectedStatus === 'all' ? 'Date' : 'Added'}
+                    </th>
                     <th className="email-col-status">Status</th>
                     <th className="email-col-actions"><span className="sr-only">Actions</span></th>
                   </tr>
@@ -1782,17 +1940,27 @@ export function AccountCreationQueue({
                             )}
                           </div>
                           <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-x-2 gap-y-0.5 flex-wrap mt-0.5">
-                            {task.retailer === 'target' && task.birthdate && (
+                            {(task.retailer === 'target' || task.retailer === 'riot' || task.retailer === 'pbandai') && task.birthdate && (
                               <span>
-                                Circle DOB: {String(task.birthdate.month).padStart(2, '0')}/{String(task.birthdate.day).padStart(2, '0')}
+                                {task.retailer === 'target' ? 'Circle DOB' : 'DOB'}: {String(task.birthdate.month).padStart(2, '0')}/{String(task.birthdate.day).padStart(2, '0')}
                               </span>
                             )}
-                            {task.retailer === 'topps' && task.imapEmail && (
+                            {(task.retailer === 'topps' || task.retailer === 'riot' || task.retailer === 'pbandai') && task.imapEmail && (
                               <span className="text-[11px] truncate max-w-[220px]" title={`Verification Inbox: ${task.imapEmail}`}>
                                 Inbox: {task.imapEmail}
                               </span>
                             )}
-                            {((task.retailer === 'target' && task.birthdate) || (task.retailer === 'topps' && task.imapEmail)) && proxyGroupLabel && (
+                            {task.retailer === 'pbandai' && (
+                              <span className="text-[11px]" title="SMS provider used for phone verification">
+                                SMS: {task.smsProvider ? smsProviderLabels[task.smsProvider] : (smsSettings?.defaultProvider ? `Default (${smsProviderLabels[smsSettings.defaultProvider]})` : 'Default')}
+                              </span>
+                            )}
+                            {task.phone && (
+                              <span className="text-[11px] font-mono" title={`Verified phone: ${task.phone}`}>
+                                Phone: {task.phone}
+                              </span>
+                            )}
+                            {(((task.retailer === 'target' || task.retailer === 'riot' || task.retailer === 'pbandai') && task.birthdate) || ((task.retailer === 'topps' || task.retailer === 'riot' || task.retailer === 'pbandai') && task.imapEmail) || task.retailer === 'pbandai') && proxyGroupLabel && (
                               <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
                             )}
                             {proxyGroupLabel && (
@@ -1850,7 +2018,17 @@ export function AccountCreationQueue({
                           )}
                         </td>
                         <td className="email-col-date">
-                          <time dateTime={new Date(task.addedAt).toISOString()}>{taskDateFormat.format(task.addedAt)}</time>
+                          {(() => {
+                            const displayTs = task.status === 'completed' && task.completedAt ? task.completedAt : task.addedAt;
+                            const title = task.status === 'completed' && task.completedAt
+                              ? `Completed ${taskDateFormat.format(task.completedAt)} · Added ${taskDateFormat.format(task.addedAt)}`
+                              : `Added ${taskDateFormat.format(task.addedAt)}`;
+                            return (
+                              <time dateTime={new Date(displayTs).toISOString()} title={title}>
+                                {taskDateFormat.format(displayTs)}
+                              </time>
+                            );
+                          })()}
                         </td>
                         <td className="email-col-status">
                           <span
@@ -1973,6 +2151,7 @@ export function AccountCreationQueue({
           task={editingTask}
           proxies={proxies}
           accounts={accounts}
+          smsSettings={smsSettings}
           onSave={updated => {
             if (!group) return;
             save(queue.groups.map(item => (item.id === group.id
@@ -2105,6 +2284,29 @@ export function AccountCreationQueue({
                     )}
                   </div>
 
+                  {selectedRetailer === 'pbandai' && (
+                    <label className="email-form-field">
+                      SMS Provider
+                      <select
+                        className="email-field"
+                        value={singleSmsProvider}
+                        onChange={e => setSingleSmsProvider(e.target.value as SmsProviderId | '')}
+                      >
+                        <option value="">
+                          Use Default ({smsSettings?.defaultProvider ? smsProviderLabels[smsSettings.defaultProvider] : 'Set in Settings → SMS'})
+                        </option>
+                        {(Object.keys(smsProviderLabels) as SmsProviderId[]).map(id => {
+                          const info = smsSettings?.providers.find(p => p.id === id);
+                          return (
+                            <option key={id} value={id}>
+                              {smsProviderLabels[id]}{info?.configured ? (info.lastBalance ? ` (${info.lastBalance})` : ' (Connected)') : ' (Not connected)'}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </label>
+                  )}
+
                   <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
                     <input
                       type="checkbox"
@@ -2136,8 +2338,14 @@ export function AccountCreationQueue({
                 <input className="email-field" type="email" name="email" maxLength={254} required autoFocus />
               </label>
               <label className="email-form-field">
-                Password
-                <input className="email-field font-mono text-xs" type="text" name="password" required />
+                {selectedRetailer === 'pbandai' ? 'Password (optional — random compliant P-Bandai password auto-generated & saved)' : 'Password'}
+                <input
+                  className="email-field font-mono text-xs"
+                  type="text"
+                  name="password"
+                  placeholder={selectedRetailer === 'pbandai' ? 'Auto-generated if blank' : undefined}
+                  required={selectedRetailer !== 'pbandai'}
+                />
               </label>
               <div className="grid grid-cols-2 gap-3">
                 <label className="email-form-field">
@@ -2149,7 +2357,7 @@ export function AccountCreationQueue({
                   <input className="email-field" type="text" name="lastName" placeholder="Torres" />
                 </label>
               </div>
-              {selectedRetailer === 'target' ? (
+              {(selectedRetailer === 'target' || selectedRetailer === 'riot' || selectedRetailer === 'pbandai') && (
                 <div className="grid grid-cols-3 gap-2">
                   <label className="email-form-field">
                     Birth Month
@@ -2164,7 +2372,8 @@ export function AccountCreationQueue({
                     <input className="email-field" type="number" name="year" min={1940} max={2007} defaultValue={1995} />
                   </label>
                 </div>
-              ) : (
+              )}
+              {selectedRetailer !== 'target' && (
                 <label className="email-form-field">
                   Verification IMAP Inbox (optional — auto-matches connected Outlook/IMAP)
                   <select className="email-field" value={singleImapAccountId} onChange={e => setSingleImapAccountId(e.target.value)}>
@@ -2172,6 +2381,28 @@ export function AccountCreationQueue({
                     {connectedImapAccounts.map(acc => (
                       <option key={acc.id} value={acc.id}>{acc.email} ({acc.provider})</option>
                     ))}
+                  </select>
+                </label>
+              )}
+              {selectedRetailer === 'pbandai' && (
+                <label className="email-form-field">
+                  SMS Provider
+                  <select
+                    className="email-field"
+                    value={singleSmsProvider}
+                    onChange={e => setSingleSmsProvider(e.target.value as SmsProviderId | '')}
+                  >
+                    <option value="">
+                      Use Default ({smsSettings?.defaultProvider ? smsProviderLabels[smsSettings.defaultProvider] : 'Set in Settings → SMS'})
+                    </option>
+                    {(Object.keys(smsProviderLabels) as SmsProviderId[]).map(id => {
+                      const info = smsSettings?.providers.find(p => p.id === id);
+                      return (
+                        <option key={id} value={id}>
+                          {smsProviderLabels[id]}{info?.configured ? (info.lastBalance ? ` (${info.lastBalance})` : ' (Connected)') : ' (Not connected)'}
+                        </option>
+                      );
+                    })}
                   </select>
                 </label>
               )}

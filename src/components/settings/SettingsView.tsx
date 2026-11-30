@@ -1,5 +1,6 @@
 import { MailAutomationSettings } from './MailAutomationSettings';
 import { AppSizeSettings } from './AppSizeSettings';
+import { SmsSettings } from './SmsSettings';
 import React, { useRef, useState } from 'react';
 import {
   HardDrive,
@@ -12,7 +13,7 @@ import {
   Sun,
   Moon,
   Palette,
-  ScanSearch, Mail, Info, ChevronRight, Settings
+  ScanSearch, Mail, Info, ChevronRight, Settings, Smartphone
 } from 'lucide-react';
 import { parseLibraryBackup, type LibrarySnapshot } from '../../utils/libraryBackup';
 import { useProfileStore } from '../../store/useProfileStore';
@@ -35,16 +36,17 @@ export const SettingsView: React.FC = () => {
     showToast
   } = useProfileStore();
 
-  const [category, setCategory] = useState<'appearance' | 'orders' | 'connections' | 'backup' | 'about'>(()=>{try{const target=sessionStorage.getItem('habibi-settings-category');sessionStorage.removeItem('habibi-settings-category');if(target==='orders')return 'orders';}catch{}return 'appearance';});
+  const [category, setCategory] = useState<'appearance' | 'orders' | 'connections' | 'sms' | 'backup' | 'about'>(()=>{try{const target=sessionStorage.getItem('habibi-settings-category');sessionStorage.removeItem('habibi-settings-category');if(target==='orders')return 'orders';if(target==='sms')return 'sms';}catch{}return 'appearance';});
   const sections = [
     { id: 'appearance', label: 'Appearance', Icon: Palette },
     { id: 'orders', label: 'Orders & tracking', Icon: ScanSearch },
     { id: 'connections', label: 'Email connections', Icon: Mail },
+    { id: 'sms', label: 'SMS providers', Icon: Smartphone },
     { id: 'backup', label: 'Backup & data', Icon: HardDrive },
     { id: 'about', label: 'About Habibi Cart', Icon: Info },
   ] as const;
   const activeSection=sections.find(section=>section.id===category)!;
-  const descriptions={appearance:'Choose your theme and app size.',orders:'Manage order sources and delivery updates.',connections:'Manage your existing inbox connections.',backup:'Keep a backup of your local library and understand what it contains.',about:'Application information and local storage.'};
+  const descriptions={appearance:'Choose your theme and app size.',orders:'Manage order sources and delivery updates.',connections:'Manage your existing inbox connections.',sms:'Connect SMS API providers, check balances, and set your default provider.',backup:'Keep a backup of your local library and understand what it contains.',about:'Application information and local storage.'};
   const [restoreSuccess, setRestoreSuccess] = useState<boolean | null>(null);
   const [pendingRestore, setPendingRestore] = useState<{ json: string; data: LibrarySnapshot } | null>(null);
   const [restoreError, setRestoreError] = useState('');
@@ -173,6 +175,7 @@ export const SettingsView: React.FC = () => {
 
       {category === 'connections' && <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-wrap justify-between items-center gap-3"><div><h3 className="font-semibold text-sm">Connected email accounts</h3><p className="text-xs text-slate-500 dark:text-slate-400">View and manage your existing mailboxes.</p></div><button type="button" className="hc-button" onClick={()=>useProfileStore.getState().setActiveTab('email-connected')}>Open accounts <ChevronRight size={15}/></button></div>}
       {(category === 'orders' || category === 'connections') && <MailAutomationSettings section={category}/>}
+      {category === 'sms' && <SmsSettings />}
 
       {/* Storage & Backup Card */}
       {category === 'backup' && <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-5 space-y-4 shadow-2xs">

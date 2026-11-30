@@ -337,7 +337,13 @@ def human_move_and_click(page, locator):
         time.sleep(random.uniform(0.1, 0.25))
         page.mouse.move(x_center, y_center, steps=2)
         time.sleep(random.uniform(0.08, 0.2))
-    locator.click()
+        page.mouse.click(x_center, y_center)
+        return
+    try:
+        locator.click()
+    except Exception as exc:
+        if "mouseup landed on" not in str(exc) and "did not reach the element" not in str(exc):
+            raise
 
 
 def human_type(element, text, page=None):

@@ -76,8 +76,25 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
   const [addingAccountTask, setAddingAccountTask] = useState(false);
   const [focusAccountGroupId, setFocusAccountGroupId] = useState('');
   const [externalAccountRunRequest, setExternalAccountRunRequest] = useState<{ taskId: string; nonce: number } | null>(null);
+  const [creatorOpened, setCreatorOpened] = useState(creator);
+  const emailActiveStateRef = useRef({ runningCount: 0, queuedCount: 0 });
+  const accountActiveStateRef = useRef({ runningCount: 0, queuedCount: 0 });
   const creating = creator && managerTab === 'create';
   const creatingAccounts = creator && managerTab === 'accounts';
+
+  useEffect(() => {
+    if (creator) setCreatorOpened(true);
+  }, [creator]);
+
+  function syncActiveTasksToDesktop() {
+    const runningCount = emailActiveStateRef.current.runningCount + accountActiveStateRef.current.runningCount;
+    const queuedCount = emailActiveStateRef.current.queuedCount + accountActiveStateRef.current.queuedCount;
+    window.desktopApp?.setActiveTasksState?.({
+      active: runningCount > 0 || queuedCount > 0,
+      runningCount,
+      queuedCount
+    });
+  }
   const { settings: proxies, error: proxyError } = useProxyGroups(api);
   const [accounts, setAccounts] = useState<EmailAccount[]>([]);
   const accountsSnapshot = useRef(accounts);
@@ -1234,9 +1251,8 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
           }}>Show account</button>}
         </div>
       </section>}
-      {manager ? (
+      {(creatorOpened || creator) && (
         <>
-          {creator&&<>
           <div id="email-create-panel" role="tabpanel" aria-labelledby="email-tab-create" className={creating ? 'email-tab-panel' : 'hidden'}>
             <EmailCreationQueue queue={creationQueue} onQueueChange={setCreationQueue}
               addingTask={addingCreationTask} onCloseTask={() => setAddingCreationTask(false)}
@@ -1259,6 +1275,10 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
               onOpenAccountGroup={groupId => {
                 setFocusAccountGroupId(groupId);
                 setManagerTab('accounts');
+              }}
+              onActiveStateChange={state => {
+                emailActiveStateRef.current = state;
+                syncActiveTasksToDesktop();
               }}/>
           </div>
           <div id="email-accounts-panel" role="tabpanel" aria-labelledby="email-tab-accounts" className={creatingAccounts ? 'email-tab-panel' : 'hidden'}>
@@ -1273,9 +1293,16 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
               focusGroupId={focusAccountGroupId}
               externalRunRequest={externalAccountRunRequest}
               onClearExternalRun={() => setExternalAccountRunRequest(null)}
+              onActiveStateChange={state => {
+                accountActiveStateRef.current = state;
+                syncActiveTasksToDesktop();
+              }}
             />
           </div>
-          </>}
+        </>
+      )}
+      {manager ? (
+        <>
           {!creator && <div id="email-connected-panel" role="tabpanel" aria-labelledby="email-tab-connected" className="email-tab-panel">
           <div className="email-management-layout">
             <section className="email-panel email-account-panel" aria-label="Manage email accounts">

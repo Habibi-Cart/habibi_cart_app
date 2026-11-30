@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, type FormEvent, type MouseEvent } from 'react';
-import { BookmarkPlus, Check, ChevronDown, Clock, Copy, Ellipsis, Eye, EyeOff, FileText, Folder, Link2, ListChecks, Loader2, Pause, Pencil, Play, Plus, ShoppingBag, Shuffle, SkipForward, Square, Trash2, X } from 'lucide-react';
+import { BookmarkPlus, Check, ChevronDown, Clock, Copy, Ellipsis, Eye, EyeOff, FileText, Folder, Link2, ListChecks, Loader2, Pause, Pencil, Play, Plus, Search, ShoppingBag, Shuffle, SkipForward, Square, Trash2, X } from 'lucide-react';
 import { useContextMenu } from '../common/ContextMenu';
 import { EmailDialog } from './EmailAccountEditor';
 import { emailDomain } from '../../utils/emailView';
@@ -86,6 +86,7 @@ export interface Task {
   imapAccountId?: string;
   imapEmail?: string;
   addedAt: number;
+  completedAt?: number;
   status: TaskStatus;
   lastStatusMessage?: string;
   lastLogs?: TaskLogEntry[];
@@ -870,10 +871,16 @@ function TaskDetailsDialog({ task, proxies, onClose }: { task: Task; proxies?: P
               <span>{proxyGroup || 'Direct connection'}</span>
             </div>
           </div>
-          <div className="col-span-2">
+          <div className={task.completedAt ? undefined : 'col-span-2'}>
             <span className="email-muted text-xs block">Added At</span>
             <span>{dateFormat.format(task.addedAt)}</span>
           </div>
+          {task.completedAt && (
+            <div>
+              <span className="email-muted text-xs block">Completed At</span>
+              <span>{dateFormat.format(task.completedAt)}</span>
+            </div>
+          )}
         </div>
 
         <div className="flex justify-end pt-2">
@@ -1698,7 +1705,8 @@ export function EmailCreationQueue({
   accountQueue,
   onAssignToAccount,
   onRunAccountTask,
-  onOpenAccountGroup
+  onOpenAccountGroup,
+  onActiveStateChange
 }: {
   queue: CreationQueue;
   onQueueChange: (queue: CreationQueue) => void;
@@ -1720,9 +1728,11 @@ export function EmailCreationQueue({
   ) => void;
   onRunAccountTask?: (accountTaskId: string) => void;
   onOpenAccountGroup?: (groupId: string) => void;
+  onActiveStateChange?: (state: { runningCount: number; queuedCount: number }) => void;
 }) {
   const [selectedId, setSelectedId] = useState('');
-  const [selectedStatus, setSelectedStatus] = useState<TaskStatus>('pending');
+  const [selectedStatus, setSelectedStatus] = useState<TaskStatus | 'all'>('all');
+  const [taskSearch, setTaskSearch] = useState('');
   const [newGroup, setNewGroup] = useState(false);
   const [renamingGroupId, setRenamingGroupId] = useState('');
   const [renameDraft, setRenameDraft] = useState('');
@@ -1745,6 +1755,18 @@ export function EmailCreationQueue({
   const [hideBrowser, setHideBrowser] = useState<boolean>(readInitialHideBrowser);
   const [staggerCountdown, setStaggerCountdown] = useState<number>(0);
   const [nextQueuedTaskId, setNextQueuedTaskId] = useState<string>('');
+  const onActiveStateChangeRef = useRef(onActiveStateChange);
+  onActiveStateChangeRef.current = onActiveStateChange;
+
+  useEffect(() => {
+    const runningCount = runningTaskId || retryingTaskId ? 1 : 0;
+    const queuedCount = queuedTaskIds.length + (nextQueuedTaskId ? 1 : 0);
+    onActiveStateChangeRef.current?.({ runningCount, queuedCount });
+  }, [runningTaskId, retryingTaskId, queuedTaskIds.length, nextQueuedTaskId, isQueueActive, staggerCountdown]);
+
+  useEffect(() => () => {
+    onActiveStateChangeRef.current?.({ runningCount: 0, queuedCount: 0 });
+  }, []);
   const [taskStatusMessages, setTaskStatusMessages] = useState<Record<string, string>>({});
   const [taskStatusStages, setTaskStatusStages] = useState<Record<string, string>>({});
   const [taskLogs, setTaskLogs] = useState<Record<string, TaskLogEntry[]>>({});
@@ -1780,8 +1802,14 @@ export function EmailCreationQueue({
   const stopRequestedRef = useRef(false);
 
   const group = queue.groups.find(item => item.id === selectedId) ?? queue.groups[0];
-  const status = statuses.find(item => item.value === selectedStatus)!;
-  const tasks = group?.tasks.filter(task => task.status === selectedStatus) ?? [];
+  const status = selectedStatus === 'all'
+    ? { value: 'all' as const, label: 'All', tone: 'neutral' as const }
+    : statuses.find(item => item.value === selectedStatus)!;
+  const tasks = (group?.tasks.filter(task => selectedStatus === 'all' || task.status === selectedStatus) ?? []).filter(task => {
+    const query = taskSearch.trim().toLowerCase();
+    if (!query) return true;
+    return [task.email, task.firstName, task.lastName, task.imapEmail].some(value => value?.toLowerCase().includes(query));
+  });
   const allTasks = queue.groups.flatMap(g => g.tasks);
   const runningTask = runningTaskId ? allTasks.find(t => t.id === runningTaskId) ?? null : null;
   const nextQueuedTask = nextQueuedTaskId ? allTasks.find(t => t.id === nextQueuedTaskId) ?? null : null;
@@ -2304,6 +2332,7 @@ export function EmailCreationQueue({
         updateTaskInQueue(progress.taskId, t => ({
           ...t,
           status: 'completed',
+          completedAt: Date.now(),
           lastStatusMessage: progress.message,
           lastLogs: nextLogs
         }));
@@ -2352,7 +2381,7 @@ export function EmailCreationQueue({
     else onCloseTask();
   }
 
-  function pickGroup(id: string, nextStatus: TaskStatus = 'pending') {
+  function pickGroup(id: string, nextStatus: TaskStatus | 'all' = 'all') {
     setSelectedId(id);
     setSelectedStatus(nextStatus);
     setSelectedTaskIds(new Set());
@@ -2378,8 +2407,14 @@ export function EmailCreationQueue({
 
   function bulkChangeStatus(nextStatus: TaskStatus) {
     if (!group || !selectedTaskIds.size) return;
+    const now = Date.now();
     save(queue.groups.map(item => item.id === group.id
-      ? { ...item, tasks: item.tasks.map(t => selectedTaskIds.has(t.id) ? { ...t, status: nextStatus } : t) }
+      ? {
+          ...item,
+          tasks: item.tasks.map(t => selectedTaskIds.has(t.id)
+            ? { ...t, status: nextStatus, completedAt: nextStatus === 'completed' ? (t.completedAt ?? now) : undefined }
+            : t)
+        }
       : item));
     setSelectedTaskIds(new Set());
   }
@@ -2408,8 +2443,12 @@ export function EmailCreationQueue({
 
   function handleSaveEditedTask(updated: Task) {
     if (!group) return;
+    const normalized: Task = {
+      ...updated,
+      completedAt: updated.status === 'completed' ? (updated.completedAt ?? Date.now()) : undefined
+    };
     save(queue.groups.map(item => item.id === group.id
-      ? { ...item, tasks: item.tasks.map(t => t.id === updated.id ? updated : t) }
+      ? { ...item, tasks: item.tasks.map(t => t.id === normalized.id ? normalized : t) }
       : item));
     setEditingTask(null);
   }
@@ -2469,8 +2508,14 @@ export function EmailCreationQueue({
 
   function changeStatus(taskId: string, nextStatus: TaskStatus) {
     if (!group) return;
+    const now = Date.now();
     save(queue.groups.map(item => item.id === group.id
-      ? { ...item, tasks: item.tasks.map(task => task.id === taskId ? { ...task, status: nextStatus } : task) }
+      ? {
+          ...item,
+          tasks: item.tasks.map(task => task.id === taskId
+            ? { ...task, status: nextStatus, completedAt: nextStatus === 'completed' ? (task.completedAt ?? now) : undefined }
+            : task)
+        }
       : item));
   }
 
@@ -2675,7 +2720,7 @@ export function EmailCreationQueue({
                 </div>
                 {group && (
                   <p className="email-muted" aria-live="polite">
-                    {tasks.length.toLocaleString()} {status.label.toLowerCase()} {tasks.length === 1 ? 'task' : 'tasks'}
+                    {tasks.length.toLocaleString()} {selectedStatus === 'all' ? 'total' : status.label.toLowerCase()} {tasks.length === 1 ? 'task' : 'tasks'}
                   </p>
                 )}
               </div>
@@ -2761,6 +2806,48 @@ export function EmailCreationQueue({
               )}
             </div>
           </div>
+          {group && (
+            <div className="account-queue-toolbar">
+              <div className="account-status-tabs" role="tablist" aria-label="Filter email tasks by status">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedStatus === 'all'}
+                  onClick={() => { setSelectedStatus('all'); setSelectedTaskIds(new Set()); }}
+                >
+                  All<span>{group.tasks.length.toLocaleString()}</span>
+                </button>
+                {(['pending', 'completed', 'failed', 'test'] as TaskStatus[]).map(value => {
+                  const entry = statuses.find(item => item.value === value);
+                  if (!entry) return null;
+                  const count = group.tasks.filter(task => task.status === entry.value).length;
+                  if (entry.value === 'test' && !count) return null;
+                  return (
+                    <button
+                      key={entry.value}
+                      type="button"
+                      role="tab"
+                      aria-selected={selectedStatus === entry.value}
+                      onClick={() => { setSelectedStatus(entry.value); setSelectedTaskIds(new Set()); }}
+                    >
+                      {entry.label}<span>{count.toLocaleString()}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <label className="email-search account-task-search">
+                <Search size={15} aria-hidden="true" />
+                <input
+                  className="email-field"
+                  type="search"
+                  aria-label="Search email tasks"
+                  placeholder="Search tasks"
+                  value={taskSearch}
+                  onChange={event => setTaskSearch(event.target.value)}
+                />
+              </label>
+            </div>
+          )}
           {!hasConnectedEmail && (
             <div
               className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 mx-3 mt-3 mb-1 rounded-xl border border-violet-200 dark:border-violet-800/70 bg-violet-50/90 dark:bg-violet-950/30 text-xs"
@@ -3015,7 +3102,9 @@ export function EmailCreationQueue({
                       />
                     </th>
                     <th className="email-col-account">Account</th>
-                    <th className="email-col-date">Added</th>
+                    <th className="email-col-date">
+                      {selectedStatus === 'completed' ? 'Completed' : selectedStatus === 'all' ? 'Date' : 'Added'}
+                    </th>
                     <th className="email-col-status">Status</th>
                     <th className="email-col-actions"><span className="sr-only">Actions</span></th>
                   </tr>
@@ -3249,9 +3338,22 @@ export function EmailCreationQueue({
                         )}
                       </td>
                       <td className="email-col-date">
-                        <time dateTime={new Date(task.addedAt).toISOString()}>{dateFormat.format(task.addedAt)}</time>
+                        {(() => {
+                          const displayTs = task.status === 'completed' && task.completedAt ? task.completedAt : task.addedAt;
+                          const title = task.status === 'completed' && task.completedAt
+                            ? `Completed ${dateFormat.format(task.completedAt)} · Added ${dateFormat.format(task.addedAt)}`
+                            : `Added ${dateFormat.format(task.addedAt)}`;
+                          return (
+                            <time dateTime={new Date(displayTs).toISOString()} title={title}>
+                              {dateFormat.format(displayTs)}
+                            </time>
+                          );
+                        })()}
                       </td>
                       <td className="email-col-status">
+                        {(() => {
+                          const taskStatus = statuses.find(item => item.value === task.status) ?? status;
+                          return (
                         <span
                           className="email-badge"
                           data-tone={
@@ -3259,7 +3361,7 @@ export function EmailCreationQueue({
                               ? 'active'
                               : isQueued
                                 ? 'warning'
-                                : status.tone
+                                : taskStatus.tone
                           }
                         >
                           {retryingTaskId === task.id
@@ -3274,8 +3376,10 @@ export function EmailCreationQueue({
                                   ? 'Queued'
                                   : isConnectingAccount
                                     ? 'Connecting'
-                                    : status.label}
+                                    : taskStatus.label}
                         </span>
+                          );
+                        })()}
                       </td>
                       <td className="email-col-actions">
                         <div className="flex items-center justify-end gap-1">
@@ -3380,7 +3484,15 @@ export function EmailCreationQueue({
           ) : (
             <div className="email-empty">
               <ListChecks size={24} aria-hidden="true" />
-              <p>{group ? 'No ' + status.label.toLowerCase() + ' tasks' : 'Select a creation group to see its tasks.'}</p>
+              <p>
+                {group
+                  ? taskSearch.trim()
+                    ? 'No matching tasks'
+                    : selectedStatus === 'all'
+                      ? 'No tasks in this group yet.'
+                      : 'No ' + status.label.toLowerCase() + ' tasks'
+                  : 'Select a creation group to see its tasks.'}
+              </p>
             </div>
           )}
         </section>
