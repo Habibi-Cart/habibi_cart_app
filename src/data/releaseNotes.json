@@ -1,27 +1,27 @@
 {
-  "version": "2.9.38",
-  "label": "v2.9.38 (Beta)",
-  "intro": "This update refreshes Creator with clearer email and account creation flows, stronger queue controls, and the same reliable workflows and saved data.",
+  "version": "2.9.39",
+  "label": "v2.9.39 (Beta)",
+  "intro": "This update expands Creator with new retailer workflows, SMS verification support, clearer task management, and stronger signup reliability.",
   "highlights": [
     [
-      "UI revamp",
-      "Creator has been tightened and polished for a cleaner, faster overall experience."
+      "New account creators",
+      "Creator now supports Riot Games and Premium Bandai US alongside Target and Topps."
     ],
     [
-      "Create Emails",
-      "A smoother flow lets you create emails, connect them to Inboxes, and reuse them for retailer account tasks."
+      "SMS verification",
+      "Premium Bandai tasks can use 5sim, SMSPool, Wealth SMS, or TextVerified, with provider settings and balance checks built into the app."
     ],
     [
-      "Create Accounts",
-      "Retailer account creation now supports Target and Topps with clear retailer, group, and task views."
+      "Creator task management",
+      "Email and account queues now include search, status filters, completion times, and completed-first sorting."
     ],
     [
-      "Queue controls",
-      "Task rows now include play or pause and log controls, plus All, Pending, Completed, and Failed views."
+      "Add & Connect",
+      "Account selection, connection progress, and sign-in errors are clearer while active tasks continue safely across Creator tabs."
     ],
     [
       "Reliability",
-      "Right-click actions, queue persistence, account data, and creation workflows were preserved and regression-tested."
+      "Target challenge handling, proxy rotation, task error reporting, and shutdown protection were strengthened and regression-tested."
     ]
   ]
 }
