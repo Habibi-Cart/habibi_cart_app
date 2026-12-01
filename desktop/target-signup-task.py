@@ -1146,11 +1146,31 @@ def run_target_signup(config: dict):
 
         sign_in_btn = None
         for nav_attempt in range(3):
+            cur_url = (page.url or "").lower()
+            if (
+                "/login" in cur_url
+                or "login.target.com" in cur_url
+                or page.locator("#username").filter(visible=True).count() > 0
+                or is_target_captcha_present(page)
+            ):
+                break
             dismiss_target_overlays(page)
             # If the hover/account popover is already open with the Sign in button, use it directly
             sign_in_btn = find_visible_sign_in()
             if sign_in_btn is None:
-                human_move_and_click(page, acct_link)
+                # Scroll back to top if the homepage header collapsed while scrolling
+                if page.locator('[data-test="@web/AccountLink"]').filter(visible=True).count() == 0:
+                    try:
+                        page.evaluate("window.scrollTo(0, 0)")
+                        time.sleep(0.5)
+                    except Exception:
+                        pass
+                acct_loc = page.locator('[data-test="@web/AccountLink"]').filter(visible=True)
+                if acct_loc.count() == 0:
+                    # Page may already be transitioning away from homepage toward login
+                    time.sleep(1.5)
+                    continue
+                human_move_and_click(page, acct_loc.first)
                 time.sleep(random.uniform(0.7, 1.3))
                 if dismiss_target_overlays(page):
                     # An overlay intercepted the Account click; retry once cleared
@@ -1169,8 +1189,24 @@ def run_target_signup(config: dict):
                     page.wait_for_load_state("domcontentloaded", timeout=15000)
                 except Exception:
                     pass
-                time.sleep(random.uniform(1.0, 1.8))
-                if "/login" in (page.url or "").lower() or page.locator("#username").filter(visible=True).count() > 0 or is_target_captcha_present(page):
+                # Wait briefly for navigation or login form to appear before deciding to retry
+                for _ in range(10):
+                    after_url = (page.url or "").lower()
+                    if (
+                        "/login" in after_url
+                        or "login.target.com" in after_url
+                        or page.locator("#username").filter(visible=True).count() > 0
+                        or is_target_captcha_present(page)
+                    ):
+                        break
+                    time.sleep(0.4)
+                after_url = (page.url or "").lower()
+                if (
+                    "/login" in after_url
+                    or "login.target.com" in after_url
+                    or page.locator("#username").filter(visible=True).count() > 0
+                    or is_target_captcha_present(page)
+                ):
                     break
                 # Still on homepage (e.g., an overlay appeared or popover closed mid-click); retry
                 dismiss_target_overlays(page)
