@@ -1,9 +1,9 @@
 const TYPES = {
-  outlook: { channelId: '1577092905393197167', label: 'Outlook Emails' },
-  target: { channelId: '1577093090857066626', label: 'Target Accounts' },
-  topps: { channelId: '1577093240564486204', label: 'Topps Accounts' },
-  riot: { channelId: '1577093165679378452', label: 'Riot Accounts' },
-  pbandai: { channelId: '1577093342838399046', label: 'Bandai Accounts' }
+  outlook: { channelId: '1577117295476477973', label: 'Outlook Emails' },
+  target: { channelId: '1577117296319660062', label: 'Target Accounts' },
+  topps: { channelId: '1577117297477292214', label: 'Topps Accounts' },
+  riot: { channelId: '1577117299284905994', label: 'Riot Accounts' },
+  pbandai: { channelId: '1577117300207652946', label: 'Bandai Accounts' }
 };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
