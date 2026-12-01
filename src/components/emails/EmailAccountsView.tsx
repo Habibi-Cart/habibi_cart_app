@@ -495,22 +495,22 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     finally { setBusy(false); }
   }
 
-  function connectQueue(ids: (string | undefined)[], chooseAccount = false, showWindow = false) {
-    if (busy || !ids.length) return;
+  function connectQueue(ids: (string | undefined)[], chooseAccount = false, showWindow = false): boolean {
+    if (busy || !ids.length) return false;
     if (signInQueue.current) {
       const existingIds = new Set([
         signInQueue.current.current?.id,
         ...signInQueue.current.pending.map(item => item.id)
       ]);
       const toAdd = ids.filter(id => id && !existingIds.has(id));
-      if (!toAdd.length) return;
+      if (!toAdd.length) return false;
       const startIndex = (activeSignIn?.total ?? signInQueue.current.pending.length) + 1;
       toAdd.forEach((id, offset) => {
         signInQueue.current!.pending.push({ id, index: startIndex + offset });
       });
       setQueuedIds(signInQueue.current.pending.flatMap(item => item.id ? [item.id] : []));
       setActiveSignIn(current => current ? { ...current, total: current.total + toAdd.length } : current);
-      return;
+      return true;
     }
     if (ids[0]) setSelected(ids[0]);
     const work: SignInQueue = { pending: ids.map((id, index) => ({ id, index: index + 1 })), skipped: 0 };
@@ -520,6 +520,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     void (async () => {
       let completed = 0;
       let failed = 0;
+      let lastFailure = '';
       try {
         while (work.pending.length) {
           const { id, index } = work.pending.shift()!;
@@ -541,6 +542,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
           const action = work.action;
           work.action = undefined;
           const message = result.error ?? 'Could not connect to Outlook.';
+          const failureMessage = finalProgress?.error || message;
           setTaskProgress(current => {
             const previous = current[key];
             if (previous?.attemptId !== attemptId) return current;
@@ -550,7 +552,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
             return { ...current, [key]: {
               ...previous, wait: undefined, state: result.value ? 'succeeded' : action ? 'stopped' : 'failed',
               lastCompleted: result.value ? 'Outlook mailbox connected.' : previous.lastCompleted,
-              error: result.value ? undefined : message
+              error: result.value ? undefined : failureMessage
             } };
           });
           if (result.value) {
@@ -565,8 +567,9 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
           } else if (action !== 'pause') {
             if (id) {
               failed++;
+              lastFailure = failureMessage;
             } else {
-              setError(message);
+              setError(failureMessage);
               return;
             }
           }
@@ -577,6 +580,9 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
           }
         }
         setStatus(`${completed} Outlook ${completed === 1 ? 'mailbox' : 'mailboxes'} connected.${work.skipped ? ` ${work.skipped} skipped.` : ''}${failed ? ` ${failed} could not connect.` : ''}`);
+        if (failed > 0 && lastFailure) {
+          setError(failed === 1 ? lastFailure : `${failed} accounts could not connect. Last error: ${lastFailure}`);
+        }
       } catch {
         setError('Could not complete the email account request.');
       } finally {
@@ -586,6 +592,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
         setStopping(false);
       }
     })();
+    return true;
   }
 
   function stopSignIn(action: 'pause' | 'skip', attemptId = activeSignIn?.attemptId) {
@@ -892,20 +899,29 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
 
   async function connectCreationTasks(tasksToConnect: CreationTask[]) {
     if (!api || !tasksToConnect.length) return;
+    if (busy) {
+      const msg = 'Email accounts are still loading. Try again in a moment.';
+      setError(msg);
+      showToast(msg);
+      return;
+    }
     setError('');
     setStatus('');
 
     const idsToConnect: string[] = [];
+    const emailsToConnect: string[] = [];
+    const importErrors: string[] = [];
     let latestAccounts = accountsSnapshot.current;
     let alreadyConnectedCount = 0;
 
     for (const task of tasksToConnect) {
       const emailLower = task.email.trim().toLowerCase();
-      let existing = latestAccounts.find(acc => acc.email.toLowerCase() === emailLower);
+      let existing = latestAccounts.find(acc => acc.email.trim().toLowerCase() === emailLower);
 
       const backupAccount = latestAccounts.find(acc =>
         (task.imapAccountId && acc.id === task.imapAccountId) ||
-        (task.imapEmail && acc.email.toLowerCase() === task.imapEmail.toLowerCase())
+        (task.imapEmail && acc.email.trim().toLowerCase() === task.imapEmail.trim().toLowerCase()) ||
+        (task.backupEmail && acc.email.trim().toLowerCase() === task.backupEmail.trim().toLowerCase())
       );
       const validBackupId = backupAccount &&
         ['gmail', 'icloud', 'custom'].includes(backupAccount.provider) &&
@@ -925,7 +941,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
           single: {
             email: emailLower,
             password: task.password ?? '',
-            backupEmail: task.backupEmail ?? ''
+            backupEmail: (task.backupEmail ?? '').trim()
           },
           ...(validBackupId ? { backupLinks: { 1: validBackupId } } : {}),
           proxyConnections: {
@@ -936,30 +952,39 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
         }).catch(() => ({ error: `Could not import ${emailLower}.` } as const));
 
         if (importResult.error !== undefined || !importResult.value) {
-          setError(importResult.error || `Could not import ${emailLower}.`);
+          importErrors.push(`${emailLower}: ${importResult.error || 'Could not import account.'}`);
           continue;
         }
         latestAccounts = importResult.value.accounts;
+        accountsSnapshot.current = latestAccounts;
         setAccounts(latestAccounts);
-        existing = latestAccounts.find(acc => acc.email.toLowerCase() === emailLower);
+        existing = latestAccounts.find(acc => acc.email.trim().toLowerCase() === emailLower);
+        if (!existing) {
+          const row = importResult.value.rows?.[0];
+          const reason = row?.issue || row?.backupIssue || row?.proxyIssue || 'Could not add this email to Connected Accounts.';
+          importErrors.push(`${emailLower}: ${reason}`);
+          continue;
+        }
       } else {
         if (!existing.connected && !existing.hasLoginPassword && task.password) {
           const pwRes = await api.saveLoginPassword({ id: existing.id, password: task.password }).catch(() => undefined);
           if (pwRes?.value) {
             existing = pwRes.value;
             latestAccounts = latestAccounts.map(acc => acc.id === existing!.id ? existing! : acc);
+            accountsSnapshot.current = latestAccounts;
             setAccounts(latestAccounts);
           }
         }
         if (!existing.connected && ((task.backupEmail && !existing.backupEmail) || (validBackupId && !existing.backupAccountId))) {
           const backupRes = await api.setBackup({
             id: existing.id,
-            backupEmail: task.backupEmail || existing.backupEmail || '',
+            backupEmail: (task.backupEmail || existing.backupEmail || '').trim(),
             backupAccountId: validBackupId || existing.backupAccountId || ''
           }).catch(() => undefined);
           if (backupRes?.value) {
             existing = backupRes.value;
             latestAccounts = latestAccounts.map(acc => acc.id === existing!.id ? existing! : acc);
+            accountsSnapshot.current = latestAccounts;
             setAccounts(latestAccounts);
           }
         }
@@ -970,19 +995,34 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
         alreadyConnectedCount++;
       } else {
         idsToConnect.push(existing.id);
+        emailsToConnect.push(existing.email);
       }
     }
 
     if (idsToConnect.length > 0) {
-      connectQueue(idsToConnect);
-      setStatus(
-        idsToConnect.length === 1
-          ? `Added ${tasksToConnect[0].email} to Connected Emails and started connecting…`
-          : `Added ${idsToConnect.length} accounts to Connected Emails and started connecting…`
-      );
+      const started = connectQueue(idsToConnect);
+      if (started) {
+        setStatus(
+          idsToConnect.length === 1
+            ? `Added ${emailsToConnect[0]} to Connected Emails and started connecting…`
+            : `Added ${idsToConnect.length} accounts to Connected Emails and started connecting…`
+        );
+      } else {
+        const msg = 'Could not start connecting right now. Another email operation is already in progress.';
+        setError(msg);
+        showToast(msg);
+      }
+    } else if (importErrors.length > 0) {
+      const msg = importErrors[0];
+      setError(msg);
+      showToast(msg);
     } else if (alreadyConnectedCount > 0 && tasksToConnect.length === 1) {
-      const target = latestAccounts.find(acc => acc.email.toLowerCase() === tasksToConnect[0].email.toLowerCase());
+      const target = latestAccounts.find(acc => acc.email.trim().toLowerCase() === tasksToConnect[0].email.trim().toLowerCase());
       if (target) openInbox(target);
+    }
+
+    if (idsToConnect.length > 0 && importErrors.length > 0) {
+      setError(importErrors[0]);
     }
   }
 
@@ -1228,7 +1268,9 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
         <div className="email-notice email-task-notice">
           <p role="status">
             Microsoft sign-in {activeSignIn.index} of {activeSignIn.total}{signingInAccount && <> · {signingInAccount.email}</>}
-            {!activeSignIn.id && <>. {taskProgress['']?.wait}</>}
+            {(activeProgress?.wait || (!activeSignIn.id && taskProgress['']?.wait)) && (
+              <>. {activeProgress?.wait || taskProgress['']?.wait}</>
+            )}
           </p>
           {taskControls}
         </div>
@@ -1266,6 +1308,16 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
               onOpenInbox={openInbox}
               onShowAccount={showInDirectory}
               connectingAccountIds={[...(activeSignIn?.id ? [activeSignIn.id] : []), ...queuedIds]}
+              connectionErrors={Object.fromEntries(
+                Object.entries(taskProgress).flatMap(([id, entry]) =>
+                  id && entry?.state === 'failed' && entry.error ? [[id, entry.error]] : []
+                )
+              )}
+              connectionWaits={Object.fromEntries(
+                Object.entries(taskProgress).flatMap(([id, entry]) =>
+                  id && entry?.state === 'running' && entry.wait ? [[id, entry.wait]] : []
+                )
+              )}
               accountQueue={accountQueue}
               onAssignToAccount={handleAssignToAccount}
               onRunAccountTask={accountTaskId => {

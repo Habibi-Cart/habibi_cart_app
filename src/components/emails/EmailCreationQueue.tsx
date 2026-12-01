@@ -1712,6 +1712,8 @@ export function EmailCreationQueue({
   onOpenInbox,
   onShowAccount,
   connectingAccountIds,
+  connectionErrors,
+  connectionWaits,
   accountQueue,
   onAssignToAccount,
   onRunAccountTask,
@@ -1729,6 +1731,8 @@ export function EmailCreationQueue({
   onOpenInbox?: (account: EmailAccount) => void;
   onShowAccount?: (account: EmailAccount) => void;
   connectingAccountIds?: string[];
+  connectionErrors?: Record<string, string>;
+  connectionWaits?: Record<string, string>;
   accountQueue?: AccountCreationQueueState;
   onAssignToAccount?: (
     tasks: Task[],
@@ -2999,12 +3003,12 @@ export function EmailCreationQueue({
                     <span>Run Selected</span>
                   </button>
                 )}
-                {selectedStatus === 'completed' && onConnectTasks && (
+                {onConnectTasks && tasks.some(t => selectedTaskIds.has(t.id) && t.status === 'completed') && (
                   <button
                     type="button"
                     className="email-control email-primary email-control-sm text-xs py-1 px-2.5 flex items-center gap-1"
                     onClick={() => {
-                      const chosen = tasks.filter(t => selectedTaskIds.has(t.id));
+                      const chosen = tasks.filter(t => selectedTaskIds.has(t.id) && t.status === 'completed');
                       if (chosen.length) {
                         void onConnectTasks(chosen);
                         setSelectedTaskIds(new Set());
@@ -3143,9 +3147,15 @@ export function EmailCreationQueue({
                 </thead>
                 <tbody>
                   {tasks.map(task => {
-                    const matchedAccount = accounts?.find(acc => acc.email.toLowerCase() === task.email.toLowerCase());
+                    const matchedAccount = accounts?.find(acc => acc.email.trim().toLowerCase() === task.email.trim().toLowerCase());
                     const isConnectedAccount = Boolean(matchedAccount?.connected);
                     const isConnectingAccount = Boolean(matchedAccount && connectingAccountIds?.includes(matchedAccount.id));
+                    const connectionError = matchedAccount && !isConnectedAccount && !isConnectingAccount
+                      ? connectionErrors?.[matchedAccount.id]
+                      : undefined;
+                    const connectionWait = matchedAccount && isConnectingAccount
+                      ? connectionWaits?.[matchedAccount.id]
+                      : undefined;
                     const isNextInQueue = nextQueuedTaskId === task.id && staggerCountdown > 0;
                     const isQueued = queuedTaskIds.includes(task.id);
                     const proxyGroupLabel = proxyGroupDisplay(task, proxies);
@@ -3289,7 +3299,9 @@ export function EmailCreationQueue({
                         {runningTaskId !== task.id && isConnectingAccount && (
                           <div className="text-xs text-violet-600 dark:text-violet-400 font-medium flex items-center gap-1.5 mt-1">
                             <Loader2 size={12} className="animate-spin flex-none" />
-                            <span>Connecting to Connected Emails…</span>
+                            <span className="truncate max-w-[460px]" title={connectionWait || 'Connecting to Connected Emails…'}>
+                              {connectionWait || 'Connecting to Connected Emails…'}
+                            </span>
                             {matchedAccount && onShowAccount && (
                               <button
                                 type="button"
@@ -3297,6 +3309,20 @@ export function EmailCreationQueue({
                                 onClick={() => onShowAccount(matchedAccount)}
                               >
                                 View progress
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        {runningTaskId !== task.id && connectionError && (
+                          <div className="text-xs text-red-600 dark:text-red-400 flex items-center gap-1.5 mt-1">
+                            <span className="truncate max-w-[460px]" title={connectionError}>{connectionError}</span>
+                            {matchedAccount && onShowAccount && (
+                              <button
+                                type="button"
+                                className="text-[11px] text-violet-600 dark:text-violet-400 underline flex-none cursor-pointer"
+                                onClick={() => onShowAccount(matchedAccount)}
+                              >
+                                View account
                               </button>
                             )}
                           </div>
