@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { runInNewContext } from 'node:vm';
 import { macArtifactName, macBuildConfig, removeEmptySigningVariables } from './mac-build-config.mjs';
-import { prepareDesktopStage, removeDesktopStage } from './desktop-build.mjs';
+import { assertReleaseStatsIngestToken, prepareDesktopStage, removeDesktopStage, resolveStatsIngestToken } from './desktop-build.mjs';
 import { prepareTrackingRuntime, verifyTrackingRuntime } from './prepare-tracking-runtime.mjs';
 
 const require = createRequire(import.meta.url);
@@ -132,4 +132,32 @@ test('Mac and Windows staging contain only bundled runtimes, dashboard assets an
       assert.ok(!(await readdir(path.join(stage,'dist/assets'))).some(file=>file.endsWith('.map')));
     } finally { await removeDesktopStage(stage); }
   }
+});
+
+test('official Windows and Mac release packaging requires HABIBI_STATS_INGEST_TOKEN without blocking dev staging', async () => {
+  assert.equal(resolveStatsIngestToken({ requireStatsToken: false, env: {} }), '');
+  assert.throws(
+    () => assertReleaseStatsIngestToken({}),
+    /Missing HABIBI_STATS_INGEST_TOKEN for official release packaging/
+  );
+  assert.throws(
+    () => assertReleaseStatsIngestToken({ HABIBI_STATS_INGEST_TOKEN: '   ' }),
+    /Missing HABIBI_STATS_INGEST_TOKEN for official release packaging/
+  );
+  assert.equal(
+    assertReleaseStatsIngestToken({ HABIBI_STATS_INGEST_TOKEN: '  example-ingest-token  ' }),
+    'example-ingest-token'
+  );
+  await assert.rejects(
+    prepareDesktopStage(root, 'win32', { requireStatsToken: true, env: {} }),
+    /Missing HABIBI_STATS_INGEST_TOKEN for official release packaging/
+  );
+  const [winScript, macScript] = await Promise.all([
+    readFile(path.join(root, 'scripts/build-installer.mjs'), 'utf8'),
+    readFile(path.join(root, 'scripts/build-mac.mjs'), 'utf8')
+  ]);
+  assert.match(winScript, /assertReleaseStatsIngestToken\(/);
+  assert.match(winScript, /requireStatsToken:\s*true/);
+  assert.match(macScript, /assertReleaseStatsIngestToken\(/);
+  assert.match(macScript, /requireStatsToken:\s*true/);
 });

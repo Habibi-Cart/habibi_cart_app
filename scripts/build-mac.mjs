@@ -4,7 +4,7 @@ import { readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { prepareDesktopStage, removeDesktopStage } from './desktop-build.mjs';
+import { assertReleaseStatsIngestToken, prepareDesktopStage, removeDesktopStage } from './desktop-build.mjs';
 import { macArtifactName, macBuildConfig, removeEmptySigningVariables } from './mac-build-config.mjs';
 import { fileHash, verifyPackagedApp } from './verify-release.mjs';
 
@@ -22,8 +22,9 @@ if (args.includes('--validate')) {
   console.log(JSON.stringify({ arch, developerIdSigned:options.signed, notarized:options.notarized, files:['dmg','zip'].map(ext=>macArtifactName(manifest.version,arch,ext)) },null,2));
 } else {
   if (process.platform !== 'darwin') throw new Error('DMG creation requires macOS. Run this command on a Mac, or use the macOS package workflow in the private GitHub source repository.');
+  assertReleaseStatsIngestToken();
   const exec = promisify(execFile);
-  const {stage} = await prepareDesktopStage(root,'darwin');
+  const {stage} = await prepareDesktopStage(root,'darwin',{ requireStatsToken: true });
   try {
     await builder.build({ projectDir:stage, publish:'never', targets:builder.Platform.MAC.createTarget(['dmg','zip'],builder.Arch[arch]), config:options.config });
     const appFolder = arch === 'x64' ? 'mac' : `mac-${arch}`;

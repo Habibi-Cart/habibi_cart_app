@@ -12,8 +12,25 @@ export async function removeDesktopStage(stage) {
   await rm(resolved, { recursive:true, force:true });
 }
 
+export function resolveStatsIngestToken({ requireStatsToken = false, env = process.env } = {}) {
+  const token = typeof env?.HABIBI_STATS_INGEST_TOKEN === 'string'
+    ? env.HABIBI_STATS_INGEST_TOKEN.trim()
+    : '';
+  if (requireStatsToken && !token) {
+    throw new Error(
+      'Missing HABIBI_STATS_INGEST_TOKEN for official release packaging. Set HABIBI_STATS_INGEST_TOKEN in the environment before running Windows or Mac release builds.'
+    );
+  }
+  return token;
+}
+
+export function assertReleaseStatsIngestToken(env = process.env) {
+  return resolveStatsIngestToken({ requireStatsToken: true, env });
+}
+
 /** Package only the compiled dashboard and bundled desktop runtime on either OS. */
-export async function prepareDesktopStage(projectRoot, platform) {
+export async function prepareDesktopStage(projectRoot, platform, { requireStatsToken = false, env = process.env } = {}) {
+  const statsIngestToken = resolveStatsIngestToken({ requireStatsToken, env });
   const manifest = JSON.parse(await readFile(path.join(projectRoot, 'package.json'), 'utf8'));
   const electron = JSON.parse(await readFile(path.join(projectRoot, 'node_modules/electron/package.json'), 'utf8'));
   const stage = await mkdtemp(path.join(tmpdir(), 'habibi-installer-build-'));
@@ -59,7 +76,7 @@ export async function prepareDesktopStage(projectRoot, platform) {
         __PACKED_TOPPS_SIGNUP_HELPER__: JSON.stringify(toppsSignupHelper),
         __PACKED_RIOT_SIGNUP_HELPER__: JSON.stringify(riotSignupHelper),
         __PACKED_PBANDAI_SIGNUP_HELPER__: JSON.stringify(pbandaiSignupHelper),
-        __HABIBI_STATS_INGEST_TOKEN__: JSON.stringify(process.env.HABIBI_STATS_INGEST_TOKEN || '')
+        __HABIBI_STATS_INGEST_TOKEN__: JSON.stringify(statsIngestToken)
       }
     });
     const packageRoots = new Set();

@@ -104,29 +104,32 @@ test('normalizeCreationTaskSortMode falls back safely to completed-first', () =>
 
 test('pickNextRotatedProxy prefers a different /16 or /24 subnet before reusing the same subnet', () => {
   const pool = [
-    '158.94.98.189:30126:u:p',
-    '158.94.98.12:24121:u:p',
-    '158.94.97.233:24087:u:p',
-    '64.120.10.5:8000:u:p'
+    '198.51.100.10:8001:user:pass',
+    '198.51.100.20:8002:user:pass',
+    '198.51.101.30:8003:user:pass',
+    '203.0.113.5:8004:user:pass'
   ];
 
   // Prefers different /16 first
-  assert.equal(pickNextRotatedProxy(pool, ['158.94.98.189:30126:u:p'], '158.94.98.189:30126:u:p'), '64.120.10.5:8000:u:p');
-
-  // Once 64.120 is also tried, prefers different /24 within 158.94
   assert.equal(
-    pickNextRotatedProxy(pool, ['158.94.98.189:30126:u:p', '64.120.10.5:8000:u:p'], '64.120.10.5:8000:u:p'),
-    '158.94.97.233:24087:u:p'
+    pickNextRotatedProxy(pool, ['198.51.100.10:8001:user:pass'], '198.51.100.10:8001:user:pass'),
+    '203.0.113.5:8004:user:pass'
+  );
+
+  // Once 203.0 is also tried, prefers different /24 within 198.51
+  assert.equal(
+    pickNextRotatedProxy(pool, ['198.51.100.10:8001:user:pass', '203.0.113.5:8004:user:pass'], '203.0.113.5:8004:user:pass'),
+    '198.51.101.30:8003:user:pass'
   );
 
   // Finally uses remaining untried proxy
   assert.equal(
     pickNextRotatedProxy(
       pool,
-      ['158.94.98.189:30126:u:p', '64.120.10.5:8000:u:p', '158.94.97.233:24087:u:p'],
-      '158.94.97.233:24087:u:p'
+      ['198.51.100.10:8001:user:pass', '203.0.113.5:8004:user:pass', '198.51.101.30:8003:user:pass'],
+      '198.51.101.30:8003:user:pass'
     ),
-    '158.94.98.12:24121:u:p'
+    '198.51.100.20:8002:user:pass'
   );
 });
 

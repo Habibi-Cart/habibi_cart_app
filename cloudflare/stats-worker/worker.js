@@ -143,6 +143,15 @@ export default {
   },
 
   async scheduled(_controller, env, ctx) {
-    ctx.waitUntil(runSync(env));
+    ctx.waitUntil(
+      runSync(env)
+        .then(results => {
+          console.log('discord-stats-sync', JSON.stringify(results));
+        })
+        .catch(error => {
+          console.error('discord-stats-sync failed', error?.message || error);
+          throw error;
+        })
+    );
   }
 };

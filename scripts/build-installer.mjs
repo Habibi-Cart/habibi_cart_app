@@ -3,14 +3,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installerName, releaseProvider } from './release-config.mjs';
 import { verifyRelease } from './verify-release.mjs';
-import { prepareDesktopStage, removeDesktopStage } from './desktop-build.mjs';
+import { assertReleaseStatsIngestToken, prepareDesktopStage, removeDesktopStage } from './desktop-build.mjs';
 import { claimReleaseOutput, fileSha256, inventoryDirectory } from './release-output.mjs';
 import { writeFile } from 'node:fs/promises';
 import { verifyTrackingRuntime } from './prepare-tracking-runtime.mjs';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+assertReleaseStatsIngestToken();
 const { output, isolated } = await claimReleaseOutput(projectRoot, process.argv.slice(2));
-const { stage, manifest, electron } = await prepareDesktopStage(projectRoot, 'win32');
+const { stage, manifest, electron } = await prepareDesktopStage(projectRoot, 'win32', { requireStatsToken: true });
 try {
   if (isolated) await writeFile(path.join(output, 'build-provenance.json'), JSON.stringify({
     version: manifest.version, electronVersion: electron.version, createdAt: new Date().toISOString(),
