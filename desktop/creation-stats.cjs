@@ -1,4 +1,4 @@
-const STATS_ENDPOINT = 'https://habibicart.net/api/stats/increment';
+const STATS_ENDPOINT = 'https://habibi-cart-stats.danhatab.workers.dev/api/stats/increment';
 const VALID_TYPES = new Set(['outlook', 'target', 'topps', 'riot', 'pbandai']);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
