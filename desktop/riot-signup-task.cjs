@@ -127,6 +127,7 @@ function runRiotSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onStat
     let buffer = '';
     let stderrBuffer = '';
     let lastStage = 'starting';
+    let lastFailureMessage = '';
     let isCompleted = false;
 
     child.stdout.setEncoding('utf8');
@@ -152,6 +153,9 @@ function runRiotSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onStat
           const stage = parts[0] || 'info';
           const message = parts.slice(1).join(' ') || stage;
           lastStage = stage;
+          if (stage === 'failed' || stage === 'error' || stage === 'proxy_blocked') {
+            lastFailureMessage = message;
+          }
           if (stage === 'completed' || stage === 'account_created') {
             isCompleted = true;
           }
@@ -199,7 +203,7 @@ function runRiotSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onStat
       } else if (code === 0) {
         resolve({ success: true, stage: lastStage });
       } else {
-        const errorMsg = stderr.trim() || `Riot task exited with code ${code} at stage ${lastStage}`;
+        const errorMsg = lastFailureMessage || stderr.trim() || `Riot task exited with code ${code} at stage ${lastStage}`;
         reject(new Error(errorMsg));
       }
     });

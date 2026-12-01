@@ -5,6 +5,7 @@ import { useProfileStore } from '../../store/useProfileStore';
 import { emailLists, listAccounts, uniqueAccounts } from '../../utils/savedLibrary';
 import { formatAccount } from '../../utils/quickGeneration';
 import { formatProxyLine } from '../../utils/batchProfileGenerator';
+import { pickNextRotatedProxy } from '../../utils/creationTaskSort';
 import type { ProxySettings } from '../../types/desktop';
 
 export const staggerStorageKey = 'habibi-email-creation-stagger-sec';
@@ -137,17 +138,7 @@ export async function resolveRotatedProxy(
     return { nextProxy: task.proxy, resolvedGroupId: groupId, rotated: false };
   }
 
-  const triedSet = new Set(tried.map(p => p.trim()));
-  const untried = pool.find(line => !triedSet.has(line.trim()));
-  let nextProxy: string;
-  if (untried) {
-    nextProxy = untried;
-  } else if (pool.length > 1) {
-    const currentIdx = task.proxy ? pool.findIndex(line => line.trim() === task.proxy!.trim()) : -1;
-    nextProxy = pool[(currentIdx + 1) % pool.length];
-  } else {
-    nextProxy = pool[0];
-  }
+  const nextProxy = pickNextRotatedProxy(pool, tried, task.proxy);
 
   const rotated = Boolean(nextProxy && (!task.proxy || nextProxy.trim() !== task.proxy.trim()));
   return { nextProxy, resolvedGroupId: groupId, rotated };

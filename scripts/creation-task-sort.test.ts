@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   applyBulkStatusWithCompletionOrder,
   applyTaskUpdateWithCompletionOrder,
+  isTerminalTaskFailure,
   normalizeCreationTaskSortMode,
+  pickNextRotatedProxy,
   sortCreationTasks,
   type SortableCreationTask
 } from '../src/utils/creationTaskSort';
@@ -98,4 +100,39 @@ test('normalizeCreationTaskSortMode falls back safely to completed-first', () =>
   assert.equal(normalizeCreationTaskSortMode('invalid-mode'), 'completed-first');
   assert.equal(normalizeCreationTaskSortMode(null), 'completed-first');
   assert.equal(normalizeCreationTaskSortMode(undefined), 'completed-first');
+});
+
+test('pickNextRotatedProxy prefers a different /16 or /24 subnet before reusing the same subnet', () => {
+  const pool = [
+    '158.94.98.189:30126:u:p',
+    '158.94.98.12:24121:u:p',
+    '158.94.97.233:24087:u:p',
+    '64.120.10.5:8000:u:p'
+  ];
+
+  // Prefers different /16 first
+  assert.equal(pickNextRotatedProxy(pool, ['158.94.98.189:30126:u:p'], '158.94.98.189:30126:u:p'), '64.120.10.5:8000:u:p');
+
+  // Once 64.120 is also tried, prefers different /24 within 158.94
+  assert.equal(
+    pickNextRotatedProxy(pool, ['158.94.98.189:30126:u:p', '64.120.10.5:8000:u:p'], '64.120.10.5:8000:u:p'),
+    '158.94.97.233:24087:u:p'
+  );
+
+  // Finally uses remaining untried proxy
+  assert.equal(
+    pickNextRotatedProxy(
+      pool,
+      ['158.94.98.189:30126:u:p', '64.120.10.5:8000:u:p', '158.94.97.233:24087:u:p'],
+      '158.94.97.233:24087:u:p'
+    ),
+    '158.94.98.12:24121:u:p'
+  );
+});
+
+test('isTerminalTaskFailure identifies non-retryable account/session errors', () => {
+  assert.equal(isTerminalTaskFailure('RuntimeError: Target account already exists for test@outlook.com.'), true);
+  assert.equal(isTerminalTaskFailure('Browser window was closed.'), true);
+  assert.equal(isTerminalTaskFailure('Task was stopped by user.'), true);
+  assert.equal(isTerminalTaskFailure('Target soft block: Something went wrong on our end.'), false);
 });

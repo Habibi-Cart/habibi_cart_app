@@ -167,3 +167,62 @@ export function applyBulkStatusWithCompletionOrder<T extends SortableCreationTas
 
   return promoted.length > 0 ? [...promoted, ...rest] : rest;
 }
+
+function extractProxyHost(proxyLine: string): string {
+  const clean = proxyLine.trim().replace(/^[a-z0-9]+:\/\//i, '');
+  const withoutAuth = clean.includes('@') ? clean.slice(clean.lastIndexOf('@') + 1) : clean;
+  return (withoutAuth.split(':')[0] || '').toLowerCase();
+}
+
+function ipv4Subnets(host: string): { slash16: string; slash24: string } | null {
+  const parts = host.split('.');
+  if (parts.length !== 4 || parts.some(p => !/^\d{1,3}$/.test(p) || Number(p) > 255)) return null;
+  return { slash16: `${parts[0]}.${parts[1]}`, slash24: `${parts[0]}.${parts[1]}.${parts[2]}` };
+}
+
+/**
+ * Picks the next proxy from `pool` on retry, preferring an untried proxy from a
+ * different /16 subnet, then a different /24 subnet, then any untried proxy.
+ */
+export function pickNextRotatedProxy(pool: readonly string[], tried: readonly string[], currentProxy?: string): string {
+  const normalizedPool = pool.map(p => p.trim()).filter(Boolean);
+  if (normalizedPool.length === 0) return currentProxy ?? '';
+
+  const triedSet = new Set(tried.map(p => p.trim()).filter(Boolean));
+  const triedSlash16 = new Set<string>();
+  const triedSlash24 = new Set<string>();
+  for (const used of triedSet) {
+    const subnets = ipv4Subnets(extractProxyHost(used));
+    if (subnets) {
+      triedSlash16.add(subnets.slash16);
+      triedSlash24.add(subnets.slash24);
+    }
+  }
+
+  const untried = normalizedPool.filter(line => !triedSet.has(line));
+  if (untried.length > 0) {
+    const diff16 = untried.find(line => {
+      const subnets = ipv4Subnets(extractProxyHost(line));
+      return !subnets || !triedSlash16.has(subnets.slash16);
+    });
+    if (diff16) return diff16;
+
+    const diff24 = untried.find(line => {
+      const subnets = ipv4Subnets(extractProxyHost(line));
+      return !subnets || !triedSlash24.has(subnets.slash24);
+    });
+    if (diff24) return diff24;
+
+    return untried[0];
+  }
+
+  if (normalizedPool.length > 1) {
+    const currentIdx = currentProxy ? normalizedPool.findIndex(line => line === currentProxy.trim()) : -1;
+    return normalizedPool[(currentIdx + 1) % normalizedPool.length];
+  }
+  return normalizedPool[0];
+}
+
+export function isTerminalTaskFailure(reason: string): boolean {
+  return /already exists|already registered|browser window was closed|stopped by user|requires both email and password/i.test(reason || '');
+}

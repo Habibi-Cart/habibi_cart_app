@@ -30,6 +30,7 @@ import {
   CREATION_TASK_SORT_OPTIONS,
   applyBulkStatusWithCompletionOrder,
   applyTaskUpdateWithCompletionOrder,
+  isTerminalTaskFailure,
   readInitialCreationTaskSort,
   saveCreationTaskSort,
   sortCreationTasks,
@@ -859,8 +860,9 @@ export function AccountCreationQueue({
 
     const currentAttempt = attemptCountRef.current[taskId] ?? 1;
     const task = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === taskId);
+    const terminal = isTerminalTaskFailure(reason);
 
-    if (task && currentAttempt < maxTaskAttempts) {
+    if (task && !terminal && currentAttempt < maxTaskAttempts) {
       const nextAttempt = currentAttempt + 1;
       attemptCountRef.current[taskId] = nextAttempt;
       retryingTaskIdRef.current = taskId;
@@ -930,7 +932,9 @@ export function AccountCreationQueue({
     const finalLogs = appendTaskLog(taskId, {
       timestamp: new Date().toISOString(),
       stage: 'failed',
-      message: `All ${maxTaskAttempts} attempts failed. Last error: ${reason || 'Signup failed'}`
+      message: terminal
+        ? `Stopped without retrying: ${reason || 'Signup failed'}`
+        : `All ${maxTaskAttempts} attempts failed. Last error: ${reason || 'Signup failed'}`
     });
 
     if (runningTaskIdRef.current === taskId) runningTaskIdRef.current = '';
@@ -938,7 +942,9 @@ export function AccountCreationQueue({
     updateTaskInQueue(taskId, t => ({
       ...t,
       status: 'failed',
-      lastStatusMessage: `Failed after ${maxTaskAttempts} tries: ${reason || 'Signup failed'}`,
+      lastStatusMessage: terminal
+        ? (reason || 'Signup failed')
+        : `Failed after ${maxTaskAttempts} tries: ${reason || 'Signup failed'}`,
       lastLogs: finalLogs
     }));
     if (isQueueActiveRef.current && !stopRequestedRef.current) {

@@ -29,6 +29,8 @@ import {
   CREATION_TASK_SORT_OPTIONS,
   applyBulkStatusWithCompletionOrder,
   applyTaskUpdateWithCompletionOrder,
+  isTerminalTaskFailure,
+  pickNextRotatedProxy,
   readInitialCreationTaskSort,
   saveCreationTaskSort,
   sortCreationTasks,
@@ -1966,17 +1968,7 @@ export function EmailCreationQueue({
       return { nextProxy: task.proxy, resolvedGroupId: groupId, rotated: false };
     }
 
-    const triedSet = new Set(tried.map(p => p.trim()));
-    const untried = pool.find(line => !triedSet.has(line.trim()));
-    let nextProxy: string;
-    if (untried) {
-      nextProxy = untried;
-    } else if (pool.length > 1) {
-      const currentIdx = task.proxy ? pool.findIndex(line => line.trim() === task.proxy!.trim()) : -1;
-      nextProxy = pool[(currentIdx + 1) % pool.length];
-    } else {
-      nextProxy = pool[0];
-    }
+    const nextProxy = pickNextRotatedProxy(pool, tried, task.proxy);
 
     const rotated = Boolean(nextProxy && (!task.proxy || nextProxy.trim() !== task.proxy.trim()));
     return { nextProxy, resolvedGroupId: groupId, rotated };
@@ -2174,8 +2166,9 @@ export function EmailCreationQueue({
 
     const currentAttempt = attemptCountRef.current[taskId] ?? 1;
     const task = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === taskId);
+    const terminal = isTerminalTaskFailure(reason);
 
-    if (task && currentAttempt < maxTaskAttempts) {
+    if (task && !terminal && currentAttempt < maxTaskAttempts) {
       const nextAttempt = currentAttempt + 1;
       attemptCountRef.current[taskId] = nextAttempt;
       retryingTaskIdRef.current = taskId;
@@ -2247,7 +2240,9 @@ export function EmailCreationQueue({
     const finalEntry: TaskLogEntry = {
       timestamp: new Date().toISOString(),
       stage: 'failed',
-      message: `All ${maxTaskAttempts} attempts failed. Last error: ${reason || 'Signup failed'}`
+      message: terminal
+        ? `Stopped without retrying: ${reason || 'Signup failed'}`
+        : `All ${maxTaskAttempts} attempts failed. Last error: ${reason || 'Signup failed'}`
     };
     const finalLogs = appendTaskLog(taskId, finalEntry);
 
@@ -2258,7 +2253,9 @@ export function EmailCreationQueue({
     updateTaskInQueue(taskId, t => ({
       ...t,
       status: 'failed',
-      lastStatusMessage: `Failed after ${maxTaskAttempts} tries: ${reason || 'Signup failed'}`,
+      lastStatusMessage: terminal
+        ? (reason || 'Signup failed')
+        : `Failed after ${maxTaskAttempts} tries: ${reason || 'Signup failed'}`,
       lastLogs: finalLogs
     }));
     if (isQueueActiveRef.current && !stopRequestedRef.current) {

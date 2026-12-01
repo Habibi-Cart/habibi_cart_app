@@ -282,30 +282,52 @@ def parse_proxy(proxy_string: str):
     return {"server": f"{scheme}://{host}:{port}"}
 
 
+# Per-run randomized pacing profile so every run has slightly different click, typing, and scroll rhythm
+_SESSION_PACE = {
+    "speed": random.uniform(0.75, 1.35),
+    "move_steps_min": random.randint(6, 13),
+    "move_steps_max": random.randint(15, 28),
+    "jitter_chance": random.uniform(0.35, 0.75),
+    "type_base_min": random.uniform(0.025, 0.055),
+    "type_base_max": random.uniform(0.095, 0.165),
+}
+
+
 def human_move_and_click(page, locator):
-    """Move to the element, add hesitation, and click.
-    Simulates a human moving the mouse, pausing, maybe jittering, then clicking.
-    """
+    """Move to an inner point of the element with per-run varied pacing and click."""
     locator.scroll_into_view_if_needed()
     try:
         box = locator.bounding_box()
     except Exception:
         box = None
     if box:
-        x_center = box["x"] + box["width"] / 2
-        y_center = box["y"] + box["height"] / 2
-        # Move to target with a smooth trajectory
-        page.mouse.move(x_center, y_center, steps=random.randint(10, 20))
-        # Pause to simulate thinking
-        time.sleep(random.uniform(0.3, 0.8))
-        # Small jitter away and back
-        jitter_x = x_center + random.uniform(-5, 5)
-        jitter_y = y_center + random.uniform(-5, 5)
-        page.mouse.move(jitter_x, jitter_y, steps=2)
-        time.sleep(random.uniform(0.15, 0.4))
-        page.mouse.move(x_center, y_center, steps=2)
-        time.sleep(random.uniform(0.1, 0.3))
-        page.mouse.click(x_center, y_center)
+        pace = _SESSION_PACE["speed"]
+        # Pick a natural point within the middle ~40% of the control instead of exact center every time
+        offset_x = random.uniform(-0.2, 0.2) * box["width"]
+        offset_y = random.uniform(-0.2, 0.2) * box["height"]
+        target_x = box["x"] + box["width"] / 2 + offset_x
+        target_y = box["y"] + box["height"] / 2 + offset_y
+
+        # Occasionally move via an intermediate waypoint so cursor paths vary
+        steps = random.randint(_SESSION_PACE["move_steps_min"], _SESSION_PACE["move_steps_max"])
+        if random.random() < 0.55:
+            mid_x = target_x + random.uniform(-35, 35)
+            mid_y = target_y + random.uniform(-20, 20)
+            page.mouse.move(mid_x, mid_y, steps=max(4, steps // 2))
+            time.sleep(random.uniform(0.04, 0.16) * pace)
+
+        page.mouse.move(target_x, target_y, steps=steps)
+        time.sleep(random.uniform(0.14, 0.52) * pace)
+
+        if random.random() < _SESSION_PACE["jitter_chance"]:
+            jitter_x = target_x + random.uniform(-4, 4)
+            jitter_y = target_y + random.uniform(-3, 3)
+            page.mouse.move(jitter_x, jitter_y, steps=random.randint(2, 4))
+            time.sleep(random.uniform(0.06, 0.22) * pace)
+            page.mouse.move(target_x, target_y, steps=2)
+            time.sleep(random.uniform(0.04, 0.15) * pace)
+
+        page.mouse.click(target_x, target_y, delay=random.randint(35, 110))
         return
     try:
         locator.click()
@@ -314,11 +336,11 @@ def human_move_and_click(page, locator):
             raise
 
 
-
 def human_type(element, text, page=None):
     target_page = page or element.page
+    pace = _SESSION_PACE["speed"]
     human_move_and_click(target_page, element)
-    time.sleep(random.uniform(0.12, 0.28))
+    time.sleep(random.uniform(0.10, 0.30) * pace)
     try:
         has_focus = element.evaluate("node => node === node.ownerDocument.activeElement")
     except Exception:
@@ -328,12 +350,11 @@ def human_type(element, text, page=None):
 
     for i, char in enumerate(text):
         target_page.keyboard.type(char)
-        delay = random.uniform(0.03, 0.13)
-        if char in (" ", ".", "@", "-") or (i > 0 and random.random() < 0.08):
-            delay += random.uniform(0.05, 0.16)
-        # occasional think time
-        if random.random() < 0.07:
-            delay += random.uniform(0.5, 1.2)
+        delay = random.uniform(_SESSION_PACE["type_base_min"], _SESSION_PACE["type_base_max"]) * pace
+        if char in (" ", ".", "@", "-") or (i > 0 and random.random() < 0.09):
+            delay += random.uniform(0.04, 0.18) * pace
+        if random.random() < 0.05:
+            delay += random.uniform(0.25, 0.75) * pace
         time.sleep(delay)
 
 
@@ -350,26 +371,23 @@ def type_and_verify(page, locator, value, field_name):
         locator.fill(value)
 
 
-def human_scroll(page, min_depth=0.2, max_depth=0.55):
-    """A more human‑like scroll pattern.
-    Scrolls down by a random amount, pauses for a realistic "read" interval,
-    occasionally scrolls back a tiny bit, and repeats a few times.
-    """
+def human_scroll(page, min_depth=0.1, max_depth=0.35, return_to_top=False):
+    """Brief, varied scroll with optional clean return to top so sticky headers remain attached."""
     try:
-        total_height = int(page.evaluate("document.body.scrollHeight || 1400"))
-        # Perform a handful of scroll segments (2‑4)
-        segments = random.randint(2, 4)
+        pace = _SESSION_PACE["speed"]
+        segments = random.randint(1, 2)
         for _ in range(segments):
-            # Scroll down a random chunk
-            scroll_amount = random.randint(80, 250)
+            scroll_amount = random.randint(90, 260)
             page.mouse.wheel(0, scroll_amount)
-            time.sleep(random.uniform(1.5, 4.5))
-            # Occasionally scroll a tiny bit back up to simulate rereading
-            if random.random() < 0.3:
-                page.mouse.wheel(0, -random.randint(20, 60))
-                time.sleep(random.uniform(0.5, 1.5))
-        # Final pause before next action
-        time.sleep(random.uniform(2.0, 5.0))
+            time.sleep(random.uniform(0.6, 1.8) * pace)
+            if random.random() < 0.35:
+                page.mouse.wheel(0, -random.randint(30, 90))
+                time.sleep(random.uniform(0.3, 0.9) * pace)
+        if return_to_top:
+            page.evaluate("window.scrollTo({ top: 0, behavior: 'smooth' })")
+            time.sleep(random.uniform(0.4, 0.9) * pace)
+        else:
+            time.sleep(random.uniform(0.5, 1.4) * pace)
     except Exception:
         pass
 
@@ -1099,23 +1117,13 @@ def run_target_signup(config: dict):
 
         page.on("response", on_api_response)
 
-        # Step 1: Proxy check
-        if proxy_config:
-            report_status("proxy_check", f"Step 1/8: Testing proxy connection ({proxy_config['server']})...")
-            try:
-                page.goto("https://httpbin.org/ip", wait_until="domcontentloaded", timeout=20000)
-                ip_text = (page.inner_text("body") or "").strip().replace("\n", " ")[:120]
-                report_status("proxy_ok", f"Proxy check succeeded: {ip_text}")
-            except Exception as proxy_err:
-                report_status("proxy_warn", f"Proxy check timed out ({type(proxy_err).__name__}), continuing anyway...")
-
-        # Step 2: Open Target landing & handle landing CAPTCHA + consent/privacy modals
-        report_status("landing", "Step 2/8: Navigating to https://www.target.com/...")
+        # Step 1-2: Open Target landing directly (skip extra httpbin.org hop) & handle consent/privacy modals
+        report_status("landing", "Step 1/8: Navigating to https://www.target.com/...")
         page.goto("https://www.target.com/", wait_until="domcontentloaded", timeout=45000)
-        time.sleep(random.uniform(2.0, 3.5))
-        handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 2/8 (Landing)")
+        time.sleep(random.uniform(1.4, 2.8) * _SESSION_PACE["speed"])
+        handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 1/8 (Landing)")
         dismiss_target_overlays(page)
-        human_scroll(page, 0.12, 0.28)
+        human_scroll(page, 0.1, 0.25, return_to_top=True)
         dismiss_target_overlays(page)
 
         # Step 3: Navigate to Sign in / Create account

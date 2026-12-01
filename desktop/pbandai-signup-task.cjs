@@ -128,6 +128,7 @@ function runPbandaiSignupTask({ task, imap, otpEndpoint, smsEndpoint, runtimeDir
     let buffer = '';
     let stderrBuffer = '';
     let lastStage = 'starting';
+    let lastFailureMessage = '';
     let isCompleted = false;
     let savedCredentials = null;
 
@@ -155,6 +156,9 @@ function runPbandaiSignupTask({ task, imap, otpEndpoint, smsEndpoint, runtimeDir
           const stage = parts[0] || 'info';
           const message = parts.slice(1).join(' ') || stage;
           lastStage = stage;
+          if (stage === 'failed' || stage === 'error' || stage === 'proxy_blocked') {
+            lastFailureMessage = message;
+          }
           if (stage === 'completed' || stage === 'account_created') {
             isCompleted = true;
           }
@@ -202,7 +206,7 @@ function runPbandaiSignupTask({ task, imap, otpEndpoint, smsEndpoint, runtimeDir
       } else if (code === 0) {
         resolve({ success: true, stage: lastStage, credentials: savedCredentials });
       } else {
-        const errorMsg = stderr.trim() || `Premium Bandai task exited with code ${code} at stage ${lastStage}`;
+        const errorMsg = lastFailureMessage || stderr.trim() || `Premium Bandai task exited with code ${code} at stage ${lastStage}`;
         reject(new Error(errorMsg));
       }
     });
