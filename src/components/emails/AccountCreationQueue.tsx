@@ -27,6 +27,15 @@ import { EmailDialog } from './EmailAccountEditor';
 import { useProfileStore } from '../../store/useProfileStore';
 import { formatProxyLine } from '../../utils/batchProfileGenerator';
 import {
+  CREATION_TASK_SORT_OPTIONS,
+  applyBulkStatusWithCompletionOrder,
+  applyTaskUpdateWithCompletionOrder,
+  readInitialCreationTaskSort,
+  saveCreationTaskSort,
+  sortCreationTasks,
+  type CreationTaskSortMode
+} from '../../utils/creationTaskSort';
+import {
   RETAILERS,
   createPlaceholderAccountGroup,
   saveAccountCreationQueue,
@@ -434,6 +443,8 @@ function AccountTaskEditDialog({
   );
 }
 
+const accountSortStorageKey = 'habibi-account-creation-sort';
+
 export function AccountCreationQueue({
   queue,
   onQueueChange,
@@ -464,6 +475,7 @@ export function AccountCreationQueue({
   const [selectedStatus, setSelectedStatus] = useState<AccountTaskFilter>('all');
   const [groupSearch, setGroupSearch] = useState('');
   const [taskSearch, setTaskSearch] = useState('');
+  const [sortMode, setSortMode] = useState<CreationTaskSortMode>(() => readInitialCreationTaskSort(accountSortStorageKey));
   const [newGroup, setNewGroup] = useState(false);
   const [renamingGroupId, setRenamingGroupId] = useState('');
   const [renameDraft, setRenameDraft] = useState('');
@@ -551,16 +563,19 @@ export function AccountCreationQueue({
   const status = selectedStatus === 'all'
     ? { value: 'all' as const, label: 'All', tone: 'neutral' as const }
     : accountStatuses.find(item => item.value === selectedStatus)!;
-  const tasks = (group?.tasks.filter(task => selectedStatus === 'all' || task.status === selectedStatus) ?? []).filter(task => {
-    const query = taskSearch.trim().toLowerCase();
-    if (!query) return true;
-    return [task.email, task.firstName, task.lastName, task.imapEmail].some(value => value?.toLowerCase().includes(query));
-  });
+  const tasks = sortCreationTasks(
+    (group?.tasks.filter(task => selectedStatus === 'all' || task.status === selectedStatus) ?? []).filter(task => {
+      const query = taskSearch.trim().toLowerCase();
+      if (!query) return true;
+      return [task.email, task.firstName, task.lastName, task.imapEmail].some(value => value?.toLowerCase().includes(query));
+    }),
+    sortMode
+  );
   const allTasks = queue.groups.flatMap(g => g.tasks);
   const runningTask = runningTaskId ? allTasks.find(t => t.id === runningTaskId) ?? null : null;
   const nextQueuedTask = nextQueuedTaskId ? allTasks.find(t => t.id === nextQueuedTaskId) ?? null : null;
-  const pendingTasksInGroup = group?.tasks.filter(task => task.status === 'pending') ?? [];
-  const failedTasksInGroup = group?.tasks.filter(task => task.status === 'failed') ?? [];
+  const pendingTasksInGroup = sortCreationTasks(group?.tasks.filter(task => task.status === 'pending') ?? [], sortMode);
+  const failedTasksInGroup = sortCreationTasks(group?.tasks.filter(task => task.status === 'failed') ?? [], sortMode);
   const viewingLogsTask = viewingLogsTaskId ? allTasks.find(t => t.id === viewingLogsTaskId) ?? null : null;
   const connectedImapAccounts = (accounts ?? []).filter(a => a.provider !== 'outlook' && a.connected);
 
@@ -624,7 +639,7 @@ export function AccountCreationQueue({
       changed = true;
       return {
         ...item,
-        tasks: item.tasks.map(t => (t.id === taskId ? updater(t) : t))
+        tasks: applyTaskUpdateWithCompletionOrder(item.tasks, taskId, updater)
       };
     });
     if (!changed) return;
@@ -1302,9 +1317,13 @@ export function AccountCreationQueue({
     save(queue.groups.map(item => (item.id === group.id
       ? {
           ...item,
-          tasks: item.tasks.map(t => (t.id === taskId
-            ? { ...t, status: nextStatus, completedAt: nextStatus === 'completed' ? (t.completedAt ?? now) : undefined }
-            : t))
+          tasks: applyTaskUpdateWithCompletionOrder(item.tasks, taskId, t => ({
+            ...t,
+            status: nextStatus,
+            completedAt: nextStatus === 'completed'
+              ? (t.status === 'completed' ? (t.completedAt ?? now) : now)
+              : undefined
+          }))
         }
       : item)));
   }
@@ -1322,9 +1341,7 @@ export function AccountCreationQueue({
     save(queue.groups.map(item => (item.id === group.id
       ? {
           ...item,
-          tasks: item.tasks.map(t => (selectedTaskIds.has(t.id)
-            ? { ...t, status: nextStatus, completedAt: nextStatus === 'completed' ? (t.completedAt ?? now) : undefined }
-            : t))
+          tasks: applyBulkStatusWithCompletionOrder(item.tasks, selectedTaskIds, nextStatus, now)
         }
       : item)));
     setSelectedTaskIds(new Set());
@@ -1386,8 +1403,11 @@ export function AccountCreationQueue({
 
   const emailGroupsList = emailQueue?.groups ?? [];
   const activeImportEmailGroup = emailGroupsList.find(g => g.id === importEmailGroupId) ?? emailGroupsList[0];
-  const importCandidates: EmailCreationTask[] = (activeImportEmailGroup?.tasks ?? []).filter(
-    t => !group?.tasks.some(existing => existing.email.toLowerCase() === t.email.toLowerCase())
+  const importCandidates: EmailCreationTask[] = sortCreationTasks(
+    (activeImportEmailGroup?.tasks ?? []).filter(
+      t => !group?.tasks.some(existing => existing.email.toLowerCase() === t.email.toLowerCase())
+    ),
+    'completed-first'
   );
 
   return (
@@ -1712,11 +1732,27 @@ export function AccountCreationQueue({
                   );
                 })}
               </div>
-              <label className="email-search account-task-search">
-                <Search size={15} aria-hidden="true" />
-                <input className="email-field" type="search" aria-label="Search account tasks" placeholder="Search tasks"
-                  value={taskSearch} onChange={event => setTaskSearch(event.target.value)} />
-              </label>
+              <div className="account-queue-tools">
+                <select
+                  aria-label="Sort account tasks by"
+                  className="email-field account-task-sort"
+                  value={sortMode}
+                  onChange={event => {
+                    const next = event.target.value as CreationTaskSortMode;
+                    setSortMode(next);
+                    saveCreationTaskSort(accountSortStorageKey, next);
+                  }}
+                >
+                  {CREATION_TASK_SORT_OPTIONS.map(option => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
+                  ))}
+                </select>
+                <label className="email-search account-task-search">
+                  <Search size={15} aria-hidden="true" />
+                  <input className="email-field" type="search" aria-label="Search account tasks" placeholder="Search tasks"
+                    value={taskSearch} onChange={event => setTaskSearch(event.target.value)} />
+                </label>
+              </div>
             </div>
           )}
 
@@ -2155,7 +2191,7 @@ export function AccountCreationQueue({
           onSave={updated => {
             if (!group) return;
             save(queue.groups.map(item => (item.id === group.id
-              ? { ...item, tasks: item.tasks.map(t => (t.id === updated.id ? updated : t)) }
+              ? { ...item, tasks: applyTaskUpdateWithCompletionOrder(item.tasks, updated.id, () => updated) }
               : item)));
             setEditingTask(null);
           }}

@@ -458,11 +458,14 @@
 .account-status-tabs button { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 4px 7px; border-radius: 7px; color: var(--email-muted); font-size: 11px; white-space: nowrap; }
 .account-status-tabs button span { font-variant-numeric: tabular-nums; }
 .account-status-tabs button[aria-selected="true"] { background: var(--email-selected); color: var(--email-accent); }
+.account-queue-tools { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.account-task-sort { width: auto; min-height: 30px; padding: 4px 8px; font-size: 11px; flex: none; }
 .account-task-search { flex: 0 1 175px; min-width: 120px; }
 
 @container (max-width: 830px) {
   .account-queue-toolbar { flex-wrap: wrap; }
-  .account-task-search { flex: 1 1 100%; }
+  .account-queue-tools { flex: 1 1 100%; }
+  .account-task-search { flex: 1 1 auto; }
 }
 .email-task-list { overflow: auto; flex: 1; }
 .email-task-list table { width: 100%; border-collapse: collapse; }

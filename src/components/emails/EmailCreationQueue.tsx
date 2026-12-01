@@ -25,8 +25,18 @@ import {
   type GeneratedBatchProfile,
   type TaskBirthdate
 } from '../../utils/batchProfileGenerator';
+import {
+  CREATION_TASK_SORT_OPTIONS,
+  applyBulkStatusWithCompletionOrder,
+  applyTaskUpdateWithCompletionOrder,
+  readInitialCreationTaskSort,
+  saveCreationTaskSort,
+  sortCreationTasks,
+  type CreationTaskSortMode
+} from '../../utils/creationTaskSort';
 
 const storageKey = 'habibi-email-creation-v1';
+const sortStorageKey = 'habibi-email-creation-sort';
 const staggerStorageKey = 'habibi-email-creation-stagger-sec';
 const hideBrowserStorageKey = 'habibi-email-creation-hide-browser';
 const defaultStaggerSeconds = 10;
@@ -1733,6 +1743,7 @@ export function EmailCreationQueue({
   const [selectedId, setSelectedId] = useState('');
   const [selectedStatus, setSelectedStatus] = useState<TaskStatus | 'all'>('all');
   const [taskSearch, setTaskSearch] = useState('');
+  const [sortMode, setSortMode] = useState<CreationTaskSortMode>(() => readInitialCreationTaskSort(sortStorageKey));
   const [newGroup, setNewGroup] = useState(false);
   const [renamingGroupId, setRenamingGroupId] = useState('');
   const [renameDraft, setRenameDraft] = useState('');
@@ -1805,16 +1816,19 @@ export function EmailCreationQueue({
   const status = selectedStatus === 'all'
     ? { value: 'all' as const, label: 'All', tone: 'neutral' as const }
     : statuses.find(item => item.value === selectedStatus)!;
-  const tasks = (group?.tasks.filter(task => selectedStatus === 'all' || task.status === selectedStatus) ?? []).filter(task => {
-    const query = taskSearch.trim().toLowerCase();
-    if (!query) return true;
-    return [task.email, task.firstName, task.lastName, task.imapEmail].some(value => value?.toLowerCase().includes(query));
-  });
+  const tasks = sortCreationTasks(
+    (group?.tasks.filter(task => selectedStatus === 'all' || task.status === selectedStatus) ?? []).filter(task => {
+      const query = taskSearch.trim().toLowerCase();
+      if (!query) return true;
+      return [task.email, task.firstName, task.lastName, task.imapEmail].some(value => value?.toLowerCase().includes(query));
+    }),
+    sortMode
+  );
   const allTasks = queue.groups.flatMap(g => g.tasks);
   const runningTask = runningTaskId ? allTasks.find(t => t.id === runningTaskId) ?? null : null;
   const nextQueuedTask = nextQueuedTaskId ? allTasks.find(t => t.id === nextQueuedTaskId) ?? null : null;
-  const pendingTasksInGroup = group?.tasks.filter(task => task.status === 'pending') ?? [];
-  const failedTasksInGroup = group?.tasks.filter(task => task.status === 'failed') ?? [];
+  const pendingTasksInGroup = sortCreationTasks(group?.tasks.filter(task => task.status === 'pending') ?? [], sortMode);
+  const failedTasksInGroup = sortCreationTasks(group?.tasks.filter(task => task.status === 'failed') ?? [], sortMode);
   const viewingLogsTask = viewingLogsTaskId
     ? allTasks.find(t => t.id === viewingLogsTaskId) ?? null
     : null;
@@ -1885,7 +1899,7 @@ export function EmailCreationQueue({
       changed = true;
       return {
         ...item,
-        tasks: item.tasks.map(t => (t.id === taskId ? updater(t) : t))
+        tasks: applyTaskUpdateWithCompletionOrder(item.tasks, taskId, updater)
       };
     });
     if (!changed) return;
@@ -2411,9 +2425,7 @@ export function EmailCreationQueue({
     save(queue.groups.map(item => item.id === group.id
       ? {
           ...item,
-          tasks: item.tasks.map(t => selectedTaskIds.has(t.id)
-            ? { ...t, status: nextStatus, completedAt: nextStatus === 'completed' ? (t.completedAt ?? now) : undefined }
-            : t)
+          tasks: applyBulkStatusWithCompletionOrder(item.tasks, selectedTaskIds, nextStatus, now)
         }
       : item));
     setSelectedTaskIds(new Set());
@@ -2448,7 +2460,7 @@ export function EmailCreationQueue({
       completedAt: updated.status === 'completed' ? (updated.completedAt ?? Date.now()) : undefined
     };
     save(queue.groups.map(item => item.id === group.id
-      ? { ...item, tasks: item.tasks.map(t => t.id === normalized.id ? normalized : t) }
+      ? { ...item, tasks: applyTaskUpdateWithCompletionOrder(item.tasks, normalized.id, () => normalized) }
       : item));
     setEditingTask(null);
   }
@@ -2512,9 +2524,13 @@ export function EmailCreationQueue({
     save(queue.groups.map(item => item.id === group.id
       ? {
           ...item,
-          tasks: item.tasks.map(task => task.id === taskId
-            ? { ...task, status: nextStatus, completedAt: nextStatus === 'completed' ? (task.completedAt ?? now) : undefined }
-            : task)
+          tasks: applyTaskUpdateWithCompletionOrder(item.tasks, taskId, task => ({
+            ...task,
+            status: nextStatus,
+            completedAt: nextStatus === 'completed'
+              ? (task.status === 'completed' ? (task.completedAt ?? now) : now)
+              : undefined
+          }))
         }
       : item));
   }
@@ -2835,17 +2851,33 @@ export function EmailCreationQueue({
                   );
                 })}
               </div>
-              <label className="email-search account-task-search">
-                <Search size={15} aria-hidden="true" />
-                <input
-                  className="email-field"
-                  type="search"
-                  aria-label="Search email tasks"
-                  placeholder="Search tasks"
-                  value={taskSearch}
-                  onChange={event => setTaskSearch(event.target.value)}
-                />
-              </label>
+              <div className="account-queue-tools">
+                <select
+                  aria-label="Sort email tasks by"
+                  className="email-field account-task-sort"
+                  value={sortMode}
+                  onChange={event => {
+                    const next = event.target.value as CreationTaskSortMode;
+                    setSortMode(next);
+                    saveCreationTaskSort(sortStorageKey, next);
+                  }}
+                >
+                  {CREATION_TASK_SORT_OPTIONS.map(option => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
+                  ))}
+                </select>
+                <label className="email-search account-task-search">
+                  <Search size={15} aria-hidden="true" />
+                  <input
+                    className="email-field"
+                    type="search"
+                    aria-label="Search email tasks"
+                    placeholder="Search tasks"
+                    value={taskSearch}
+                    onChange={event => setTaskSearch(event.target.value)}
+                  />
+                </label>
+              </div>
             </div>
           )}
           {!hasConnectedEmail && (
