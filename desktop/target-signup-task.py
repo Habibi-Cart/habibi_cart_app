@@ -905,6 +905,79 @@ def fetch_code_via_outlook_web_tab(context, email: str, password: str, timeout_s
     return None
 
 
+def dismiss_target_overlays(page) -> bool:
+    """Dismiss Target homepage/privacy overlays such as the Health Data Consent modal ('Continue shopping')."""
+    dismissed = False
+    try:
+        if page.is_closed():
+            return False
+
+        # Up to 3 passes in case multiple overlays stack (e.g. Health Data Consent + promo/cookie banner)
+        for _ in range(3):
+            clicked_this_pass = False
+
+            # 1. Explicit "Continue shopping" button (Health Data Consent / state privacy modal)
+            continue_shopping = page.get_by_role(
+                "button", name=re.compile(r"^\s*continue\s+shopping\s*$", re.I)
+            ).filter(visible=True)
+            if continue_shopping.count() > 0:
+                try:
+                    report_status("overlay", "Dismissing Target consent modal (clicking 'Continue shopping')...")
+                    human_move_and_click(page, continue_shopping.first)
+                    time.sleep(random.uniform(0.6, 1.1))
+                    dismissed = True
+                    clicked_this_pass = True
+                    continue
+                except Exception:
+                    pass
+
+            # 2. Any visible consent / privacy / health-data dialog button (Continue, Accept, Agree, Got it, Dismiss)
+            dialogs = page.locator('[role="dialog"], [aria-modal="true"], [data-test*="modal" i], [data-test*="consent" i]').filter(visible=True)
+            for idx in range(min(dialogs.count(), 4)):
+                dlg = dialogs.nth(idx)
+                try:
+                    dlg_text = (dlg.inner_text(timeout=1000) or "").lower()
+                except Exception:
+                    dlg_text = ""
+                if any(k in dlg_text for k in ("health data", "consent", "privacy", "cookie", "terms")):
+                    consent_btn = dlg.locator('button, [role="button"], a').filter(
+                        has_text=re.compile(
+                            r"^\s*(?:continue(?:\s+shopping)?|accept(?:\s+all)?|i\s+agree|agree|got\s+it|ok|dismiss)\s*$",
+                            re.I,
+                        )
+                    ).filter(visible=True)
+                    if consent_btn.count() > 0:
+                        try:
+                            report_status("overlay", "Dismissing Target privacy/consent dialog...")
+                            human_move_and_click(page, consent_btn.first)
+                            time.sleep(random.uniform(0.6, 1.1))
+                            dismissed = True
+                            clicked_this_pass = True
+                            break
+                        except Exception:
+                            pass
+            if clicked_this_pass:
+                continue
+
+            # 3. Standard Dismiss button
+            dismiss_btn = page.get_by_role("button", name=re.compile(r"^\s*dismiss\s*$", re.I)).filter(visible=True)
+            if dismiss_btn.count() > 0:
+                try:
+                    human_move_and_click(page, dismiss_btn.first)
+                    time.sleep(random.uniform(0.4, 0.8))
+                    dismissed = True
+                    clicked_this_pass = True
+                    continue
+                except Exception:
+                    pass
+
+            if not clicked_this_pass:
+                break
+    except Exception:
+        pass
+    return dismissed
+
+
 def perform_post_signup_warmup(page):
     search_term = random.choice(WARMUP_SEARCH_TERMS)
     report_status("warmup", f"Step 8/8: Running post-signup warmup (searching '{search_term}')...")
@@ -913,6 +986,7 @@ def perform_post_signup_warmup(page):
             page.goto("https://www.target.com/", wait_until="domcontentloaded", timeout=35000)
             time.sleep(random.uniform(1.5, 2.5))
 
+        dismiss_target_overlays(page)
         human_scroll(page, 0.25, 0.5)
 
         search_input = page.locator('[data-test="@web/Search/SearchInput"], input[type="search"]').filter(visible=True).first
@@ -1007,34 +1081,70 @@ def run_target_signup(config: dict):
             except Exception as proxy_err:
                 report_status("proxy_warn", f"Proxy check timed out ({type(proxy_err).__name__}), continuing anyway...")
 
-        # Step 2: Open Target landing & handle landing CAPTCHA
+        # Step 2: Open Target landing & handle landing CAPTCHA + consent/privacy modals
         report_status("landing", "Step 2/8: Navigating to https://www.target.com/...")
         page.goto("https://www.target.com/", wait_until="domcontentloaded", timeout=45000)
         time.sleep(random.uniform(2.0, 3.5))
         handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 2/8 (Landing)")
+        dismiss_target_overlays(page)
         human_scroll(page, 0.12, 0.28)
-
-        dismiss_btn = page.get_by_role("button", name=re.compile(r"^dismiss$", re.I)).filter(visible=True)
-        if dismiss_btn.count() > 0:
-            try:
-                human_move_and_click(page, dismiss_btn.first)
-                time.sleep(0.5)
-            except Exception:
-                pass
+        dismiss_target_overlays(page)
 
         # Step 3: Navigate to Sign in / Create account
         report_status("account_nav", "Step 3/8: Opening Account menu -> Sign in or create account...")
+        sign_in_selectors = (
+            '[data-test="accountNav-signIn"]',
+            'button:has-text("Sign in or create account")',
+            'a:has-text("Sign in or create account")',
+        )
+
+        def find_visible_sign_in():
+            for sel in sign_in_selectors:
+                loc = page.locator(sel).filter(visible=True)
+                if loc.count() > 0:
+                    return loc.first
+            return None
+
         acct_link = page.locator('[data-test="@web/AccountLink"]').filter(visible=True).first
         acct_link.wait_for(state="visible", timeout=20000)
-        human_move_and_click(page, acct_link)
-        time.sleep(random.uniform(0.6, 1.2))
 
-        sign_in_btn = page.locator('[data-test="accountNav-signIn"]').filter(visible=True).first
-        sign_in_btn.wait_for(state="visible", timeout=15000)
-        human_move_and_click(page, sign_in_btn)
-        page.wait_for_load_state("domcontentloaded", timeout=25000)
-        time.sleep(random.uniform(1.2, 2.0))
+        sign_in_btn = None
+        for nav_attempt in range(3):
+            dismiss_target_overlays(page)
+            # If the hover/account popover is already open with the Sign in button, use it directly
+            sign_in_btn = find_visible_sign_in()
+            if sign_in_btn is None:
+                human_move_and_click(page, acct_link)
+                time.sleep(random.uniform(0.7, 1.3))
+                if dismiss_target_overlays(page):
+                    # An overlay intercepted the Account click; retry once cleared
+                    continue
+                for _ in range(10):
+                    sign_in_btn = find_visible_sign_in()
+                    if sign_in_btn is not None:
+                        break
+                    if dismiss_target_overlays(page):
+                        break
+                    time.sleep(0.35)
+            if sign_in_btn is not None:
+                dismiss_target_overlays(page)
+                human_move_and_click(page, sign_in_btn)
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=15000)
+                except Exception:
+                    pass
+                time.sleep(random.uniform(1.0, 1.8))
+                if "/login" in (page.url or "").lower() or page.locator("#username").filter(visible=True).count() > 0 or is_target_captcha_present(page):
+                    break
+                # Still on homepage (e.g., an overlay appeared or popover closed mid-click); retry
+                dismiss_target_overlays(page)
+                continue
+            if nav_attempt == 2:
+                raise RuntimeError("Could not open Target 'Sign in or create account' button after dismissing overlays.")
+
+        time.sleep(random.uniform(0.5, 1.0))
         handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 3/8 (Login)")
+        dismiss_target_overlays(page)
 
         # Step 4: Email step
         report_status("email", f"Step 4/8: Entering email ({email})...")
