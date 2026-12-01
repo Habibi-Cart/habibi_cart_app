@@ -625,122 +625,150 @@ def find_target_captcha_box(page):
     return None
 
 
+TARGET_SOFT_BLOCK_RE = re.compile(
+    r"something went wrong|"
+    r"unable to (?:process|create|complete|sign)|"
+    r"can(?:'t|not) create your account|"
+    r"having trouble (?:signing|creating|processing)|"
+    r"access denied|"
+    r"too many (?:requests|attempts)|"
+    r"temporarily unavailable|"
+    r"we(?:'re| are) sorry[^.\n]{0,80}(?:try again|trouble|error)|"
+    r"try again later",
+    re.I,
+)
+
+
+def detect_target_soft_block(page) -> str | None:
+    """Return the visible soft-block / auth error message if Target blocked the request."""
+    try:
+        if page.is_closed():
+            return None
+
+        # 1. Explicit Target auth/alert error banners
+        alert_selectors = (
+            '[data-test="auth-alert-message"]',
+            '[role="alert"]',
+            '[data-test*="error-message" i]',
+            '[data-test*="alert" i]',
+        )
+        for sel in alert_selectors:
+            loc = page.locator(sel).filter(visible=True)
+            for idx in range(min(loc.count(), 4)):
+                try:
+                    txt = (loc.nth(idx).inner_text(timeout=800) or "").strip()
+                except Exception:
+                    continue
+                if txt and TARGET_SOFT_BLOCK_RE.search(txt):
+                    return " ".join(txt.split())[:180]
+
+        # 2. Visible page-level soft-block text (e.g., Access Denied or inline error without role=alert)
+        inline_err = page.evaluate("""() => {
+            const title = (document.title || '').trim();
+            if (/access denied/i.test(title)) return title;
+            const nodes = Array.from(document.querySelectorAll('h1, h2, h3, p, div, span'));
+            const re = /something went wrong|unable to (?:process|create|complete|sign)|can(?:'t|not) create your account|having trouble (?:signing|creating|processing)|access denied|too many (?:requests|attempts)|temporarily unavailable|try again later/i;
+            for (const el of nodes) {
+                if (el.offsetParent === null && !el.getClientRects().length) continue;
+                if (el.children.length > 3) continue;
+                const t = (el.innerText || '').trim();
+                if (!t || t.length > 260) continue;
+                if (re.test(t)) return t.replace(/\\s+/g, ' ');
+            }
+            return null;
+        }""")
+        if inline_err:
+            return str(inline_err)[:180]
+    except Exception:
+        pass
+    return None
+
+
 def handle_target_captcha_if_present(page, window_ctrl=None, stage_label="CAPTCHA"):
+    """Detect a Target human verification challenge, pause automation, and reveal the browser for manual completion."""
     if page.is_closed():
         raise RuntimeError("Browser window was closed.")
 
     if not is_target_captcha_present(page):
         return False
 
-    report_status("captcha_detected", f"{stage_label}: Press-and-hold CAPTCHA detected. Attempting automated solve...")
-    press_attempts = 0
-    while press_attempts < 4:
-        if page.is_closed():
-            raise RuntimeError("Browser window was closed during CAPTCHA.")
-
-        if not is_target_captcha_present(page):
-            report_status("captcha_cleared", f"{stage_label}: CAPTCHA cleared.")
-            return True
-
-        target = find_target_captcha_target(page)
-        if not target:
-            time.sleep(1.0)
-            if not is_target_captcha_present(page):
-                report_status("captcha_cleared", f"{stage_label}: CAPTCHA cleared.")
-                return True
-            target = find_target_captcha_target(page)
-
-        if not target:
-            report_status("captcha_retry", f"{stage_label}: CAPTCHA present, resolving target coordinates...")
-            time.sleep(1.5)
-            press_attempts += 1
-            continue
-
-        attempt_num = press_attempts + 1
-        target_x = target["x"]
-        target_y = target["y"]
-        hold_seconds = random.uniform(10.5, 14.5)
-        report_status(
-            "captcha_hold",
-            f"{stage_label}: Press-and-hold attempt {attempt_num}/4 ({hold_seconds:.1f}s) targeting button at ({int(target_x)}, {int(target_y)})...",
-        )
-
-        try:
-            # Move cursor smoothly to the button with multi-step trajectory
-            page.mouse.move(target_x, target_y, steps=random.randint(20, 30))
-            time.sleep(random.uniform(0.25, 0.45))
-
-            # Press down
-            page.mouse.down()
-
-            # Natural human hand micro-jitter during hold
-            start_hold = time.monotonic()
-            while time.monotonic() - start_hold < hold_seconds:
-                if page.is_closed():
-                    raise RuntimeError("Browser window was closed during CAPTCHA hold.")
-                jitter_x = target_x + random.uniform(-1.5, 1.5)
-                jitter_y = target_y + random.uniform(-1.5, 1.5)
-                page.mouse.move(jitter_x, jitter_y)
-                time.sleep(random.uniform(0.18, 0.35))
-
-            # Release mouse
-            page.mouse.up()
-            press_attempts += 1
-            report_status("captcha_wait", f"{stage_label}: Hold released ({press_attempts}/4); checking if challenge cleared...")
-            time.sleep(random.uniform(3.5, 5.5))
-
-            if not is_target_captcha_present(page):
-                report_status("captcha_cleared", f"{stage_label}: CAPTCHA cleared successfully!")
-                return True
-
-        except Exception as exc:
-            if page.is_closed():
-                raise RuntimeError("Browser window was closed during CAPTCHA hold.")
-            report_status("captcha_retry", f"CAPTCHA interaction error ({type(exc).__name__}), retrying...")
-            press_attempts += 1
-            time.sleep(random.uniform(2.0, 3.5))
-
-    if page.is_closed():
-        raise RuntimeError("Browser window was closed.")
-
-    if not is_target_captcha_present(page):
-        report_status("captcha_cleared", f"{stage_label}: CAPTCHA cleared.")
-        return True
-
-    if window_ctrl is not None and window_ctrl.is_hidden:
-        report_status(
-            "captcha_manual",
-            "Target CAPTCHA still active — click 'Show Browser' to complete it, or rotating proxy in 35s...",
-        )
-        grace_deadline = time.monotonic() + 35
-        while time.monotonic() < grace_deadline:
-            if page.is_closed():
-                raise RuntimeError("Browser window was closed.")
-            if not is_target_captcha_present(page):
-                report_status("captcha_cleared", "CAPTCHA cleared.")
-                return True
-            if not window_ctrl.is_hidden:
-                break
-            page.wait_for_timeout(500)
-        if window_ctrl.is_hidden:
-            raise RuntimeError("Target CAPTCHA could not be solved while browser was hidden; rotating proxy to retry.")
-
     if window_ctrl is not None and window_ctrl.is_hidden:
         window_ctrl.reveal()
 
-    report_status("captcha_manual", f"{stage_label}: Target CAPTCHA still active — please complete it in the browser to continue...")
+    report_status(
+        "captcha_manual",
+        f"{stage_label}: Human verification challenge detected — browser shown; please complete it manually to continue...",
+    )
     manual_deadline = time.monotonic() + 300
     while time.monotonic() < manual_deadline:
         if page.is_closed():
-            raise RuntimeError("Browser window was closed during CAPTCHA verification.")
+            raise RuntimeError("Browser window was closed during verification.")
         if not is_target_captcha_present(page):
             if page.is_closed():
-                raise RuntimeError("Browser window was closed during CAPTCHA verification.")
-            report_status("captcha_cleared", f"{stage_label}: Target CAPTCHA cleared manually. Resuming signup...")
+                raise RuntimeError("Browser window was closed during verification.")
+            report_status("captcha_cleared", f"{stage_label}: Verification cleared. Resuming signup...")
             time.sleep(1.5)
             return True
         page.wait_for_timeout(500)
-    raise RuntimeError("Target CAPTCHA manual verification timed out.")
+    raise RuntimeError("Target verification timed out waiting for manual completion.")
+
+
+def wait_for_target_transition(
+    page,
+    target_check,
+    window_ctrl=None,
+    stage_label="Target step",
+    timeout_sec: float = 35.0,
+    allow_overlays: bool = True,
+    soft_block_grace_sec: float = 0.0,
+):
+    """
+    Poll patiently (accommodating slow residential proxies) until `target_check()` succeeds,
+    while continuously watching for late-loading verification challenges, consent overlays,
+    and Target soft blocks.
+    """
+    start_time = time.monotonic()
+    deadline = start_time + timeout_sec
+    while time.monotonic() < deadline:
+        if page.is_closed():
+            raise RuntimeError("Browser window was closed.")
+
+        try:
+            result = target_check()
+            if result:
+                return result
+        except Exception:
+            pass
+
+        if is_target_captcha_present(page):
+            handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label=stage_label)
+            # Give the slow proxy fresh time to finish loading after manual verification
+            deadline = time.monotonic() + timeout_sec
+            continue
+
+        if allow_overlays and dismiss_target_overlays(page):
+            deadline = max(deadline, time.monotonic() + 12.0)
+            continue
+
+        if (time.monotonic() - start_time) >= soft_block_grace_sec:
+            soft_block = detect_target_soft_block(page)
+            if soft_block:
+                report_status("proxy_blocked", f"{stage_label}: Target soft block detected — '{soft_block}'")
+                raise RuntimeError(f"Target soft block ({stage_label}): {soft_block}")
+
+        page.wait_for_timeout(500)
+
+    # Final check before timing out
+    if is_target_captcha_present(page):
+        handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label=stage_label)
+        res = target_check()
+        if res:
+            return res
+    soft_block = detect_target_soft_block(page)
+    if soft_block:
+        report_status("proxy_blocked", f"{stage_label}: Target soft block detected — '{soft_block}'")
+        raise RuntimeError(f"Target soft block ({stage_label}): {soft_block}")
+    return None
 
 
 def fetch_code_from_graph_endpoint(otp_endpoint: dict | None, since_ms: int) -> str | None:
@@ -1105,8 +1133,16 @@ def run_target_signup(config: dict):
                     return loc.first
             return None
 
+        acct_ready = wait_for_target_transition(
+            page,
+            lambda: page.locator('[data-test="@web/AccountLink"]').filter(visible=True).count() > 0,
+            window_ctrl=window_ctrl,
+            stage_label="Step 2/8 (Landing)",
+            timeout_sec=35.0,
+        )
+        if not acct_ready:
+            raise RuntimeError("Target Account menu link did not appear on landing page.")
         acct_link = page.locator('[data-test="@web/AccountLink"]').filter(visible=True).first
-        acct_link.wait_for(state="visible", timeout=20000)
 
         sign_in_btn = None
         for nav_attempt in range(3):
@@ -1146,83 +1182,65 @@ def run_target_signup(config: dict):
         handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 3/8 (Login)")
         dismiss_target_overlays(page)
 
-        # Step 4: Email step
-        report_status("email", f"Step 4/8: Entering email ({email})...")
+        # Step 4: Email step (patiently wait on slow resi proxies while watching for late challenges / soft blocks)
+        report_status("email", f"Step 4/8: Waiting for Target email prompt ({email})...")
+        username_ready = wait_for_target_transition(
+            page,
+            lambda: page.locator("#username").filter(visible=True).count() > 0,
+            window_ctrl=window_ctrl,
+            stage_label="Step 4/8 (Login screen)",
+            timeout_sec=35.0,
+        )
+        if not username_ready:
+            raise RuntimeError("Target email input (#username) did not appear.")
         username_input = page.locator("#username").filter(visible=True).first
-        username_input.wait_for(state="visible", timeout=20000)
-        time.sleep(random.uniform(1.5, 2.5))
+        time.sleep(random.uniform(1.0, 2.0))
         type_and_verify(page, username_input, email, "Email")
         time.sleep(random.uniform(0.8, 1.4))
 
         continue_btn = page.locator("#login").filter(visible=True).first
         human_move_and_click(page, continue_btn)
-        time.sleep(random.uniform(2.0, 3.5))
-        handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 4/8 (After Email)")
 
-        # Verify progression out of email step (detect errors / need to retry)
-        email_progressed = False
-        continue_retries = 0
-        while not email_progressed and continue_retries < 3:
-            if page.is_closed():
-                raise RuntimeError("Browser window was closed.")
-
-            # 1. Did we advance to name/password creation screen?
-            if page.locator("#firstname").filter(visible=True).count() > 0:
-                email_progressed = True
-                break
-
-            # 2. Did we advance to password-only login (existing account)?
-            if page.locator("#password").filter(visible=True).count() > 0 and page.locator("#firstname").count() == 0:
-                report_status("existing_account", f"Target account already exists for {email}.")
-                email_progressed = True
-                break
-
-            # 3. Did a CAPTCHA challenge appear?
-            if is_target_captcha_present(page):
-                handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 4/8 (After Email CAPTCHA)")
-                time.sleep(1.5)
-                continue
-
-            # 4. Check for Target error alerts ("Something went wrong on our end")
-            error_alert = page.locator('[role="alert"], [data-test="auth-alert-message"]').filter(visible=True)
-            if error_alert.count() == 0:
-                error_alert = page.locator('div:has-text("Something went wrong on our end")').filter(visible=True)
-
-            if error_alert.count() > 0:
-                err_text = (error_alert.first.inner_text() or "").strip()
-                continue_retries += 1
-                if continue_retries < 3:
-                    report_status("email_retry", f"Target error: '{err_text[:70]}...' — pausing 3.5s and retrying Continue ({continue_retries}/3)...")
-                    time.sleep(random.uniform(3.0, 4.5))
-                    try:
-                        username_input.click()
-                        time.sleep(0.3)
-                        page.keyboard.press("Enter")
-                    except Exception:
-                        human_move_and_click(page, continue_btn)
-                    time.sleep(random.uniform(2.5, 4.0))
-                    handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 4/8 (After Email Retry)")
-                    continue
-                else:
-                    report_status("proxy_blocked", f"Target blocked submission: '{err_text[:100]}'. Rotating proxy...")
-                    raise RuntimeError(f"Target blocked email submission: {err_text[:100]}")
-
-            # Check if still on username screen after clicking Continue
+        # Wait for progression out of email step: watch for #firstname, existing-account #password,
+        # late-loading verification challenge (pause for manual solve), or Target soft block (fail fast!)
+        email_step_result = wait_for_target_transition(
+            page,
+            lambda: (
+                "create" if page.locator("#firstname").filter(visible=True).count() > 0
+                else "existing" if (page.locator("#password").filter(visible=True).count() > 0 and page.locator("#firstname").count() == 0)
+                else None
+            ),
+            window_ctrl=window_ctrl,
+            stage_label="Step 4/8 (After Email Continue)",
+            timeout_sec=30.0,
+            soft_block_grace_sec=1.5,
+        )
+        if not email_step_result:
+            # One clean retry if still sitting on #username without an error banner (e.g. slow click)
             if page.locator("#username").filter(visible=True).count() > 0:
-                time.sleep(1.2)
-                continue_retries += 1
-                if continue_retries < 3:
-                    try:
-                        human_move_and_click(page, continue_btn)
-                    except Exception:
-                        pass
-                    time.sleep(2.0)
-                    continue
-                else:
-                    report_status("proxy_blocked", "Target blocked submission or still on email prompt after 3 attempts.")
-                    raise RuntimeError("Failed to advance past email step after 3 attempts.")
-
-            time.sleep(1.0)
+                report_status("email_retry", "Still on email screen; clicking Continue once more...")
+                try:
+                    human_move_and_click(page, page.locator("#login").filter(visible=True).first)
+                except Exception:
+                    pass
+                email_step_result = wait_for_target_transition(
+                    page,
+                    lambda: (
+                        "create" if page.locator("#firstname").filter(visible=True).count() > 0
+                        else "existing" if (page.locator("#password").filter(visible=True).count() > 0 and page.locator("#firstname").count() == 0)
+                        else None
+                    ),
+                    window_ctrl=window_ctrl,
+                    stage_label="Step 4/8 (After Email Retry)",
+                    timeout_sec=25.0,
+                    soft_block_grace_sec=1.0,
+                )
+        if not email_step_result:
+            report_status("proxy_blocked", "Target did not advance past email step (possible soft block).")
+            raise RuntimeError("Target did not advance past email step.")
+        if email_step_result == "existing":
+            report_status("existing_account", f"Target account already exists for {email}.")
+            raise RuntimeError(f"Target account already exists for {email}.")
 
         # Step 5: Name, password option, password & Create account
         report_status("details", f"Step 5/8: Entering name ({first_name} {last_name}) & password...")
@@ -1299,58 +1317,94 @@ def run_target_signup(config: dict):
         code_sent_since_ms = int(time.time() * 1000) - 5000
         create_btn = page.locator('[data-test="form-submit-button"], #createAccount, button:has-text("Create account")').filter(visible=True).first
         human_move_and_click(page, create_btn)
-        time.sleep(random.uniform(2.0, 3.5))
-        handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 5/8 (After Create)")
 
-        # Step 6: Verification code
+        # Step 6: Verification code (continuously watch for late challenges & soft blocks on slow proxies)
         report_status("verification_code", "Step 6/8: Waiting for Target verification code screen...")
-        code_input = page.locator('input[placeholder="Enter your code"], input[name*="code" i]').filter(visible=True).first
-        code_input.wait_for(state="visible", timeout=25000)
+        code_selector = 'input[placeholder="Enter your code"], input[name*="code" i]'
+        post_create = wait_for_target_transition(
+            page,
+            lambda: (
+                "code" if page.locator(code_selector).filter(visible=True).count() > 0
+                else "birthday" if page.locator('[data-test="birthday-field"], #birthdayField').filter(visible=True).count() > 0
+                else "done" if ("target.com" in (page.url or "").lower() and "/login" not in (page.url or "").lower() and page.locator("#firstname").count() == 0)
+                else None
+            ),
+            window_ctrl=window_ctrl,
+            stage_label="Step 5/8 (After Create Account)",
+            timeout_sec=35.0,
+            soft_block_grace_sec=1.5,
+        )
+        if not post_create:
+            raise RuntimeError("Target verification code screen did not appear after clicking Create account.")
 
-        code = None
-        if otp_endpoint:
-            report_status("code_graph", "Polling Connected Outlook mailbox via Graph API for Target code...")
-            graph_deadline = time.monotonic() + 75
-            while time.monotonic() < graph_deadline and not code:
-                code = fetch_code_from_graph_endpoint(otp_endpoint, code_sent_since_ms)
+        if post_create == "code":
+            code_input = page.locator(code_selector).filter(visible=True).first
+            code = None
+            if otp_endpoint:
+                report_status("code_graph", "Polling Connected Outlook mailbox via Graph API for Target code...")
+                graph_deadline = time.monotonic() + 75
+                while time.monotonic() < graph_deadline and not code:
+                    code = fetch_code_from_graph_endpoint(otp_endpoint, code_sent_since_ms)
+                    if code:
+                        report_status("code_found", "Retrieved 6-digit Target code from Connected Outlook!")
+                        break
+                    page.wait_for_timeout(4000)
+
+            if not code and imap_config:
+                report_status("code_imap", "Checking IMAP inbox for Target code...")
+                imap_deadline = time.monotonic() + 30
+                while time.monotonic() < imap_deadline and not code:
+                    code = fetch_code_from_imap(imap_config)
+                    if code:
+                        report_status("code_found", "Retrieved 6-digit Target code via IMAP!")
+                        break
+                    page.wait_for_timeout(4000)
+
+            if not code:
+                code = fetch_code_via_outlook_web_tab(browser_context, email, password, timeout_sec=75)
                 if code:
-                    report_status("code_found", "Retrieved 6-digit Target code from Connected Outlook!")
-                    break
-                page.wait_for_timeout(4000)
+                    report_status("code_found", "Retrieved 6-digit Target code from Outlook Web!")
 
-        if not code and imap_config:
-            report_status("code_imap", "Checking IMAP inbox for Target code...")
-            imap_deadline = time.monotonic() + 30
-            while time.monotonic() < imap_deadline and not code:
-                code = fetch_code_from_imap(imap_config)
-                if code:
-                    report_status("code_found", "Retrieved 6-digit Target code via IMAP!")
-                    break
-                page.wait_for_timeout(4000)
-
-        if not code:
-            code = fetch_code_via_outlook_web_tab(browser_context, email, password, timeout_sec=75)
             if code:
-                report_status("code_found", "Retrieved 6-digit Target code from Outlook Web!")
-
-        if code:
-            report_status("code_entering", "Entering Target verification code...")
-            type_and_verify(page, code_input, code, "Verification code")
-            time.sleep(random.uniform(0.4, 0.8))
-            verify_btn = page.locator("#verify").filter(visible=True).first
-            human_move_and_click(page, verify_btn)
-            time.sleep(random.uniform(2.0, 3.5))
-            handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 6/8 (After Code Verify)")
-        else:
-            if window_ctrl is not None and window_ctrl.is_hidden:
-                window_ctrl.reveal()
-            report_status("code_manual", "Could not retrieve Target code automatically — please enter it in the browser...")
-            manual_deadline = time.monotonic() + 240
-            while time.monotonic() < manual_deadline:
-                bday = page.locator('[data-test="birthday-field"], #birthdayField').filter(visible=True)
-                if bday.count() > 0 or ("/login" not in (page.url or "").lower() and "target.com" in (page.url or "").lower()):
-                    break
-                page.wait_for_timeout(800)
+                report_status("code_entering", "Entering Target verification code...")
+                type_and_verify(page, code_input, code, "Verification code")
+                time.sleep(random.uniform(0.4, 0.8))
+                verify_btn = page.locator("#verify").filter(visible=True).first
+                human_move_and_click(page, verify_btn)
+                verified_state = wait_for_target_transition(
+                    page,
+                    lambda: (
+                        "birthday" if page.locator('[data-test="birthday-field"], #birthdayField').filter(visible=True).count() > 0
+                        else "skip" if page.locator('[data-test="@web/auth-components/preference-capture/skip"]').filter(visible=True).count() > 0
+                        else "done" if ("target.com" in (page.url or "").lower() and "/login" not in (page.url or "").lower())
+                        else None
+                    ),
+                    window_ctrl=window_ctrl,
+                    stage_label="Step 6/8 (After Code Verify)",
+                    timeout_sec=35.0,
+                    soft_block_grace_sec=1.5,
+                )
+                if not verified_state:
+                    raise RuntimeError("Target did not confirm account verification after submitting code.")
+            else:
+                if window_ctrl is not None and window_ctrl.is_hidden:
+                    window_ctrl.reveal()
+                report_status("code_manual", "Could not retrieve Target code automatically — please enter it in the browser...")
+                manual_ok = wait_for_target_transition(
+                    page,
+                    lambda: (
+                        "birthday" if page.locator('[data-test="birthday-field"], #birthdayField').filter(visible=True).count() > 0
+                        else "skip" if page.locator('[data-test="@web/auth-components/preference-capture/skip"]').filter(visible=True).count() > 0
+                        else "done" if ("target.com" in (page.url or "").lower() and "/login" not in (page.url or "").lower())
+                        else None
+                    ),
+                    window_ctrl=window_ctrl,
+                    stage_label="Step 6/8 (Manual Code Entry)",
+                    timeout_sec=240.0,
+                    soft_block_grace_sec=3.0,
+                )
+                if not manual_ok:
+                    raise RuntimeError("Timed out waiting for manual Target verification code entry.")
 
         # Step 7: Target Circle birthday (MM/DD) & skip preferences
         report_status("target_circle", f"Step 7/8: Entering Target Circle birthday ({mm_dd})...")

@@ -2,6 +2,7 @@
 
 import email
 import email.policy
+from enum import Enum
 import imaplib
 import queue
 import re
@@ -314,6 +315,291 @@ def input_control(surface, selector, fallback=None):
     return ready_controls(inputs, editable=True)
 
 
+class _BuiltinPageState(str, Enum):
+    EMAIL = "EMAIL"
+    PASSWORD = "PASSWORD"
+    PASSWORD_CHANGE_REQUIRED = "PASSWORD_CHANGE_REQUIRED"
+    RECOVERY_METHOD_SELECTION = "RECOVERY_METHOD_SELECTION"
+    RECOVERY_CODE = "RECOVERY_CODE"
+    NEW_PASSWORD = "NEW_PASSWORD"
+    PASSWORD_RECOVERY = "PASSWORD_RECOVERY"
+    RECOVERY_REVIEW = "RECOVERY_REVIEW"
+    PASSWORD_UPDATED = "PASSWORD_UPDATED"
+    EMAIL_VERIFICATION = "EMAIL_VERIFICATION"
+    EMAIL_METHOD_SELECTION = "EMAIL_METHOD_SELECTION"
+    CODE = "CODE"
+    KMSI = "KMSI"
+    AUTHENTICATED = "AUTHENTICATED"
+    SIGNED_OUT = "SIGNED_OUT"
+    SECURITY = "SECURITY"
+    TWO_FACTOR_ON = "TWO_FACTOR_ON"
+    TWO_FACTOR_OFF = "TWO_FACTOR_OFF"
+    TWO_FACTOR_SETUP = "TWO_FACTOR_SETUP"
+    APP_PASSWORD_MANAGEMENT = "APP_PASSWORD_MANAGEMENT"
+    APP_PASSWORD_RESULT = "APP_PASSWORD_RESULT"
+    APP_PASSWORD_UNAVAILABLE = "APP_PASSWORD_UNAVAILABLE"
+    APP_PASSWORD_CREATION_FAILED = "APP_PASSWORD_CREATION_FAILED"
+    REAUTHENTICATION = "REAUTHENTICATION"
+    MANUAL_CHALLENGE = "MANUAL_CHALLENGE"
+    LOOKUP_ERROR = "LOOKUP_ERROR"
+    RATE_LIMIT = "RATE_LIMIT"
+    SERVICE_ERROR = "SERVICE_ERROR"
+    CODE_REJECTED = "CODE_REJECTED"
+    LOGIN_ERROR = "LOGIN_ERROR"
+    UNKNOWN = "UNKNOWN"
+
+
+_BUILTIN_CODE_SELECTOR = (
+    "input[name='otc'], #iOttText, input[autocomplete='one-time-code'], input[type='tel'], "
+    "input[aria-label*='code' i]:not([readonly]), input[name*='code' i]:not([readonly]), "
+    "input[id*='code' i]:not([readonly]), input[maxlength='1'][inputmode='numeric'], input[type='text'][maxlength='1']"
+)
+_BUILTIN_CREATE_SELECTOR = (
+    "#AddAppPassword, a:has-text('Create a new app password'), button:has-text('Create a new app password'), "
+    "a:has-text('Create app password'), button:has-text('Create app password'), "
+    "input[value='Create a new app password'], input[value='Create app password']"
+)
+_BUILTIN_RESULT_SELECTOR = (
+    "#idAppPasswordValue, #appPasswordValue, .apppassword, [data-testid='app-password-value'], "
+    "input[aria-label*='app password' i], textarea[aria-label*='app password' i], "
+    "input[name='AppPassword'], input[id='appPassword']"
+)
+_BUILTIN_NEW_PASSWORD_SELECTOR = (
+    "input[autocomplete='new-password'], input[name='NewPassword' i], input[name='ConfirmPassword' i], "
+    "input[type='password'][aria-label*='new password' i], #iRetypePassword"
+)
+_BUILTIN_EMAIL_METHOD_PATTERN = re.compile(
+    r"^\s*(?:send\s+(?:a\s+)?code\s+to|email(?:\s+(?:a\s+)?code)?(?:\s+to)?)\s*:?\s*([^\s<>]+@[^\s<>]+)",
+    re.I,
+)
+_BUILTIN_PASSWORD_RESET_STATES = {
+    _BuiltinPageState.PASSWORD_CHANGE_REQUIRED,
+    _BuiltinPageState.RECOVERY_METHOD_SELECTION,
+    _BuiltinPageState.RECOVERY_CODE,
+    _BuiltinPageState.NEW_PASSWORD,
+    _BuiltinPageState.PASSWORD_RECOVERY,
+    _BuiltinPageState.RECOVERY_REVIEW,
+    _BuiltinPageState.PASSWORD_UPDATED,
+}
+
+
+def _builtin_email_method_options(surface):
+    choices = []
+    for node in surface.locator("button, a, [role='button'], [role='radio'], [role='option'], label").all():
+        try:
+            if not node.is_visible():
+                continue
+            label = (node.get_attribute("aria-label", timeout=500) or node.inner_text(timeout=500) or "").strip()
+            match = _BUILTIN_EMAIL_METHOD_PATTERN.match(label)
+            if match:
+                choices.append((node, match.group(1).strip(".,;")))
+        except Exception:
+            continue
+    return choices
+
+
+def _builtin_visible(page, selector):
+    try:
+        return any(node.is_visible() for node in page.locator(selector).all())
+    except Exception:
+        return False
+
+
+def _builtin_body_text(page):
+    try:
+        return page.locator("body").inner_text(timeout=1000).lower()
+    except Exception:
+        return ""
+
+
+def _builtin_password_recovery_state(page, body):
+    url = urlsplit(page.url)
+    if "review your security info" in body and _builtin_visible(page, "#iReviewProofsViewAction"):
+        return _BuiltinPageState.RECOVERY_REVIEW
+    if any(s in body for s in ("password updated", "your password has been changed")) and _builtin_visible(page, "#iFinishViewAction"):
+        return _BuiltinPageState.PASSWORD_UPDATED
+    if "set a new password" in body and _builtin_visible(page, "#iPasswordViewAction") and _builtin_visible(page, "input[type='password']"):
+        return _BuiltinPageState.NEW_PASSWORD
+    reset_route = (
+        url.hostname in IDENTITY_HOSTS
+        and bool(re.search(
+            r"/(?:password/(?:reset|change)|resetpassword|changepassword|passwordreset|passwordchange|common/password|acsr)(?:[/.]|$)",
+            url.path,
+            re.I,
+        ))
+    )
+    mandatory = any(s in body for s in (
+        "you must change your password", "you need to change your password",
+        "you have to change your password", "you must reset your password",
+        "you need to reset your password", "password has expired", "password expired",
+        "update your password to continue", "change your password to continue",
+    ))
+    if _builtin_visible(page, _BUILTIN_NEW_PASSWORD_SELECTOR):
+        return _BuiltinPageState.NEW_PASSWORD
+    warning = re.sub(r"\s+", " ", body)
+    if (
+        "help us secure your account" in warning
+        and _builtin_visible(page, "#iLandingViewAction")
+        and ("credentials are at risk" in warning or "unusual activity on your microsoft account" in warning)
+        and "change your password" in warning
+    ):
+        return _BuiltinPageState.PASSWORD_CHANGE_REQUIRED
+    reset_titles = (
+        "reset your password", "change your password", "create a new password",
+        "choose a new password", "recover your account", "account recovery",
+    )
+    heading = ""
+    try:
+        if any(title in body for title in reset_titles):
+            heading = " ".join(
+                node.inner_text(timeout=500).lower()
+                for node in page.locator("h1, h2, [role='heading']").all()
+                if node.is_visible()
+            )
+    except Exception:
+        pass
+    reset_heading = any(title in heading for title in reset_titles)
+    if reset_heading and _builtin_visible(page, "input[type='password']"):
+        return _BuiltinPageState.NEW_PASSWORD
+    if not (reset_route or mandatory or reset_heading):
+        return None
+    if _builtin_visible(page, _BUILTIN_CODE_SELECTOR) and any(s in body for s in ("code", "verify")):
+        return _BuiltinPageState.RECOVERY_CODE
+    if _builtin_email_method_options(page) or any(s in body for s in (
+        "how would you like to get your security code", "how do you want to get your code",
+        "choose a verification method", "choose how to verify",
+    )):
+        return _BuiltinPageState.RECOVERY_METHOD_SELECTION
+    if mandatory:
+        return _BuiltinPageState.PASSWORD_CHANGE_REQUIRED
+    return _BuiltinPageState.PASSWORD_RECOVERY
+
+
+def _builtin_detect_page_raw(page):
+    body = _builtin_body_text(page)
+    if (
+        urlsplit(page.url).hostname in ("login.live.com", "account.live.com", "account.microsoft.com", "outlook.live.com")
+        and any(text in body for text in ("you have signed out", "you've signed out", "you are now signed out"))
+    ):
+        return _BuiltinPageState.SIGNED_OUT
+    if any(s in body for s in ("issue looking up your account", "couldn't find an account", "account doesn't exist", "account does not exist")):
+        return _BuiltinPageState.LOOKUP_ERROR
+    if any(s in body for s in (
+        "too many requests", "too many attempts", "too many codes", "too many sign-in",
+        "reached your limit", "try again later", "too many times", "limit exceeded", "limit with this sign-in method",
+    )):
+        return _BuiltinPageState.RATE_LIMIT
+    if any(s in body for s in ("service unavailable", "temporarily unavailable", "there's a temporary problem", "something went wrong", "we're having trouble")):
+        return _BuiltinPageState.SERVICE_ERROR
+    if any(s in body for s in ("code has expired", "code is expired", "code is incorrect", "incorrect code", "code didn't work", "code doesn't match")):
+        return _BuiltinPageState.CODE_REJECTED
+    recovery = _builtin_password_recovery_state(page, body)
+    if recovery is not None:
+        return recovery
+    if any(s in body for s in ("password is incorrect", "incorrect password", "account or password is incorrect")):
+        return _BuiltinPageState.LOGIN_ERROR
+    if (
+        any(s in body for s in (
+            "approve a request", "approve sign in", "approve sign-in", "account has been locked",
+            "account has been temporarily suspended", "help us beat the robots",
+            "security info change is still pending", "use your passkey", "scan the qr code",
+        ))
+        or _builtin_visible(page, "iframe[src*='captcha'], #hipEnforcementContainer")
+    ):
+        return _BuiltinPageState.MANUAL_CHALLENGE
+    if (
+        _builtin_visible(page, _BUILTIN_CODE_SELECTOR)
+        and "code" in body
+        and any(s in body for s in ("authenticator app", "text message", "sent to your phone", "sent to your mobile"))
+    ):
+        return _BuiltinPageState.MANUAL_CHALLENGE
+    if "app passwords aren't available" in body or "app passwords are not available" in body or "app passwords are unavailable" in body:
+        return _BuiltinPageState.APP_PASSWORD_UNAVAILABLE
+    if any(s in body for s in ("couldn't create an app password", "could not create an app password", "app password creation failed")):
+        return _BuiltinPageState.APP_PASSWORD_CREATION_FAILED
+    if ("send a code to" in body or "almost there" in body or "email" in body) and _builtin_email_method_options(page):
+        return _BuiltinPageState.EMAIL_METHOD_SELECTION
+    if "stay signed in" in body:
+        return _BuiltinPageState.KMSI
+    if _builtin_visible(page, _BUILTIN_CODE_SELECTOR) and any(s in body for s in ("code", "verify")):
+        return _BuiltinPageState.CODE
+    if _builtin_visible(page, "input[type='password']"):
+        if not _builtin_visible(page, _BUILTIN_RESULT_SELECTOR):
+            return _BuiltinPageState.PASSWORD
+    if any(s in body for s in ("verify your email", "verify your identity", "help us protect your account")):
+        return _BuiltinPageState.EMAIL_VERIFICATION
+    if _builtin_visible(page, "input[type='email'], input[name='loginfmt']"):
+        return _BuiltinPageState.EMAIL
+    if _builtin_visible(page, _BUILTIN_RESULT_SELECTOR) or ("app password" in body and any(s in body for s in ("your new app password", "use this app password", "app password created"))):
+        return _BuiltinPageState.APP_PASSWORD_RESULT
+    if re.search(r"two[- ]step verification\s*(?:is\s+)?(?:turned\s+)?on\b", body) or _builtin_visible(page, "#toggleTfaLink:has-text('Turn off')"):
+        return _BuiltinPageState.TWO_FACTOR_ON
+    if re.search(r"two[- ]step verification\s*(?:is\s+)?(?:turned\s+)?off\b", body) or _builtin_visible(page, "#toggleTfaLink:has-text('Turn on')"):
+        return _BuiltinPageState.TWO_FACTOR_OFF
+    if _builtin_visible(page, _BUILTIN_CREATE_SELECTOR):
+        return _BuiltinPageState.APP_PASSWORD_MANAGEMENT
+    if _builtin_visible(page, "#EnableTfaSubmit, #iProofOptions, #EmailAddress, #EnableTfaFinish, #iOptTfaEnabledRecoveryCodeNext, #iOptTfaEnabledNext") or "set up two-step verification" in body:
+        return _BuiltinPageState.TWO_FACTOR_SETUP
+    if any(s in body for s in ("sign in again", "please sign in", "verify it's you")):
+        return _BuiltinPageState.REAUTHENTICATION
+    host = urlsplit(page.url).hostname
+    if host in ("account.microsoft.com", "account.live.com") and any(s in body for s in ("advanced security options", "manage how i sign in", "security basics", "additional security", "app passwords")):
+        return _BuiltinPageState.SECURITY
+    if host in ("account.microsoft.com", "account.live.com", "outlook.live.com") and _builtin_visible(page, "a:has-text('Sign out'), button:has-text('Sign out'), [data-testid='account-manager'], #mectrl_headerPicture, [aria-label*='Account manager' i], [aria-label*='New mail' i], [aria-label*='New message' i]"):
+        return _BuiltinPageState.AUTHENTICATED
+    if host == "outlook.live.com" and _builtin_visible(page, ":text-is('Enable forwarding'), button:has-text('Add rule')"):
+        return _BuiltinPageState.AUTHENTICATED
+    return _BuiltinPageState.UNKNOWN
+
+
+def _builtin_authentication_surface(page):
+    main_state = _builtin_detect_page_raw(page)
+    blocking = {
+        _BuiltinPageState.LOOKUP_ERROR,
+        _BuiltinPageState.RATE_LIMIT,
+        _BuiltinPageState.SERVICE_ERROR,
+        _BuiltinPageState.CODE_REJECTED,
+        _BuiltinPageState.LOGIN_ERROR,
+        _BuiltinPageState.MANUAL_CHALLENGE,
+    } | _BUILTIN_PASSWORD_RESET_STATES
+    if main_state in blocking:
+        return page
+    interactive = blocking | {
+        _BuiltinPageState.EMAIL_METHOD_SELECTION,
+        _BuiltinPageState.EMAIL_VERIFICATION,
+        _BuiltinPageState.CODE,
+        _BuiltinPageState.KMSI,
+        _BuiltinPageState.PASSWORD,
+        _BuiltinPageState.EMAIL,
+        _BuiltinPageState.REAUTHENTICATION,
+    }
+    first_interactive = None
+    for frame in getattr(page, "frames", []):
+        try:
+            if frame.parent_frame is None or not frame.frame_element().is_visible():
+                continue
+            host = urlsplit(frame.url).hostname
+            if frame.url == "about:blank":
+                host = urlsplit(frame.parent_frame.url).hostname
+            if host not in IDENTITY_HOSTS:
+                continue
+            frame_state = _builtin_detect_page_raw(frame)
+            if frame_state in blocking:
+                return frame
+            if first_interactive is None and frame_state in interactive:
+                first_interactive = frame
+        except Exception:
+            continue
+    return first_interactive if first_interactive is not None else page
+
+
+def _builtin_detect_page(page):
+    return _builtin_detect_page_raw(_builtin_authentication_surface(page))
+
+
+_PAGE_CLASSIFIER = (_BUILTIN_CODE_SELECTOR, _BuiltinPageState, _builtin_authentication_surface, _builtin_detect_page)
+
+
 def classify(surface, client_id, PageState, detect_page):
     if (urlsplit(surface.url).hostname == "account.live.com"
             and urlsplit(surface.url).path.lower() == "/consent/update"):
@@ -337,7 +623,7 @@ def classify(surface, client_id, PageState, detect_page):
 
 
 def run(page, request, stop, show, stage, blocked):
-    from habibi.automation.pages import CODE_SELECTOR, PageState, authentication_surface, detect_page
+    CODE_SELECTOR, PageState, authentication_surface, detect_page = _PAGE_CLASSIFIER
     from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
     authorization = urlsplit(request["url"])
@@ -700,16 +986,26 @@ def run(page, request, stop, show, stage, blocked):
 
 
 def main(lines):
+    global _PAGE_CLASSIFIER
     boot = json.loads(next(lines))
-    aycd = Path(boot["aycdDirectory"])
-    if not (aycd / "habibi" / "automation" / "pages.py").is_file():
-        return 2
-    sys.path.insert(0, str(aycd))
-    try:
-        from playwright.sync_api import Error as BrowserError, sync_playwright
-        from habibi.automation import pages
-    except ImportError:
-        return 2
+    raw_aycd = boot.get("aycdDirectory")
+    if isinstance(raw_aycd, str) and raw_aycd.strip():
+        aycd = Path(raw_aycd)
+        if not (aycd / "habibi" / "automation" / "pages.py").is_file():
+            return 2
+        sys.path.insert(0, str(aycd))
+        try:
+            from playwright.sync_api import Error as BrowserError, sync_playwright
+            from habibi.automation.pages import CODE_SELECTOR, PageState, authentication_surface, detect_page
+            _PAGE_CLASSIFIER = (CODE_SELECTOR, PageState, authentication_surface, detect_page)
+        except ImportError:
+            return 2
+    else:
+        try:
+            from playwright.sync_api import Error as BrowserError, sync_playwright
+        except ImportError:
+            return 2
+        _PAGE_CLASSIFIER = (_BUILTIN_CODE_SELECTOR, _BuiltinPageState, _builtin_authentication_surface, _builtin_detect_page)
 
     jobs = queue.Queue()
     commands = {}
