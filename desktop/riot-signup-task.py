@@ -85,6 +85,14 @@ BROWSER_EXTRA_PREFS = {
     "intl.accept_languages": "en-US, en",
     "intl.locale.requested": "en-US",
     "javascript.use_us_english_locale": True,
+    # Keep parked (off-screen) windows active: Firefox occlusion/background-timer
+    # throttling stalls hCaptcha widgets and makes interactive steps hang.
+    "widget.windows.window_occlusion_tracking.enabled": False,
+    "widget.windows.window_occlusion_tracking.max_optimized_window_size": 0,
+    "widget.windows.window_occlusion_tracking.min_optimized_window_size": 0,
+    "dom.min_background_timeout_value": 4,
+    "dom.timeout.enable_budget_timer_throttling": False,
+    "dom.timeout.background_throttling_max_budget": -1,
 }
 
 
@@ -522,7 +530,11 @@ def fetch_from_imap(imap_config: dict | None, since_ms: int) -> str | None:
         return None
     mail = None
     try:
-        mail = imaplib.IMAP4_SSL(imap_config.get("server") or "imap.mail.me.com", int(imap_config.get("port") or 993))
+        mail = imaplib.IMAP4_SSL(
+            imap_config.get("server") or "imap.mail.me.com",
+            int(imap_config.get("port") or 993),
+            timeout=20,
+        )
         mail.login(imap_config["email"], imap_config["password"])
         mail.select("INBOX")
         since_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
@@ -773,6 +785,106 @@ def is_riot_captcha_visible(page) -> bool:
     return False
 
 
+def _riot_error_text(page) -> str:
+    try:
+        err = page.locator('[data-testid*="error" i], [role="alert"], .error').filter(visible=True)
+        if err.count() > 0:
+            return " ".join((err.first.inner_text(timeout=800) or "").split())[:140]
+    except Exception:
+        pass
+    return ""
+
+
+def handle_riot_challenge(page, window_ctrl=None, stage_label="Riot verification", timeout=300):
+    """Reveal the parked browser and wait while an interactive Riot CAPTCHA is on screen.
+
+    Riot/HCaptcha can appear well before the Terms step, and a hidden window can never be
+    solved by a human, so each step calls this instead of waiting out a 25s timeout.
+    """
+    try:
+        if not is_riot_captcha_visible(page):
+            return False
+    except Exception:
+        return False
+
+    if window_ctrl is not None:
+        try:
+            window_ctrl.reveal(force=True)
+        except TypeError:
+            try:
+                window_ctrl.reveal()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    report_status(
+        "captcha_manual",
+        f"{stage_label}: CAPTCHA detected — complete it in the browser window to continue...",
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if page.is_closed():
+            raise RuntimeError("Browser window was closed during CAPTCHA verification.")
+        if not is_riot_captcha_visible(page):
+            report_status("captcha_cleared", f"{stage_label}: CAPTCHA cleared. Resuming signup...")
+            time.sleep(1.2)
+            return True
+        page.wait_for_timeout(500)
+    raise RuntimeError(f"{stage_label}: CAPTCHA was not completed in time.")
+
+
+DIAG_DIR = Path(
+    os.environ.get("TEMP") or os.environ.get("TMP") or os.path.expanduser("~"),
+    "habibi-diag",
+)
+
+PROXY_FAILURE_RE = re.compile(
+    r"net::err_(?:proxy|tunnel|connection_(?:reset|refused|closed|aborted))|proxy|"
+    r"soft block|access denied|too many (?:requests|attempts)",
+    re.IGNORECASE,
+)
+
+
+def capture_failure_artifacts(browser_context, label="riot"):
+    """Save a screenshot + page URL of whatever was on screen when a task failed."""
+    try:
+        pages = [p for p in browser_context.pages if not p.is_closed()]
+    except Exception:
+        return None
+    if not pages:
+        return None
+    page = pages[-1]
+    try:
+        DIAG_DIR.mkdir(parents=True, exist_ok=True)
+        path = DIAG_DIR / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
+        page.screenshot(path=str(path), full_page=False)
+        report_status("diag", f"{path} | {(page.url or '').split('?')[0]}")
+        return str(path)
+    except Exception:
+        return None
+
+
+def classify_failure(exc, stage="") -> str:
+    text = f"{type(exc).__name__}: {exc} [{stage}]"
+    lowered = text.lower()
+    if "browser window was closed" in lowered or "browser was closed" in lowered:
+        return "closed"
+    if re.search(r"already exists|already registered|already in use", lowered):
+        return "exists"
+    if "captcha" in lowered:
+        return "captcha"
+    if "sms" in lowered:
+        return "sms"
+    if "code" in lowered or "otp" in lowered:
+        return "otp"
+    if PROXY_FAILURE_RE.search(text):
+        return "proxy"
+    if "timeout" in lowered or "timed out" in lowered:
+        return "timeout"
+    return "unknown"
+
+
 def run_riot_signup(config: dict):
     email = (config.get("email") or "").strip()
     password = config.get("password") or ""
@@ -840,6 +952,7 @@ def run_riot_signup(config: dict):
         human_move_and_click(page, create_link)
         page.wait_for_load_state("domcontentloaded", timeout=30000)
         time.sleep(random.uniform(1.2, 2.2))
+        handle_riot_challenge(page, window_ctrl=window_ctrl, stage_label="Step 3/9 (Create account)")
 
         # Step 4: Enter Email
         report_status("email", f"Step 4/9: Entering email ({email})...")
@@ -851,6 +964,7 @@ def run_riot_signup(config: dict):
         otp_since_ms = int(time.time() * 1000) - 5000
         click_riot_forward(page)
         time.sleep(random.uniform(1.8, 3.0))
+        handle_riot_challenge(page, window_ctrl=window_ctrl, stage_label="Step 4/9 (Email)")
 
         # Step 5: 6-digit Email Verification Code (OTP)
         otp_stage_detected = False
@@ -878,12 +992,28 @@ def run_riot_signup(config: dict):
                 report_status("otp_enter", "Step 5/9: Entering 6-digit verification code...")
                 enter_riot_otp_code(page, code)
                 time.sleep(random.uniform(1.8, 3.0))
-            else:
+                # A stale or rejected code leaves us on the OTP step; fetch a different one
+                # instead of failing 25s later on the birthdate field.
+                if page.locator('[data-testid="riot-signup-birthdate-month"]').filter(visible=True).count() == 0:
+                    err_text = _riot_error_text(page)
+                    report_status(
+                        "otp_retry",
+                        f"Step 5/9: Riot did not accept the code{f' ({err_text})' if err_text else ''} — fetching a fresh code...",
+                    )
+                    fresh = retrieve_riot_otp(
+                        browser_context, page, otp_endpoint, imap_config, email, password,
+                        int(time.time() * 1000) - 2000,
+                    )
+                    if fresh and fresh != code:
+                        enter_riot_otp_code(page, fresh)
+                        time.sleep(random.uniform(1.8, 3.0))
+
+            if page.locator('[data-testid="riot-signup-birthdate-month"]').filter(visible=True).count() == 0:
                 if window_ctrl is not None:
                     window_ctrl.reveal(force=True)
                 report_status(
                     "otp_manual",
-                    "Step 5/9: Could not auto-fetch Riot code — please enter the 6-digit code in the browser window...",
+                    "Step 5/9: Riot verification is still pending — enter the 6-digit code in the browser window to continue...",
                 )
                 manual_deadline = time.monotonic() + 180
                 while time.monotonic() < manual_deadline:
@@ -891,6 +1021,9 @@ def run_riot_signup(config: dict):
                         raise RuntimeError("Browser window was closed while waiting for verification code.")
                     if page.locator('[data-testid="riot-signup-birthdate-month"]').filter(visible=True).count() > 0:
                         break
+                    if is_riot_captcha_visible(page):
+                        handle_riot_challenge(page, window_ctrl=window_ctrl, stage_label="Step 5/9 (Email code)")
+                        continue
                     page.wait_for_timeout(500)
 
         # Step 6: Birthdate (MM / DD / YYYY)
@@ -912,6 +1045,7 @@ def run_riot_signup(config: dict):
         time.sleep(random.uniform(1.5, 2.5))
 
         # Step 7: Username (alphanumeric only, retry with numeric suffix if taken)
+        handle_riot_challenge(page, window_ctrl=window_ctrl, stage_label="Step 6/9 (Birthdate)")
         username_input = page.locator('[data-testid="riot-signup-username"]').filter(visible=True).first
         username_input.wait_for(state="visible", timeout=25000)
 
@@ -1043,7 +1177,11 @@ def run_riot_signup(config: dict):
                 extra_prefs=BROWSER_EXTRA_PREFS,
             ) as browser:
                 ctx = browser.new_context() if hasattr(browser, "new_context") else browser
-                execute_flow(ctx)
+                try:
+                    execute_flow(ctx)
+                except Exception:
+                    capture_failure_artifacts(ctx, "riot")
+                    raise
         finally:
             if window_ctrl is not None:
                 window_ctrl.stop()
@@ -1059,7 +1197,11 @@ def run_riot_signup(config: dict):
                     locale="en-US",
                     extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
                 )
-                execute_flow(context)
+                try:
+                    execute_flow(context)
+                except Exception:
+                    capture_failure_artifacts(context, "riot")
+                    raise
             finally:
                 browser.close()
     else:
@@ -1085,6 +1227,10 @@ def main():
     try:
         run_riot_signup(config)
     except Exception as exc:
+        print(
+            "RESULT: " + json.dumps({"ok": False, "code": classify_failure(exc), "message": f"{type(exc).__name__}: {exc}"}),
+            flush=True,
+        )
         report_status("failed", f"{type(exc).__name__}: {exc}")
         sys.exit(1)
 

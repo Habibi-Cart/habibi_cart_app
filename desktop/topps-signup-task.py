@@ -98,6 +98,14 @@ BROWSER_EXTRA_PREFS = {
     "intl.accept_languages": "en-US, en",
     "intl.locale.requested": "en-US",
     "javascript.use_us_english_locale": True,
+    # Keep parked (off-screen) windows active: Firefox occlusion/background-timer
+    # throttling stalls Cloudflare/Turnstile work and makes challenges look stuck.
+    "widget.windows.window_occlusion_tracking.enabled": False,
+    "widget.windows.window_occlusion_tracking.max_optimized_window_size": 0,
+    "widget.windows.window_occlusion_tracking.min_optimized_window_size": 0,
+    "dom.min_background_timeout_value": 4,
+    "dom.timeout.enable_budget_timer_throttling": False,
+    "dom.timeout.background_throttling_max_budget": -1,
 }
 
 
@@ -477,19 +485,25 @@ def find_topps_challenge_target(page):
     return None, None
 
 
-def auto_solve_topps_challenge(page, stage_label="Challenge", max_seconds=90):
+def auto_solve_topps_challenge(page, stage_label="Challenge", max_seconds=150, window_ctrl=None):
     """
-    Repeatedly attempt to auto-click the Topps verification target until the
-    challenge clears. Never reveals the browser window. Raises on timeout.
+    Repeatedly attempt to auto-click the Topps verification target until the challenge clears.
+
+    Escalates to the user (reveals the parked browser) when Turnstile refuses to clear on its
+    own: an interactive "Verify you are human" challenge can never be solved headlessly, and
+    failing here used to burn a proxy rotation for no reason.
     """
     if not is_topps_challenge_active(page):
         return
 
     report_status("challenge_wait", f"{stage_label}: Topps verification detected — auto-solving...")
-    deadline = time.monotonic() + max_seconds
+    started = time.monotonic()
+    deadline = started + max_seconds
     last_click_at = 0.0
     click_cooldown = 4.0        # don't spam-click; Turnstile resets on rapid clicks
-    reload_after = 35.0         # if it still hasn't cleared, reload once
+    reveal_after = 40.0         # escalate instead of looping forever while hidden
+    reload_after = 70.0         # a reload only helps once the user can see the page
+    revealed = False
     reloaded = False
 
     while time.monotonic() < deadline:
@@ -502,8 +516,21 @@ def auto_solve_topps_challenge(page, stage_label="Challenge", max_seconds=90):
             return
 
         now = time.monotonic()
+        elapsed = now - started
 
-        # 1) Find + click the target (respecting cooldown)
+        # 1) Escalate to the user before giving up.
+        if not revealed and elapsed >= reveal_after and window_ctrl is not None and window_ctrl.is_hidden:
+            revealed = True
+            try:
+                window_ctrl.reveal()
+            except Exception:
+                pass
+            report_status(
+                "challenge_manual",
+                f"{stage_label}: Verification is not clearing automatically — browser shown; complete it to continue...",
+            )
+
+        # 2) Find + click the target (respecting cooldown)
         if now - last_click_at >= click_cooldown:
             target, kind = find_topps_challenge_target(page)
             if target is not None:
@@ -538,13 +565,14 @@ def auto_solve_topps_challenge(page, stage_label="Challenge", max_seconds=90):
                     pass
                 last_click_at = now
 
-        # 2) Give Turnstile time to run its proof-of-work, then check again
+        # 3) Give Turnstile time to run its proof-of-work, then check again
         page.wait_for_timeout(900)
 
-        # 3) If still blocked after ~35s and we haven't reloaded, try one reload
+        # 4) If it still has not cleared after the escalation, try one reload.
         if (
             not reloaded
-            and (deadline - time.monotonic()) < (max_seconds - reload_after)
+            and (revealed or window_ctrl is None)
+            and (time.monotonic() - started) >= reload_after
             and is_topps_challenge_active(page)
         ):
             report_status("challenge_reload", f"{stage_label}: Reloading page to reset challenge...")
@@ -556,7 +584,7 @@ def auto_solve_topps_challenge(page, stage_label="Challenge", max_seconds=90):
             reloaded = True
             last_click_at = 0.0
 
-    raise RuntimeError(f"{stage_label}: Topps verification did not clear after {max_seconds}s of auto-clicking.")
+    raise RuntimeError(f"{stage_label}: Topps verification did not clear after {max_seconds}s.")
 
 
 def dismiss_maybe_later_popup(page, timeout_sec: float = 3.0) -> bool:
@@ -729,7 +757,11 @@ def fetch_from_imap(imap_config: dict | None, kind: str, since_ms: int) -> str |
         return None
     mail = None
     try:
-        mail = imaplib.IMAP4_SSL(imap_config.get("server") or "imap.mail.me.com", int(imap_config.get("port") or 993))
+        mail = imaplib.IMAP4_SSL(
+            imap_config.get("server") or "imap.mail.me.com",
+            int(imap_config.get("port") or 993),
+            timeout=20,
+        )
         mail.login(imap_config["email"], imap_config["password"])
         mail.select("INBOX")
         since_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
@@ -975,6 +1007,57 @@ def perform_post_signup_warmup(page):
         report_status("warmup_skipped", f"Warmup note ({type(exc).__name__}), Topps account already created.")
 
 
+DIAG_DIR = Path(
+    os.environ.get("TEMP") or os.environ.get("TMP") or os.path.expanduser("~"),
+    "habibi-diag",
+)
+
+PROXY_FAILURE_RE = re.compile(
+    r"net::err_(?:proxy|tunnel|connection_(?:reset|refused|closed|aborted))|proxy|"
+    r"soft block|access denied|too many (?:requests|attempts)",
+    re.IGNORECASE,
+)
+
+
+def capture_failure_artifacts(browser_context, label="topps"):
+    """Save a screenshot + page URL of whatever was on screen when a task failed."""
+    try:
+        pages = [p for p in browser_context.pages if not p.is_closed()]
+    except Exception:
+        return None
+    if not pages:
+        return None
+    page = pages[-1]
+    try:
+        DIAG_DIR.mkdir(parents=True, exist_ok=True)
+        path = DIAG_DIR / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
+        page.screenshot(path=str(path), full_page=False)
+        report_status("diag", f"{path} | {(page.url or '').split('?')[0]}")
+        return str(path)
+    except Exception:
+        return None
+
+
+def classify_failure(exc, stage="") -> str:
+    text = f"{type(exc).__name__}: {exc} [{stage}]"
+    lowered = text.lower()
+    if "browser window was closed" in lowered or "browser was closed" in lowered:
+        return "closed"
+    if re.search(r"already exists|already registered|already in use", lowered):
+        return "exists"
+    if "captcha" in lowered or "verification" in lowered and "did not clear" in lowered:
+        return "captcha"
+    if "sms" in lowered:
+        return "sms"
+    if "mfa" in lowered or "verification code" in lowered or ("code" in lowered and "otp" in lowered):
+        return "otp"
+    if PROXY_FAILURE_RE.search(text):
+        return "proxy"
+    if "timeout" in lowered or "timed out" in lowered:
+        return "timeout"
+    return "unknown"
+
+
 def run_topps_signup(config: dict):
     email = (config.get("email") or "").strip()
     password = config.get("password") or ""
@@ -1021,7 +1104,7 @@ def run_topps_signup(config: dict):
         report_status("landing", "Step 2/8: Navigating to https://www.topps.com/...")
         page.goto("https://www.topps.com/", wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(1500)  # give Turnstile iframe time to inject
-        auto_solve_topps_challenge(page, stage_label="Step 2/8 (Landing)")
+        auto_solve_topps_challenge(page, stage_label="Step 2/8 (Landing)", window_ctrl=window_ctrl)
         dismiss_topps_overlays(page)
         human_scroll(page, (1, 2))
 
@@ -1037,7 +1120,7 @@ def run_topps_signup(config: dict):
             page.goto("https://www.topps.com/customer/account/login?next=%2F", wait_until="domcontentloaded", timeout=35000)
         page.wait_for_load_state("domcontentloaded", timeout=30000)
         time.sleep(random.uniform(1.5, 2.5))
-        auto_solve_topps_challenge(page, stage_label="Step 3/8 (Sign In)")
+        auto_solve_topps_challenge(page, stage_label="Step 3/8 (Sign In)", window_ctrl=window_ctrl)
 
         # Step 4: Enter Email on id.fanatics.com
         report_status("email", f"Step 4/8: Entering email ({email})...")
@@ -1068,6 +1151,16 @@ def run_topps_signup(config: dict):
             if existing_pwd.count() > 0 and "/account/create" not in (page.url or "").lower():
                 already_exists = True
                 break
+            # Fanatics shows an inline "an account with this email already exists" error
+            # instead of the password field; without this the run waits, times out and the
+            # queue retries three times through three different proxies.
+            email_err = page.locator('[role="alert"], .mage-error, [data-test*="error" i], [aria-live="assertive"]').filter(visible=True)
+            if email_err.count() > 0:
+                err_text = " ".join((email_err.first.inner_text(timeout=800) or "").split())[:160]
+                if re.search(r"already\s+(?:exists|registered|in use)|account\s+already", err_text, re.I):
+                    report_status("existing_account", f"Fanatics ONE / Topps reports an existing account: {err_text}")
+                    already_exists = True
+                    break
             page.wait_for_timeout(400)
 
         if already_exists:
@@ -1246,7 +1339,11 @@ def run_topps_signup(config: dict):
                 extra_prefs=BROWSER_EXTRA_PREFS,
             ) as browser:
                 ctx = browser.new_context() if hasattr(browser, "new_context") else browser
-                execute_flow(ctx)
+                try:
+                    execute_flow(ctx)
+                except Exception:
+                    capture_failure_artifacts(ctx, "topps")
+                    raise
         finally:
             if window_ctrl is not None:
                 window_ctrl.stop()
@@ -1262,7 +1359,11 @@ def run_topps_signup(config: dict):
                     locale="en-US",
                     extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
                 )
-                execute_flow(context)
+                try:
+                    execute_flow(context)
+                except Exception:
+                    capture_failure_artifacts(context, "topps")
+                    raise
             finally:
                 browser.close()
     else:
@@ -1288,6 +1389,10 @@ def main():
     try:
         run_topps_signup(config)
     except Exception as exc:
+        print(
+            "RESULT: " + json.dumps({"ok": False, "code": classify_failure(exc), "message": f"{type(exc).__name__}: {exc}"}),
+            flush=True,
+        )
         report_status("failed", f"{type(exc).__name__}: {exc}")
         sys.exit(1)
 

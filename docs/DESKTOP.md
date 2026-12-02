@@ -60,7 +60,14 @@ The setting applies to managed Outlook sign-in and permission approval. Graph ma
 
 Synthetic coverage: `npm run test:desktop`, `node scripts/proxy-groups-smoke.mjs`, and the existing email smoke scripts. UI checks build into temporary output and use isolated profiles. The explicit maintenance command `node scripts/migrate-saved-proxy-groups.mjs --apply` runs the updated main-process startup against the real legacy profile with native safeStorage, rendering suppressed, provider requests blocked and Bridge startup suppressed. Close the installed app first to release its profile lock. It emits counts and preservation booleans only, then verifies another startup leaves the encrypted proxy file unchanged.
 
-## Orders and inbox scanning
+## Account creation failures and retries
+
+Every creation worker (Outlook, Target, Topps, Riot, Premium Bandai) reports a structured failure code on exit (`RESULT: {"code": ...}`). The creation queues use that code instead of rotating the proxy on every failure: `captcha`, `otp`, `sms` and `timeout` retry on the **same** proxy, `proxy` rotates as before, and `exists` / `closed` stop the retry loop. Retry delays scale with the attempt (about 15s, 30s and 45s for CAPTCHA, 8s steps for OTP/SMS, otherwise the previous 3s).
+
+Press-and-hold challenges (Microsoft and Target PerimeterX) are attempted automatically with a 12–20 second hold that samples the challenge state and releases as soon as it clears. Two failed attempts reveal the parked browser instead of failing the task, so a solvable challenge never costs a proxy rotation. Detection ignores solved-but-hidden challenge frames, which previously made a passed challenge look like a block. Cloudflare Turnstile (Topps), hCaptcha (Riot) and any interactive reCAPTCHA (Premium Bandai) also reveal the browser after a short grace period. The invisible reCAPTCHA badge alone is never treated as a challenge.
+
+Outlook creation no longer reports an account as created unless Microsoft accepted the verification code and the mailbox opened; a rejected code triggers one fresh code request and re-entry. Each failed run writes a screenshot plus page URL to `%TEMP%\habibi-diag` and logs the path in the task log. A watchdog closes a task that stops reporting progress for eight minutes or runs longer than 25 minutes, and reports it as a retryable timeout so one stuck browser cannot block the queue.
+
 
 **Orders → Scan settings** selects connected inboxes and an initial 7/30/90/365-day window. Nothing scans until configured. **Save and scan** reads the selected Inbox folders; optional automatic checks run every five minutes while the app is open and resume on startup. **Scan now** continues saved history pages; **Stop scan** cancels the current run. Rescan chosen history keeps existing orders and assignments. No sign-in browser is opened by scanning, and no mail is sent, moved, or marked read.
 

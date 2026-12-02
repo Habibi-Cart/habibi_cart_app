@@ -398,42 +398,129 @@
 .email-creator-workspace .email-tabs button { min-height: 31px; padding: 5px 8px; font-size: 12px; }
 .email-creator-workspace .email-header .email-primary { min-height: 30px; padding: 5px 9px; font-size: 12px; }
 .account-creation-workspace { display: flex; flex: 1; min-width: 0; min-height: 295px; flex-direction: column; gap: 10px; }
-.account-retailer-strip { flex: none; min-height: 0; }
-.account-retailer-strip > .email-panel-heading { padding: 8px 10px 4px; border-bottom: 0; }
-.account-retailer-strip > .email-panel-heading h2 { font-size: 14px; }
-.account-retailer-strip > .email-panel-heading p { margin-top: 1px; font-size: 11px; }
+.account-retailer-strip {
+  flex: none;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 10px;
+}
+.account-retailer-strip > .email-panel-heading {
+  padding: 0;
+  border-bottom: 0;
+  flex: none;
+}
+.account-retailer-strip > .email-panel-heading h2 { font-size: 14px; line-height: 1.2; }
+.account-retailer-strip > .email-panel-heading p { margin-top: 2px; font-size: 11px; }
 .account-retailer-list {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(145px, 180px);
-  justify-content: start;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-  padding: 0 9px 9px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
   overflow-x: auto;
   overscroll-behavior-inline: contain;
+  min-width: 0;
 }
-.account-retailer-item { min-width: 0; }
+.account-retailer-item { flex: none; }
 .account-retailer-button {
-  display: grid;
-  grid-template-columns: 26px minmax(0, 1fr) auto;
+  position: relative;
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 7px;
-  width: 100%;
-  min-height: 44px;
-  padding: 6px 8px;
+  justify-content: center;
+  gap: 4px;
+  min-width: 76px;
+  min-height: 52px;
+  padding: 6px 10px;
   border: 1px solid var(--email-line);
-  border-radius: 8px;
+  border-radius: 9px;
   background: var(--email-raised);
-  text-align: left;
+  text-align: center;
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
 }
-.account-retailer-button > .email-avatar { width: 24px; height: 24px; border-radius: 7px; }
-.account-retailer-button > span:nth-child(2) { display: grid; min-width: 0; gap: 1px; }
-.account-retailer-button > span:nth-child(2) > span { display: contents; }
-.account-retailer-button .email-muted:not(.email-badge) { display: none; }
-.account-retailer-count { font-size: 11px; color: var(--email-muted); }
+.account-retailer-button:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--email-accent) 45%, var(--email-line));
+  background: color-mix(in srgb, var(--email-selected) 65%, var(--email-raised));
+}
+.account-retailer-icon { display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
+.account-retailer-label { font-size: 11px; font-weight: 600; line-height: 1.1; white-space: nowrap; color: var(--email-ink); }
+.account-retailer-count {
+  position: absolute;
+  top: 3px;
+  right: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--email-muted);
+}
 .account-retailer-button[aria-current="true"] {
-  border-color: color-mix(in srgb, var(--email-accent) 42%, var(--email-line));
+  border-color: var(--email-accent);
   background: var(--email-selected);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--email-accent) 30%, transparent);
+}
+.account-retailer-button[aria-current="true"] .account-retailer-label,
+.account-retailer-button[aria-current="true"] .account-retailer-count {
+  color: var(--email-accent);
+}
+@container (max-width: 680px) {
+  .account-retailer-strip { flex-wrap: wrap; }
+  .account-retailer-list { justify-content: flex-start; width: 100%; }
+}
+.assign-retailer-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+  gap: 8px;
+  margin-top: 6px;
+}
+.assign-retailer-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 9px 6px;
+  border: 1px solid var(--email-line);
+  border-radius: 10px;
+  background: var(--email-raised);
+  color: var(--email-ink);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+.assign-retailer-card:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--email-accent) 45%, var(--email-line));
+}
+.assign-retailer-card[aria-pressed="true"] {
+  border-color: var(--email-accent);
+  background: var(--email-selected);
+  color: var(--email-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--email-accent) 35%, transparent);
+}
+.account-queue-toolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--email-line);
+}
+.account-queue-toolbar[data-selecting="true"] {
+  background: color-mix(in srgb, var(--email-accent) 9%, var(--email-panel));
+  border-bottom-color: color-mix(in srgb, var(--email-accent) 28%, var(--email-line));
+}
+.email-task-row-running {
+  background: color-mix(in srgb, var(--email-accent) 10%, var(--email-panel)) !important;
+  box-shadow: inset 3px 0 0 var(--email-accent);
 }
 .account-creation-layout { grid-template-columns: clamp(225px, 32%, 325px) minmax(0, 1fr); min-height: 0; }
 .account-group-panel > .email-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-block: 8px; }
@@ -453,7 +540,6 @@
 .account-group-list .email-creation-count span { display: block; }
 .account-queue-panel { min-width: 0; }
 .account-queue-panel > .email-panel-heading { padding-block: 8px; }
-.account-queue-toolbar { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 9px; border-bottom: 1px solid var(--email-line); }
 .account-status-tabs { display: flex; align-items: center; gap: 3px; min-width: 0; }
 .account-status-tabs button { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 4px 7px; border-radius: 7px; color: var(--email-muted); font-size: 11px; white-space: nowrap; }
 .account-status-tabs button span { font-variant-numeric: tabular-nums; }

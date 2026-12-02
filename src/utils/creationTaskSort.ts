@@ -226,3 +226,59 @@ export function pickNextRotatedProxy(pool: readonly string[], tried: readonly st
 export function isTerminalTaskFailure(reason: string): boolean {
   return /already exists|already registered|browser window was closed|stopped by user|requires both email and password/i.test(reason || '');
 }
+
+/**
+ * Failure codes emitted by the Python signup workers (`RESULT: {"code":"..."}`).
+ * They let the queue pick a sane retry strategy instead of rotating the proxy every time.
+ */
+export type SignupFailureCode = 'captcha' | 'proxy' | 'otp' | 'sms' | 'exists' | 'closed' | 'timeout' | 'unknown';
+
+const TERMINAL_FAILURE_CODES = new Set<SignupFailureCode>(['exists', 'closed']);
+
+export function normalizeSignupFailureCode(code?: string | null): SignupFailureCode {
+  const value = String(code || '').trim().toLowerCase();
+  switch (value) {
+    case 'captcha':
+    case 'proxy':
+    case 'otp':
+    case 'sms':
+    case 'exists':
+    case 'closed':
+    case 'timeout':
+      return value;
+    default:
+      return 'unknown';
+  }
+}
+
+/**
+ * A CAPTCHA, OTP or SMS failure is not caused by the proxy. Rotating the proxy for those
+ * only burns fresh IPs, so we retry on the same connection and reserve rotation for
+ * proxy/soft-block failures (and for unknown failures, which behave like before).
+ */
+export function shouldRotateProxyForFailure(code?: string | null): boolean {
+  const normalized = normalizeSignupFailureCode(code);
+  return normalized === 'proxy' || normalized === 'unknown';
+}
+
+export function isTerminalFailureCode(code?: string | null): boolean {
+  return TERMINAL_FAILURE_CODES.has(normalizeSignupFailureCode(code));
+}
+
+/** Retry delay per failure code; blocked/captcha runs need a real pause before retrying. */
+export function retryCooldownForFailure(
+  code: string | null | undefined,
+  attempt: number,
+  fallbackMs = 3000
+): number {
+  const normalized = normalizeSignupFailureCode(code);
+  const baseMs =
+    normalized === 'captcha'
+      ? 15000
+      : normalized === 'otp' || normalized === 'sms'
+        ? 8000
+        : normalized === 'timeout'
+          ? 6000
+          : fallbackMs;
+  return baseMs * Math.max(1, Math.min(3, attempt || 1));
+}

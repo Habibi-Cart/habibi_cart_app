@@ -1,7 +1,7 @@
 import type { TaskBirthdate } from './batchProfileGenerator';
 import type { SmsProviderId } from '../types/desktop';
 
-export type RetailerId = 'target' | 'topps' | 'riot' | 'pbandai';
+export type RetailerId = 'target' | 'topps' | 'riot' | 'pbandai' | 'pokemoncenter';
 
 export interface RetailerDefinition {
   id: RetailerId;
@@ -14,7 +14,8 @@ export const RETAILERS: readonly RetailerDefinition[] = [
   { id: 'target', name: 'Target', enabled: true, description: 'Target.com account + Target Circle' },
   { id: 'topps', name: 'Topps', enabled: true, description: 'Topps.com (Fanatics ONE) + Email Verify' },
   { id: 'riot', name: 'Riot Games', enabled: true, description: 'Riot Merch + Email OTP' },
-  { id: 'pbandai', name: 'Premium Bandai', enabled: true, description: 'P-Bandai US + Email & SMS OTP' }
+  { id: 'pbandai', name: 'Premium Bandai', enabled: true, description: 'P-Bandai US + Email & SMS OTP' },
+  { id: 'pokemoncenter', name: 'Pokémon Center', enabled: true, description: 'PokemonCenter.com Email Updates' }
 ] as const;
 
 export type AccountTaskStatus = 'pending' | 'completed' | 'failed';
@@ -99,7 +100,8 @@ export function readAccountCreationQueue(): AccountCreationQueueState {
           createPlaceholderAccountGroup('target'),
           createPlaceholderAccountGroup('topps'),
           createPlaceholderAccountGroup('riot'),
-          createPlaceholderAccountGroup('pbandai')
+          createPlaceholderAccountGroup('pbandai'),
+          createPlaceholderAccountGroup('pokemoncenter')
         ],
         error: ''
       };
@@ -113,6 +115,9 @@ export function readAccountCreationQueue(): AccountCreationQueueState {
     }
     if (!groups.some(g => g.retailer === 'pbandai')) {
       groups.push(createPlaceholderAccountGroup('pbandai'));
+    }
+    if (!groups.some(g => g.retailer === 'pokemoncenter')) {
+      groups.push(createPlaceholderAccountGroup('pokemoncenter'));
     }
     return { groups, error: '' };
   } catch {

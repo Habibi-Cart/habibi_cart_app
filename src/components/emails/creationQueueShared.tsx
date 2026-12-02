@@ -1,12 +1,61 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, ShoppingBag } from 'lucide-react';
 import { EmailDialog } from './EmailAccountEditor';
 import { useProfileStore } from '../../store/useProfileStore';
 import { emailLists, listAccounts, uniqueAccounts } from '../../utils/savedLibrary';
 import { formatAccount } from '../../utils/quickGeneration';
 import { formatProxyLine } from '../../utils/batchProfileGenerator';
 import { pickNextRotatedProxy } from '../../utils/creationTaskSort';
+import type { RetailerId } from '../../utils/accountCreationStorage';
 import type { ProxySettings } from '../../types/desktop';
+
+export function RetailerBrandIcon({ retailer, size = 22 }: { retailer: RetailerId | string; size?: number }) {
+  if (retailer === 'target') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="9.25" stroke="#dc2626" strokeWidth="3" />
+        <circle cx="12" cy="12" r="3.75" fill="#dc2626" />
+      </svg>
+    );
+  }
+  if (retailer === 'topps') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2.5" y="4" width="19" height="16" rx="4" fill="#2563eb" />
+        <path d="M7.5 9h9M12 9v7" stroke="#ffffff" strokeWidth="2.4" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (retailer === 'riot') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" fill="#e11d48" />
+        <path d="M7.5 14.2 9.7 8l2.1 4.2L14 9.2l2.5 5h-9Zm1.3 2.8h6.4" stroke="#ffffff" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+  if (retailer === 'pbandai') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" fill="#d97706" />
+        <path d="M9 16.2V7.8h4a2.6 2.6 0 0 1 0 5.2H9" stroke="#ffffff" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+  if (retailer === 'pokemoncenter') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M3 12a9 9 0 0 1 18 0H3Z" fill="#ef4444" />
+        <path d="M21 12a9 9 0 0 1-18 0h18Z" fill="#ffffff" />
+        <circle cx="12" cy="12" r="9" stroke="#1e293b" strokeWidth="1.8" />
+        <line x1="3" y1="12" x2="21" y2="12" stroke="#1e293b" strokeWidth="1.8" />
+        <circle cx="12" cy="12" r="3.1" fill="#ffffff" stroke="#1e293b" strokeWidth="1.8" />
+        <circle cx="12" cy="12" r="1.2" fill="#1e293b" />
+      </svg>
+    );
+  }
+  return <ShoppingBag size={Math.max(14, size - 4)} aria-hidden="true" />;
+}
 
 export const staggerStorageKey = 'habibi-email-creation-stagger-sec';
 export const hideBrowserStorageKey = 'habibi-email-creation-hide-browser';
@@ -93,28 +142,31 @@ export function redactProxyForLogs(proxy?: string): string {
   return proxy.trim();
 }
 
-export async function resolveRotatedProxy(
+export function resolveTaskProxyGroupId(
   task: { proxy?: string; proxyGroupId?: string },
-  tried: string[],
   currentProxies?: ProxySettings
-): Promise<{
-  nextProxy?: string;
-  resolvedGroupId?: string;
-  rotated: boolean;
-}> {
-  let groupId = task.proxyGroupId;
+): string | undefined {
+  const hasActiveGroup = Boolean(
+    task.proxyGroupId && currentProxies?.groups?.some(g => g.id === task.proxyGroupId && g.count > 0)
+  );
+  if (hasActiveGroup) return task.proxyGroupId;
 
-  if (!groupId && task.proxy && currentProxies?.proxies?.length) {
+  if (task.proxy && currentProxies?.proxies?.length) {
     const cleanTaskProxy = task.proxy.trim().replace(/^[a-z0-9]+:\/\//i, '').toLowerCase();
     const matched = currentProxies.proxies.find(p => {
       const cleanServer = p.server.replace(/^[a-z0-9]+:\/\//i, '').toLowerCase();
       return cleanTaskProxy === cleanServer || cleanTaskProxy.startsWith(`${cleanServer}:`);
     });
-    if (matched?.groupId) {
-      groupId = matched.groupId;
-    }
+    if (matched?.groupId) return matched.groupId;
   }
 
+  return task.proxyGroupId || undefined;
+}
+
+export async function loadProxyPoolForGroup(
+  groupId: string | undefined,
+  currentProxies?: ProxySettings
+): Promise<string[]> {
   let pool: string[] = [];
   if (window.desktopApp?.outlook?.getGroupProxyLines) {
     try {
@@ -126,12 +178,46 @@ export async function resolveRotatedProxy(
       // fallback below
     }
   }
-
   if (pool.length === 0 && currentProxies?.proxies?.length) {
     const filtered = groupId
       ? currentProxies.proxies.filter(p => p.groupId === groupId)
       : currentProxies.proxies;
     pool = filtered.map(formatProxyLine).filter(Boolean);
+  }
+  return pool;
+}
+
+export async function resolveRotatedProxy(
+  task: { proxy?: string; proxyGroupId?: string },
+  tried: string[],
+  currentProxies?: ProxySettings
+): Promise<{
+  nextProxy?: string;
+  resolvedGroupId?: string;
+  rotated: boolean;
+}> {
+  let groupId = resolveTaskProxyGroupId(task, currentProxies);
+  let pool = groupId ? await loadProxyPoolForGroup(groupId, currentProxies) : [];
+
+  // If the stored groupId was deleted/empty or only contained 1 entry, try re-matching the proxy across all current groups
+  if (pool.length <= 1 && task.proxy && currentProxies?.proxies?.length) {
+    const cleanTaskProxy = task.proxy.trim().replace(/^[a-z0-9]+:\/\//i, '').toLowerCase();
+    const matched = currentProxies.proxies.find(p => {
+      const cleanServer = p.server.replace(/^[a-z0-9]+:\/\//i, '').toLowerCase();
+      return cleanTaskProxy === cleanServer || cleanTaskProxy.startsWith(`${cleanServer}:`);
+    });
+    if (matched?.groupId && matched.groupId !== groupId) {
+      const rematchedPool = await loadProxyPoolForGroup(matched.groupId, currentProxies);
+      if (rematchedPool.length > pool.length) {
+        groupId = matched.groupId;
+        pool = rematchedPool;
+      }
+    }
+  }
+
+  // If no specific group could be resolved at all (legacy custom proxy without groupId), fall back to all saved proxies
+  if (pool.length === 0 && !groupId) {
+    pool = await loadProxyPoolForGroup(undefined, currentProxies);
   }
 
   if (pool.length === 0) {
@@ -142,6 +228,54 @@ export async function resolveRotatedProxy(
 
   const rotated = Boolean(nextProxy && (!task.proxy || nextProxy.trim() !== task.proxy.trim()));
   return { nextProxy, resolvedGroupId: groupId, rotated };
+}
+
+export async function assignProxyGroupToTasks<T extends { id: string; proxy?: string; proxyGroupId?: string }>(
+  tasks: readonly T[],
+  selectedIds: ReadonlySet<string>,
+  proxyGroupId: string,
+  currentProxies?: ProxySettings
+): Promise<{ tasks: T[]; assignedCount: number; poolSize: number }> {
+  if (!proxyGroupId) {
+    let assignedCount = 0;
+    const next = tasks.map(t => {
+      if (!selectedIds.has(t.id)) return t;
+      assignedCount++;
+      return { ...t, proxy: undefined, proxyGroupId: undefined };
+    });
+    return { tasks: next, assignedCount, poolSize: 0 };
+  }
+
+  const pool = await loadProxyPoolForGroup(proxyGroupId, currentProxies);
+  let assignedCount = 0;
+  const next = tasks.map(t => {
+    if (!selectedIds.has(t.id)) return t;
+    const picked = pool.length > 0 ? pool[assignedCount % pool.length] : t.proxy;
+    assignedCount++;
+    return { ...t, proxyGroupId, proxy: picked };
+  });
+  return { tasks: next, assignedCount, poolSize: pool.length };
+}
+
+export function resolvePreservedProxyFields(
+  src: { proxy?: string; proxyGroupId?: string },
+  currentProxies?: ProxySettings,
+  index = 0
+): { proxy?: string; proxyGroupId?: string } {
+  const resolvedGroupId = resolveTaskProxyGroupId(src, currentProxies);
+  if (src.proxy) {
+    return { proxy: src.proxy, proxyGroupId: resolvedGroupId };
+  }
+  if (resolvedGroupId && currentProxies?.proxies?.length) {
+    const groupPool = currentProxies.proxies
+      .filter(p => p.groupId === resolvedGroupId)
+      .map(formatProxyLine)
+      .filter(Boolean);
+    if (groupPool.length > 0) {
+      return { proxy: groupPool[index % groupPool.length], proxyGroupId: resolvedGroupId };
+    }
+  }
+  return { proxy: src.proxy, proxyGroupId: resolvedGroupId };
 }
 
 export function formatLogTimestamp(iso: string): string {

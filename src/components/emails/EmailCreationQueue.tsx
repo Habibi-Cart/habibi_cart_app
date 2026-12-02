@@ -27,15 +27,21 @@ import {
 } from '../../utils/batchProfileGenerator';
 import {
   CREATION_TASK_SORT_OPTIONS,
-  applyBulkStatusWithCompletionOrder,
   applyTaskUpdateWithCompletionOrder,
+  isTerminalFailureCode,
   isTerminalTaskFailure,
-  pickNextRotatedProxy,
   readInitialCreationTaskSort,
+  retryCooldownForFailure,
   saveCreationTaskSort,
+  shouldRotateProxyForFailure,
   sortCreationTasks,
   type CreationTaskSortMode
 } from '../../utils/creationTaskSort';
+import {
+  RetailerBrandIcon,
+  assignProxyGroupToTasks,
+  resolveRotatedProxy as resolveSharedRotatedProxy
+} from './creationQueueShared';
 
 const storageKey = 'habibi-email-creation-v1';
 const sortStorageKey = 'habibi-email-creation-sort';
@@ -1512,25 +1518,26 @@ function AssignToAccountDialog({
   }
 
   return (
-    <EmailDialog title="Assign Email to Account Creation" onClose={onClose}>
+    <EmailDialog title="Add to Create Accounts" onClose={onClose}>
       <div className="space-y-3">
         <p className="email-muted text-xs">
-          Assign <strong>{selectedTasks.length}</strong> {selectedTasks.length === 1 ? 'email' : 'emails'} to a retailer account creation group (carrying over password, name, birthday, and proxy group).
+          Add <strong>{selectedTasks.length}</strong> {selectedTasks.length === 1 ? 'email' : 'emails'} to a retailer account creation group (carrying over password, name, birthday, and existing proxies).
         </p>
 
         <div className="email-form-field">
           <span>Retailer</span>
-          <div className="flex flex-wrap gap-2 mt-1">
+          <div className="assign-retailer-grid" role="group" aria-label="Select retailer">
             {RETAILERS.map(r => (
               <button
                 key={r.id}
                 type="button"
                 disabled={!r.enabled}
-                className="email-control text-xs"
+                className="assign-retailer-card"
                 aria-pressed={retailer === r.id}
                 onClick={() => r.enabled && selectRetailer(r.id)}
                 style={r.enabled ? undefined : { opacity: 0.5 }}
               >
+                <RetailerBrandIcon retailer={r.id} size={20} />
                 <span>{r.name}</span>
                 {!r.enabled && <span className="email-muted text-[10px]">(Soon)</span>}
               </button>
@@ -1822,7 +1829,8 @@ export function EmailCreationQueue({
   const status = selectedStatus === 'all'
     ? { value: 'all' as const, label: 'All', tone: 'neutral' as const }
     : statuses.find(item => item.value === selectedStatus)!;
-  const tasks = sortCreationTasks(
+  const activePinnedId = runningTaskId || retryingTaskId;
+  const sortedFilteredTasks = sortCreationTasks(
     (group?.tasks.filter(task => selectedStatus === 'all' || task.status === selectedStatus) ?? []).filter(task => {
       const query = taskSearch.trim().toLowerCase();
       if (!query) return true;
@@ -1830,6 +1838,12 @@ export function EmailCreationQueue({
     }),
     sortMode
   );
+  const tasks = activePinnedId
+    ? [
+        ...sortedFilteredTasks.filter(t => t.id === activePinnedId),
+        ...sortedFilteredTasks.filter(t => t.id !== activePinnedId)
+      ]
+    : sortedFilteredTasks;
   const allTasks = queue.groups.flatMap(g => g.tasks);
   const runningTask = runningTaskId ? allTasks.find(t => t.id === runningTaskId) ?? null : null;
   const nextQueuedTask = nextQueuedTaskId ? allTasks.find(t => t.id === nextQueuedTaskId) ?? null : null;
@@ -1931,47 +1945,44 @@ export function EmailCreationQueue({
     resolvedGroupId?: string;
     rotated: boolean;
   }> {
-    let groupId = task.proxyGroupId;
-    const currentProxies = proxiesRef.current;
+    return resolveSharedRotatedProxy(task, tried, proxiesRef.current);
+  }
 
-    if (!groupId && task.proxy && currentProxies?.proxies?.length) {
-      const cleanTaskProxy = task.proxy.trim().replace(/^[a-z0-9]+:\/\//i, '').toLowerCase();
-      const matched = currentProxies.proxies.find(p => {
-        const cleanServer = p.server.replace(/^[a-z0-9]+:\/\//i, '').toLowerCase();
-        return cleanTaskProxy === cleanServer || cleanTaskProxy.startsWith(`${cleanServer}:`);
-      });
-      if (matched?.groupId) {
-        groupId = matched.groupId;
-      }
+  async function handleRotateTaskProxy(task: Task) {
+    const tried = task.proxy ? [task.proxy] : [];
+    const { nextProxy, resolvedGroupId, rotated } = await resolveSharedRotatedProxy(task, tried, proxiesRef.current);
+    if (!rotated || !nextProxy) {
+      showToast('No other proxy available in this proxy group to rotate to.');
+      return;
     }
+    updateTaskInQueue(task.id, t => ({
+      ...t,
+      proxy: nextProxy,
+      ...(resolvedGroupId ? { proxyGroupId: resolvedGroupId } : {})
+    }));
+    showToast(`Rotated proxy to ${redactProxyForLogs(nextProxy)}.`);
+  }
 
-    let pool: string[] = [];
-    if (window.desktopApp?.outlook?.getGroupProxyLines) {
-      try {
-        const res = await window.desktopApp.outlook.getGroupProxyLines(groupId);
-        if (res && !res.error && Array.isArray(res.value)) {
-          pool = res.value.filter(Boolean);
-        }
-      } catch {
-        // fallback below
-      }
+  async function handleBulkProxyGroup(proxyGroupId: string) {
+    if (!group || !selectedTaskIds.size) return;
+    const { tasks: nextTasks, assignedCount, poolSize } = await assignProxyGroupToTasks(
+      group.tasks,
+      selectedTaskIds,
+      proxyGroupId,
+      proxiesRef.current
+    );
+    if (!assignedCount) return;
+    if (proxyGroupId && poolSize === 0) {
+      showToast('That proxy group has no saved proxies.');
+      return;
     }
-
-    if (pool.length === 0 && currentProxies?.proxies?.length) {
-      const filtered = groupId
-        ? currentProxies.proxies.filter(p => p.groupId === groupId)
-        : currentProxies.proxies;
-      pool = filtered.map(formatProxyLine).filter(Boolean);
+    if (save(queue.groups.map(item => (item.id === group.id ? { ...item, tasks: nextTasks } : item)))) {
+      const label = proxyGroupId
+        ? proxiesRef.current?.groups?.find(g => g.id === proxyGroupId)?.name || 'selected proxy group'
+        : 'Direct (no proxy)';
+      showToast(`Updated proxy group for ${assignedCount} ${assignedCount === 1 ? 'task' : 'tasks'} to ${label}.`);
+      setSelectedTaskIds(new Set());
     }
-
-    if (pool.length === 0) {
-      return { nextProxy: task.proxy, resolvedGroupId: groupId, rotated: false };
-    }
-
-    const nextProxy = pickNextRotatedProxy(pool, tried, task.proxy);
-
-    const rotated = Boolean(nextProxy && (!task.proxy || nextProxy.trim() !== task.proxy.trim()));
-    return { nextProxy, resolvedGroupId: groupId, rotated };
   }
 
   async function launchSingleTask(targetTask: Task, options?: { isRetry?: boolean; attempt?: number }) {
@@ -2155,7 +2166,7 @@ export function EmailCreationQueue({
     void launchSingleTask(firstTask);
   }
 
-  async function handleTaskFailureOrRetry(taskId: string, reason: string) {
+  async function handleTaskFailureOrRetry(taskId: string, reason: string, failureCode?: string) {
     if (stopRequestedRef.current) {
       if (runningTaskIdRef.current === taskId) {
         runningTaskIdRef.current = '';
@@ -2166,16 +2177,22 @@ export function EmailCreationQueue({
 
     const currentAttempt = attemptCountRef.current[taskId] ?? 1;
     const task = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === taskId);
-    const terminal = isTerminalTaskFailure(reason);
+    const terminal = isTerminalTaskFailure(reason) || isTerminalFailureCode(failureCode);
 
     if (task && !terminal && currentAttempt < maxTaskAttempts) {
       const nextAttempt = currentAttempt + 1;
       attemptCountRef.current[taskId] = nextAttempt;
       retryingTaskIdRef.current = taskId;
       setRetryingTaskId(taskId);
+      const cooldownMs = retryCooldownForFailure(failureCode, currentAttempt, retryCooldownMs);
+      // CAPTCHA / OTP / SMS failures are not network problems, so keep the same proxy
+      // instead of burning another exit IP on a captcha that was already solvable.
+      const rotateProxy = shouldRotateProxyForFailure(failureCode);
 
       const tried = triedProxiesRef.current[taskId] ?? (task.proxy ? [task.proxy] : []);
-      const { nextProxy, resolvedGroupId, rotated } = await resolveRotatedProxy(task, tried);
+      const { nextProxy, resolvedGroupId, rotated } = rotateProxy
+        ? await resolveRotatedProxy(task, tried)
+        : { nextProxy: undefined as string | undefined, resolvedGroupId: '', rotated: false };
 
       if (stopRequestedRef.current) {
         clearRetryTimer();
@@ -2200,20 +2217,24 @@ export function EmailCreationQueue({
         ...(resolvedGroupId && !t.proxyGroupId && { proxyGroupId: resolvedGroupId })
       }));
 
-      const proxyNote = rotated
-        ? ` & rotated proxy (${redactProxyForLogs(nextProxy)})`
-        : nextProxy
-          ? ' & reconnecting proxy'
-          : '';
+      const proxyNote = !rotateProxy
+        ? ' & kept the same proxy'
+        : rotated
+          ? ` & rotated proxy (${redactProxyForLogs(nextProxy)})`
+          : nextProxy
+            ? ' & reconnecting proxy'
+            : '';
       const retryEntry: TaskLogEntry = {
         timestamp: new Date().toISOString(),
         stage: 'retry',
-        message: `Attempt ${currentAttempt}/${maxTaskAttempts} failed (${reason || 'Error'}). Closed browser${proxyNote}. Retrying in ${retryCooldownMs / 1000}s (Attempt ${nextAttempt}/${maxTaskAttempts})...`
+        message: `Attempt ${currentAttempt}/${maxTaskAttempts} failed (${reason || 'Error'}). Closed browser${proxyNote}. Retrying in ${Math.round(cooldownMs / 1000)}s (Attempt ${nextAttempt}/${maxTaskAttempts})...`
       };
       appendTaskLog(taskId, retryEntry);
       setTaskStatusMessages(prev => ({
         ...prev,
-        [taskId]: `Attempt ${currentAttempt}/${maxTaskAttempts} failed — rotating proxy & retrying (${nextAttempt}/${maxTaskAttempts})...`
+        [taskId]: rotateProxy
+          ? `Attempt ${currentAttempt}/${maxTaskAttempts} failed — rotating proxy & retrying (${nextAttempt}/${maxTaskAttempts})...`
+          : `Attempt ${currentAttempt}/${maxTaskAttempts} failed — retrying on the same proxy (${nextAttempt}/${maxTaskAttempts})...`
       }));
 
       retryTimeoutRef.current = setTimeout(() => {
@@ -2228,7 +2249,7 @@ export function EmailCreationQueue({
         const latestTask = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === taskId) ?? updatedTask;
         runningTaskIdRef.current = '';
         void launchSingleTask(latestTask, { isRetry: true, attempt: nextAttempt });
-      }, retryCooldownMs);
+      }, cooldownMs);
       return;
     }
 
@@ -2355,7 +2376,7 @@ export function EmailCreationQueue({
           scheduleNextInQueueRef.current();
         }
       } else if (progress.status === 'failed') {
-        void handleTaskFailureOrRetryRef.current(progress.taskId, progress.message);
+        void handleTaskFailureOrRetryRef.current(progress.taskId, progress.message, progress.code);
       } else if (progress.status === 'stopped' || progress.stage === 'stopped') {
         delete attemptCountRef.current[progress.taskId];
         delete triedProxiesRef.current[progress.taskId];
@@ -2418,18 +2439,6 @@ export function EmailCreationQueue({
     } else {
       setSelectedTaskIds(new Set(tasks.map(t => t.id)));
     }
-  }
-
-  function bulkChangeStatus(nextStatus: TaskStatus) {
-    if (!group || !selectedTaskIds.size) return;
-    const now = Date.now();
-    save(queue.groups.map(item => item.id === group.id
-      ? {
-          ...item,
-          tasks: applyBulkStatusWithCompletionOrder(item.tasks, selectedTaskIds, nextStatus, now)
-        }
-      : item));
-    setSelectedTaskIds(new Set());
   }
 
   function bulkDeleteTasks() {
@@ -2824,61 +2833,210 @@ export function EmailCreationQueue({
             </div>
           </div>
           {group && (
-            <div className="account-queue-toolbar">
-              <div className="account-status-tabs" role="tablist" aria-label="Filter email tasks by status">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={selectedStatus === 'all'}
-                  onClick={() => { setSelectedStatus('all'); setSelectedTaskIds(new Set()); }}
-                >
-                  All<span>{group.tasks.length.toLocaleString()}</span>
-                </button>
-                {(['pending', 'completed', 'failed', 'test'] as TaskStatus[]).map(value => {
-                  const entry = statuses.find(item => item.value === value);
-                  if (!entry) return null;
-                  const count = group.tasks.filter(task => task.status === entry.value).length;
-                  if (entry.value === 'test' && !count) return null;
+            <div className="account-queue-toolbar" data-selecting={selectedTaskIds.size > 0 ? 'true' : undefined}>
+              {selectedTaskIds.size > 0 ? (
+                (() => {
+                  const chosen = tasks.filter(t => selectedTaskIds.has(t.id));
+                  const unconnectedCompleted = chosen.filter(t => {
+                    if (t.status !== 'completed') return false;
+                    const acc = accounts?.find(a => a.email.trim().toLowerCase() === t.email.trim().toLowerCase());
+                    return !acc?.connected;
+                  });
+                  const runnableChosen = chosen.filter(t => t.status !== 'completed');
+                  const withPasswords = chosen.filter(t => Boolean(t.password?.trim()));
                   return (
+                    <>
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="font-semibold text-violet-900 dark:text-violet-200 whitespace-nowrap">
+                          {chosen.length} selected
+                        </span>
+                        <button
+                          type="button"
+                          className="text-violet-600 dark:text-violet-400 hover:underline cursor-pointer whitespace-nowrap"
+                          onClick={() => setSelectedTaskIds(new Set())}
+                        >
+                          Clear
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {runnableChosen.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={!hasConnectedEmail}
+                            title={hasConnectedEmail ? undefined : 'Connect an email account first'}
+                            className="email-control email-primary email-control-sm text-xs py-1 px-2.5 flex items-center gap-1"
+                            onClick={() => {
+                              startBatchQueue(runnableChosen);
+                              setSelectedTaskIds(new Set());
+                            }}
+                          >
+                            <Play size={12} aria-hidden="true" />
+                            <span>Run ({runnableChosen.length})</span>
+                          </button>
+                        )}
+                        {onConnectTasks && unconnectedCompleted.length > 0 && (
+                          <button
+                            type="button"
+                            className="email-control email-primary email-control-sm text-xs py-1 px-2.5 flex items-center gap-1"
+                            onClick={() => {
+                              void onConnectTasks(unconnectedCompleted);
+                              setSelectedTaskIds(new Set());
+                            }}
+                          >
+                            <Plus size={13} aria-hidden="true" />
+                            <span>Connect Inboxes ({unconnectedCompleted.length})</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1"
+                          aria-haspopup="menu"
+                          onClick={event => {
+                            if (!chosen.length) return;
+                            menu.open(event, [
+                              {
+                                label: `Copy Email (${chosen.length})`,
+                                onSelect: async () => {
+                                  await navigator.clipboard?.writeText(chosen.map(t => t.email).join('\n'));
+                                  showToast(`Copied ${chosen.length} ${chosen.length === 1 ? 'email' : 'emails'} to clipboard.`);
+                                }
+                              },
+                              {
+                                label: `Copy Password (${withPasswords.length})`,
+                                disabled: withPasswords.length === 0,
+                                onSelect: async () => {
+                                  await navigator.clipboard?.writeText(withPasswords.map(t => t.password!).join('\n'));
+                                  showToast(`Copied ${withPasswords.length} ${withPasswords.length === 1 ? 'password' : 'passwords'} to clipboard.`);
+                                }
+                              },
+                              {
+                                label: `Copy Email:Password (${chosen.length})`,
+                                onSelect: async () => {
+                                  await navigator.clipboard?.writeText(
+                                    chosen.map(t => (t.password ? `${t.email}:${t.password}` : t.email)).join('\n')
+                                  );
+                                  showToast(`Copied ${chosen.length} email:password ${chosen.length === 1 ? 'entry' : 'entries'} to clipboard.`);
+                                }
+                              }
+                            ]);
+                          }}
+                        >
+                          <Copy size={12} aria-hidden="true" />
+                          <span>Copy</span>
+                          <ChevronDown size={12} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1"
+                          aria-haspopup="menu"
+                          onClick={event => {
+                            menu.open(event, [
+                              {
+                                label: 'Direct (no proxy)',
+                                onSelect: () => void handleBulkProxyGroup('')
+                              },
+                              ...(proxies?.groups ?? []).map(pg => ({
+                                label: `${pg.name} (${pg.count})`,
+                                disabled: pg.count === 0,
+                                onSelect: () => void handleBulkProxyGroup(pg.id)
+                              }))
+                            ]);
+                          }}
+                        >
+                          <span>Proxy Group</span>
+                          <ChevronDown size={12} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1 text-violet-700 dark:text-violet-300 font-medium"
+                          onClick={() => {
+                            if (chosen.length) setSaveToLibraryTasks(chosen);
+                          }}
+                        >
+                          <BookmarkPlus size={13} aria-hidden="true" />
+                          <span>Add to Saved Emails</span>
+                        </button>
+                        {onAssignToAccount && (
+                          <button
+                            type="button"
+                            className="email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-medium"
+                            onClick={() => {
+                              if (chosen.length) setAssigningTasks(chosen);
+                            }}
+                          >
+                            <ShoppingBag size={13} aria-hidden="true" />
+                            <span>Add to Create Accounts</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="email-control email-control-sm text-xs py-1 px-2.5 text-red-600 dark:text-red-400"
+                          onClick={bulkDeleteTasks}
+                        >
+                          Delete ({chosen.length})
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()
+              ) : (
+                <>
+                  <div className="account-status-tabs" role="tablist" aria-label="Filter email tasks by status">
                     <button
-                      key={entry.value}
                       type="button"
                       role="tab"
-                      aria-selected={selectedStatus === entry.value}
-                      onClick={() => { setSelectedStatus(entry.value); setSelectedTaskIds(new Set()); }}
+                      aria-selected={selectedStatus === 'all'}
+                      onClick={() => { setSelectedStatus('all'); setSelectedTaskIds(new Set()); }}
                     >
-                      {entry.label}<span>{count.toLocaleString()}</span>
+                      All<span>{group.tasks.length.toLocaleString()}</span>
                     </button>
-                  );
-                })}
-              </div>
-              <div className="account-queue-tools">
-                <select
-                  aria-label="Sort email tasks by"
-                  className="email-field account-task-sort"
-                  value={sortMode}
-                  onChange={event => {
-                    const next = event.target.value as CreationTaskSortMode;
-                    setSortMode(next);
-                    saveCreationTaskSort(sortStorageKey, next);
-                  }}
-                >
-                  {CREATION_TASK_SORT_OPTIONS.map(option => (
-                    <option key={option.value} value={option.value}>{option.label}</option>
-                  ))}
-                </select>
-                <label className="email-search account-task-search">
-                  <Search size={15} aria-hidden="true" />
-                  <input
-                    className="email-field"
-                    type="search"
-                    aria-label="Search email tasks"
-                    placeholder="Search tasks"
-                    value={taskSearch}
-                    onChange={event => setTaskSearch(event.target.value)}
-                  />
-                </label>
-              </div>
+                    {(['pending', 'completed', 'failed', 'test'] as TaskStatus[]).map(value => {
+                      const entry = statuses.find(item => item.value === value);
+                      if (!entry) return null;
+                      const count = group.tasks.filter(task => task.status === entry.value).length;
+                      if (entry.value === 'test' && !count) return null;
+                      return (
+                        <button
+                          key={entry.value}
+                          type="button"
+                          role="tab"
+                          aria-selected={selectedStatus === entry.value}
+                          onClick={() => { setSelectedStatus(entry.value); setSelectedTaskIds(new Set()); }}
+                        >
+                          {entry.label}<span>{count.toLocaleString()}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="account-queue-tools">
+                    <select
+                      aria-label="Sort email tasks by"
+                      className="email-field account-task-sort"
+                      value={sortMode}
+                      onChange={event => {
+                        const next = event.target.value as CreationTaskSortMode;
+                        setSortMode(next);
+                        saveCreationTaskSort(sortStorageKey, next);
+                      }}
+                    >
+                      {CREATION_TASK_SORT_OPTIONS.map(option => (
+                        <option key={option.value} value={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                    <label className="email-search account-task-search">
+                      <Search size={15} aria-hidden="true" />
+                      <input
+                        className="email-field"
+                        type="search"
+                        aria-label="Search email tasks"
+                        placeholder="Search tasks"
+                        value={taskSearch}
+                        onChange={event => setTaskSearch(event.target.value)}
+                      />
+                    </label>
+                  </div>
+                </>
+              )}
             </div>
           )}
           {!hasConnectedEmail && (
@@ -2967,159 +3125,6 @@ export function EmailCreationQueue({
               </div>
             </div>
           )}
-          {group && selectedTaskIds.size > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 mx-3 mt-3 mb-2 bg-violet-50 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800 rounded-xl text-xs">
-              <div className="flex items-center gap-2">
-                <span className="font-semibold text-violet-900 dark:text-violet-200">
-                  {selectedTaskIds.size} {selectedTaskIds.size === 1 ? 'account' : 'accounts'} selected
-                </span>
-                <button
-                  type="button"
-                  className="text-violet-600 dark:text-violet-400 hover:underline cursor-pointer ml-1"
-                  onClick={() => setSelectedTaskIds(new Set())}
-                >
-                  Clear selection
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {selectedStatus !== 'completed' && (
-                  <button
-                    type="button"
-                    disabled={!hasConnectedEmail}
-                    title={hasConnectedEmail ? undefined : 'Connect an email account first'}
-                    className="email-control email-primary email-control-sm text-xs py-1 px-2.5 flex items-center gap-1"
-                    onClick={() => {
-                      const chosen = tasks.filter(t => selectedTaskIds.has(t.id));
-                      if (chosen.length) {
-                        startBatchQueue(chosen);
-                        setSelectedTaskIds(new Set());
-                      }
-                    }}
-                  >
-                    <Play size={12} aria-hidden="true" />
-                    <span>Run Selected</span>
-                  </button>
-                )}
-                {onConnectTasks && tasks.some(t => selectedTaskIds.has(t.id) && t.status === 'completed') && (
-                  <button
-                    type="button"
-                    className="email-control email-primary email-control-sm text-xs py-1 px-2.5 flex items-center gap-1"
-                    onClick={() => {
-                      const chosen = tasks.filter(t => selectedTaskIds.has(t.id) && t.status === 'completed');
-                      if (chosen.length) {
-                        void onConnectTasks(chosen);
-                        setSelectedTaskIds(new Set());
-                      }
-                    }}
-                  >
-                    <Plus size={13} aria-hidden="true" />
-                    <span>Add &amp; Connect Selected</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1"
-                  aria-haspopup="menu"
-                  onClick={event => {
-                    const chosen = tasks.filter(t => selectedTaskIds.has(t.id));
-                    if (!chosen.length) return;
-                    const withPasswords = chosen.filter(t => Boolean(t.password?.trim()));
-                    menu.open(event, [
-                      {
-                        label: `Copy Email (${chosen.length})`,
-                        onSelect: async () => {
-                          await navigator.clipboard?.writeText(chosen.map(t => t.email).join('\n'));
-                          showToast(`Copied ${chosen.length} ${chosen.length === 1 ? 'email' : 'emails'} to clipboard.`);
-                        }
-                      },
-                      {
-                        label: `Copy Password (${withPasswords.length})`,
-                        disabled: withPasswords.length === 0,
-                        onSelect: async () => {
-                          await navigator.clipboard?.writeText(withPasswords.map(t => t.password!).join('\n'));
-                          showToast(`Copied ${withPasswords.length} ${withPasswords.length === 1 ? 'password' : 'passwords'} to clipboard.`);
-                        }
-                      },
-                      {
-                        label: `Copy Email:Password (${chosen.length})`,
-                        onSelect: async () => {
-                          await navigator.clipboard?.writeText(
-                            chosen.map(t => (t.password ? `${t.email}:${t.password}` : t.email)).join('\n')
-                          );
-                          showToast(`Copied ${chosen.length} email:password ${chosen.length === 1 ? 'entry' : 'entries'} to clipboard.`);
-                        }
-                      }
-                    ]);
-                  }}
-                >
-                  <Copy size={12} aria-hidden="true" />
-                  <span>Copy</span>
-                  <ChevronDown size={12} aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  className="email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1 text-violet-700 dark:text-violet-300 font-medium"
-                  onClick={() => {
-                    const chosen = tasks.filter(t => selectedTaskIds.has(t.id));
-                    if (chosen.length) setSaveToLibraryTasks(chosen);
-                  }}
-                >
-                  <BookmarkPlus size={13} aria-hidden="true" />
-                  <span>Add to Saved Emails</span>
-                </button>
-                {onAssignToAccount && (
-                  <button
-                    type="button"
-                    className="email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-medium"
-                    onClick={() => {
-                      const chosen = tasks.filter(t => selectedTaskIds.has(t.id));
-                      if (chosen.length) setAssigningTasks(chosen);
-                    }}
-                  >
-                    <ShoppingBag size={13} aria-hidden="true" />
-                    <span>Assign to Account</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="email-control email-control-sm text-xs py-1 px-2.5"
-                  onClick={() => bulkChangeStatus('completed')}
-                >
-                  Mark as Completed
-                </button>
-                <button
-                  type="button"
-                  className="email-control email-control-sm text-xs py-1 px-2.5"
-                  onClick={() => bulkChangeStatus('pending')}
-                >
-                  Mark as Pending
-                </button>
-                <button
-                  type="button"
-                  className="email-control email-control-sm text-xs py-1 px-2.5"
-                  onClick={() => bulkChangeStatus('failed')}
-                >
-                  Mark as Failed
-                </button>
-                {selectedStatus !== 'completed' && (
-                  <button
-                    type="button"
-                    className="email-control email-control-sm text-xs py-1 px-2.5 text-violet-700 dark:text-violet-300 font-medium"
-                    onClick={() => setBulkImapOpen(true)}
-                  >
-                    Set IMAP Inbox
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="email-control email-control-sm text-xs py-1 px-2.5 text-red-600 dark:text-red-400"
-                  onClick={bulkDeleteTasks}
-                >
-                  Delete selected
-                </button>
-              </div>
-            </div>
-          )}
           {group && tasks.length > 0 ? (
             <div className="email-task-list">
               <table className="email-table">
@@ -3190,7 +3195,7 @@ export function EmailCreationQueue({
                               : [])
                           ]),
                       ...(onAssignToAccount
-                        ? [{ label: 'Assign to Account...', onSelect: () => setAssigningTasks([task]) }]
+                        ? [{ label: 'Add to Create Accounts...', onSelect: () => setAssigningTasks([task]) }]
                         : []),
                       ...assignedRetailerEntries.flatMap(({ group: rGroup, accountTask: rTask, label }) => [
                         ...(rTask.status !== 'completed' && onRunAccountTask
@@ -3203,6 +3208,9 @@ export function EmailCreationQueue({
                       { label: 'View logs', onSelect: () => setViewingLogsTaskId(task.id) },
                       { label: 'View details', onSelect: () => setViewingTask(task) },
                       { label: 'Edit task', onSelect: () => setEditingTask(task) },
+                      ...(task.proxy || task.proxyGroupId
+                        ? [{ label: 'Rotate proxy', onSelect: () => void handleRotateTaskProxy(task) }]
+                        : []),
                       { label: 'Copy email', onSelect: () => { void navigator.clipboard?.writeText(task.email); showToast('Copied email to clipboard.'); } },
                       ...(task.password ? [
                         { label: 'Copy password', onSelect: () => { void navigator.clipboard?.writeText(task.password!); showToast('Copied password to clipboard.'); } },
@@ -3215,10 +3223,17 @@ export function EmailCreationQueue({
                       { label: 'Delete task', onSelect: () => deleteTask(task.id) }
                     ]);
 
+                    const isRunningRow = runningTaskId === task.id || retryingTaskId === task.id;
                     return (
                     <tr
                       key={task.id}
-                      className={selectedTaskIds.has(task.id) ? 'bg-violet-50/50 dark:bg-violet-950/20' : undefined}
+                      className={
+                        isRunningRow
+                          ? 'email-task-row-running'
+                          : selectedTaskIds.has(task.id)
+                            ? 'bg-violet-50/50 dark:bg-violet-950/20'
+                            : undefined
+                      }
                       onContextMenu={event => {
                         event.preventDefault();
                         openRowMenu(event);

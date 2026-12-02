@@ -10,6 +10,7 @@ import { EmailAccountExport } from './EmailAccountExport';
 import { EmailAccountDetails } from './EmailAccountDetails';
 import { EmailCreationQueue, readEmailCreationQueue, type Task as CreationTask } from './EmailCreationQueue';
 import { AccountCreationQueue } from './AccountCreationQueue';
+import { resolvePreservedProxyFields } from './creationQueueShared';
 import {
   RETAILERS,
   readAccountCreationQueue,
@@ -1002,11 +1003,11 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     if (idsToConnect.length > 0) {
       const started = connectQueue(idsToConnect);
       if (started) {
-        setStatus(
-          idsToConnect.length === 1
-            ? `Added ${emailsToConnect[0]} to Connected Emails and started connecting…`
-            : `Added ${idsToConnect.length} accounts to Connected Emails and started connecting…`
-        );
+        const msg = idsToConnect.length === 1
+          ? `Added ${emailsToConnect[0]} to Connected Emails and started connecting…`
+          : `Added ${idsToConnect.length} accounts to Connected Emails and started connecting…`;
+        setStatus(msg);
+        showToast(msg);
       } else {
         const msg = 'Could not start connecting right now. Another email operation is already in progress.';
         setError(msg);
@@ -1086,7 +1087,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
         {showingActiveTask && taskControls}
       </div>
     )}
-    {testEmail && (
+    {!inboxesActive && testEmail && (
       <section aria-label="Outlook test email" className="email-info-card" data-tone={testEmail.state === 'accepted' ? 'positive' : 'neutral'}>
         <h3 className="font-semibold">Outlook test email</h3>
         {testEmail.state === 'offered' ? (
@@ -1167,7 +1168,8 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     const createdIds: string[] = [];
     const updatedTasks = [...targetGroup.tasks];
 
-    for (const src of emailTasks) {
+    for (let idx = 0; idx < emailTasks.length; idx++) {
+      const src = emailTasks[idx];
       const existing = updatedTasks.find(t => t.email.toLowerCase() === src.email.toLowerCase());
       if (existing) {
         createdIds.push(existing.id);
@@ -1175,6 +1177,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
       }
       const id = crypto.randomUUID();
       createdIds.push(id);
+      const preservedProxy = resolvePreservedProxyFields(src, proxies, idx);
       const newTask: AccountTask = {
         id,
         retailer,
@@ -1183,8 +1186,8 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
         firstName: src.firstName,
         lastName: src.lastName,
         birthdate: src.birthdate,
-        proxy: src.proxy,
-        proxyGroupId: src.proxyGroupId,
+        proxy: preservedProxy.proxy,
+        proxyGroupId: preservedProxy.proxyGroupId,
         imapAccountId: src.imapAccountId,
         imapEmail: src.imapEmail,
         sourceEmailTaskId: src.id,
@@ -1275,7 +1278,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
           {taskControls}
         </div>
       )}
-      {status && <p role="status" className="email-notice">{status}</p>}
+      {!creator && status && <p role="status" className="email-notice">{status}</p>}
       {error && <p role="alert" className="email-notice email-error">{error}</p>}
       {viewError && <p role="alert" className="email-notice email-error">{viewError}</p>}
       {mailboxApproval && <section aria-label="Microsoft approval" className="email-info-card email-approval" data-tone="warning">

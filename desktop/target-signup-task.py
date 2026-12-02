@@ -93,6 +93,14 @@ BROWSER_EXTRA_PREFS = {
     "intl.accept_languages": "en-US, en",
     "intl.locale.requested": "en-US",
     "javascript.use_us_english_locale": True,
+    # Keep parked (off-screen) windows active: Firefox occlusion/background-timer
+    # throttling stalls CAPTCHA animations and makes press-and-hold attempts fail.
+    "widget.windows.window_occlusion_tracking.enabled": False,
+    "widget.windows.window_occlusion_tracking.max_optimized_window_size": 0,
+    "widget.windows.window_occlusion_tracking.min_optimized_window_size": 0,
+    "dom.min_background_timeout_value": 4,
+    "dom.timeout.enable_budget_timer_throttling": False,
+    "dom.timeout.background_throttling_max_budget": -1,
 }
 
 
@@ -663,6 +671,14 @@ def detect_target_soft_block(page) -> str | None:
         if page.is_closed():
             return None
 
+        # Only treat banners as a soft block while an auth form is on screen: promo, cart
+        # and toast alerts also say "something went wrong" and used to kill healthy runs.
+        auth_context = (
+            "/login" in (page.url or "").lower()
+            or "login.target.com" in (page.url or "").lower()
+            or page.locator("#username, #firstname, #password").filter(visible=True).count() > 0
+        )
+
         # 1. Explicit Target auth/alert error banners
         alert_selectors = (
             '[data-test="auth-alert-message"]',
@@ -677,8 +693,11 @@ def detect_target_soft_block(page) -> str | None:
                     txt = (loc.nth(idx).inner_text(timeout=800) or "").strip()
                 except Exception:
                     continue
-                if txt and TARGET_SOFT_BLOCK_RE.search(txt):
-                    return " ".join(txt.split())[:180]
+                if not txt or not TARGET_SOFT_BLOCK_RE.search(txt):
+                    continue
+                if not auth_context and not (loc.nth(idx).get_attribute("data-test") or "").startswith("auth"):
+                    continue
+                return " ".join(txt.split())[:180]
 
         # 2. Visible page-level soft-block text (e.g., Access Denied or inline error without role=alert)
         inline_err = page.evaluate("""() => {
@@ -702,6 +721,52 @@ def detect_target_soft_block(page) -> str | None:
     return None
 
 
+def _target_press_and_hold(page, stage_label="CAPTCHA", attempts=2):
+    """Try the automated PerimeterX press-and-hold before asking the user for help."""
+    for attempt in range(1, attempts + 1):
+        target = find_target_captcha_target(page)
+        if not target:
+            return False
+        x, y = target["x"], target["y"]
+        report_status(
+            "captcha_hold",
+            f"{stage_label}: CAPTCHA attempt {attempt}/{attempts}: pressing and holding the challenge button...",
+        )
+        page.mouse.move(x, y, steps=random.randint(6, 12))
+        time.sleep(random.uniform(0.10, 0.25))
+        page.mouse.down()
+        started = time.monotonic()
+        solved = False
+        try:
+            while time.monotonic() - started < 18.0:
+                if random.random() < 0.45:
+                    try:
+                        page.mouse.move(x + random.uniform(-1.5, 1.5), y + random.uniform(-1.5, 1.5), steps=2)
+                    except Exception:
+                        pass
+                page.wait_for_timeout(400)
+                # Never release before ~12s: PerimeterX counts a short hold as a failure.
+                if time.monotonic() - started >= 12.0 and not is_target_captcha_present(page):
+                    solved = True
+                    break
+        finally:
+            try:
+                page.mouse.up()
+            except Exception:
+                pass
+        held = time.monotonic() - started
+        report_status(
+            "captcha_wait",
+            f"{stage_label}: CAPTCHA attempt {attempt}/{attempts} released after {held:.1f}s.",
+        )
+        time.sleep(random.uniform(2.0, 3.2))
+        if solved or not is_target_captcha_present(page):
+            report_status("captcha_cleared", f"{stage_label}: Verification cleared. Resuming signup...")
+            time.sleep(1.0)
+            return True
+    return False
+
+
 def handle_target_captcha_if_present(page, window_ctrl=None, stage_label="CAPTCHA"):
     """Detect a Target human verification challenge, pause automation, and reveal the browser for manual completion."""
     if page.is_closed():
@@ -709,6 +774,9 @@ def handle_target_captcha_if_present(page, window_ctrl=None, stage_label="CAPTCH
 
     if not is_target_captcha_present(page):
         return False
+
+    if _target_press_and_hold(page, stage_label=stage_label):
+        return True
 
     if window_ctrl is not None and window_ctrl.is_hidden:
         window_ctrl.reveal()
@@ -827,18 +895,29 @@ def _extract_text_from_message(msg):
     return "\n".join(parts)
 
 
-def fetch_code_from_imap(imap_config, minutes_back=10) -> str | None:
+def fetch_code_from_imap(imap_config, minutes_back=10, since_ms=0, skip=()) -> str | None:
     if not imap_config or not imap_config.get("email") or not imap_config.get("password"):
         return None
     mail = None
     try:
-        mail = imaplib.IMAP4_SSL(imap_config.get("server") or "imap.mail.me.com", int(imap_config.get("port") or 993))
+        mail = imaplib.IMAP4_SSL(
+            imap_config.get("server") or "imap.mail.me.com",
+            int(imap_config.get("port") or 993),
+            timeout=20,
+        )
         mail.login(imap_config["email"], imap_config["password"])
         mail.select("INBOX")
         since = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
         status, data = mail.search(None, f"(UNSEEN SINCE {since})")
         msg_ids = data[0].split() if (status == "OK" and data and data[0]) else []
         cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes_back)
+        # Never hand back a code that predates the current attempt: on retries that stale
+        # code is always rejected and the run fails for no reason.
+        requested_cutoff = (
+            datetime.fromtimestamp(max(0, since_ms) / 1000.0, tz=timezone.utc) - timedelta(seconds=30)
+            if since_ms
+            else None
+        )
         for msg_id in reversed(msg_ids):
             status, msg_data = mail.fetch(msg_id, "(RFC822)")
             if status != "OK" or not msg_data or not msg_data[0]:
@@ -852,6 +931,8 @@ def fetch_code_from_imap(imap_config, minutes_back=10) -> str | None:
                         msg_dt = msg_dt.replace(tzinfo=timezone.utc)
                     if msg_dt < cutoff:
                         continue
+                    if requested_cutoff is not None and msg_dt < requested_cutoff:
+                        continue
                 except Exception:
                     pass
             sender = (str(make_header(decode_header(msg.get("From", "")))) or "").lower()
@@ -860,7 +941,7 @@ def fetch_code_from_imap(imap_config, minutes_back=10) -> str | None:
                 continue
             body = _extract_text_from_message(msg)
             match = VERIFICATION_CODE_RE.search(body)
-            if match:
+            if match and match.group(1) not in skip:
                 mail.store(msg_id, "+FLAGS", "\\Seen")
                 return match.group(1)
     except Exception:
@@ -948,6 +1029,27 @@ def fetch_code_via_outlook_web_tab(context, email: str, password: str, timeout_s
                 mail_page.close()
             except Exception:
                 pass
+    return None
+
+
+def retrieve_fresh_target_code(
+    browser_context, page, otp_endpoint, imap_config, email, password, since_ms, skip=()
+):
+    """Fetch another Target code, ignoring any code that was already rejected."""
+    deadline = time.monotonic() + 75
+    while time.monotonic() < deadline:
+        if otp_endpoint:
+            code = fetch_code_from_graph_endpoint(otp_endpoint, since_ms)
+            if code and code not in skip:
+                return code
+        if imap_config:
+            code = fetch_code_from_imap(imap_config, since_ms=since_ms, skip=skip)
+            if code:
+                return code
+        page.wait_for_timeout(4000)
+    code = fetch_code_via_outlook_web_tab(browser_context, email, password, timeout_sec=60)
+    if code and code not in skip:
+        return code
     return None
 
 
@@ -1061,6 +1163,57 @@ def perform_post_signup_warmup(page):
         report_status("warmup_done", "Post-signup Target warmup completed.")
     except Exception as exc:
         report_status("warmup_skipped", f"Warmup note ({type(exc).__name__}), Target account already created.")
+
+
+DIAG_DIR = Path(
+    os.environ.get("TEMP") or os.environ.get("TMP") or os.path.expanduser("~"),
+    "habibi-diag",
+)
+
+PROXY_FAILURE_RE = re.compile(
+    r"net::err_(?:proxy|tunnel|connection_(?:reset|refused|closed|aborted))|proxy|"
+    r"soft block|access denied|too many (?:requests|attempts)",
+    re.IGNORECASE,
+)
+
+
+def capture_failure_artifacts(browser_context, label="target"):
+    """Save a screenshot + page URL of whatever was on screen when a task failed."""
+    try:
+        pages = [p for p in browser_context.pages if not p.is_closed()]
+    except Exception:
+        return None
+    if not pages:
+        return None
+    page = pages[-1]
+    try:
+        DIAG_DIR.mkdir(parents=True, exist_ok=True)
+        path = DIAG_DIR / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
+        page.screenshot(path=str(path), full_page=False)
+        report_status("diag", f"{path} | {(page.url or '').split('?')[0]}")
+        return str(path)
+    except Exception:
+        return None
+
+
+def classify_failure(exc, stage="") -> str:
+    text = f"{type(exc).__name__}: {exc} [{stage}]"
+    lowered = text.lower()
+    if "browser window was closed" in lowered or "browser was closed" in lowered:
+        return "closed"
+    if re.search(r"already exists|already registered|already in use", lowered):
+        return "exists"
+    if "captcha" in lowered or "verification timed out" in lowered:
+        return "captcha"
+    if "sms" in lowered:
+        return "sms"
+    if "verification code" in lowered or ("code" in lowered and "otp" in lowered):
+        return "otp"
+    if PROXY_FAILURE_RE.search(text):
+        return "proxy"
+    if "timeout" in lowered or "timed out" in lowered:
+        return "timeout"
+    return "unknown"
 
 
 def run_target_signup(config: dict):
@@ -1398,7 +1551,7 @@ def run_target_signup(config: dict):
                 report_status("code_imap", "Checking IMAP inbox for Target code...")
                 imap_deadline = time.monotonic() + 30
                 while time.monotonic() < imap_deadline and not code:
-                    code = fetch_code_from_imap(imap_config)
+                    code = fetch_code_from_imap(imap_config, since_ms=code_sent_since_ms)
                     if code:
                         report_status("code_found", "Retrieved 6-digit Target code via IMAP!")
                         break
@@ -1428,6 +1581,46 @@ def run_target_signup(config: dict):
                     timeout_sec=35.0,
                     soft_block_grace_sec=1.5,
                 )
+                if not verified_state:
+                    # A stale or mistyped code is the usual cause; fetch a different one and
+                    # try once more before failing the whole task.
+                    rejected = page.locator('[role="alert"], [data-test="auth-alert-message"], .error').filter(visible=True)
+                    hint = ""
+                    try:
+                        if rejected.count() > 0:
+                            hint = " ".join((rejected.first.inner_text(timeout=800) or "").split())[:140]
+                    except Exception:
+                        hint = ""
+                    report_status(
+                        "code_rejected",
+                        f"Target did not accept the code{f' ({hint})' if hint else ''} — fetching a fresh code...",
+                    )
+                    retry_code = retrieve_fresh_target_code(
+                        browser_context, page, otp_endpoint, imap_config, email, password,
+                        int(time.time() * 1000) - 5000, skip={code},
+                    )
+                    if retry_code:
+                        report_status("code_entering", "Entering a fresh Target verification code...")
+                        try:
+                            code_input.fill("")
+                        except Exception:
+                            pass
+                        type_and_verify(page, code_input, retry_code, "Verification code")
+                        time.sleep(random.uniform(0.4, 0.8))
+                        human_move_and_click(page, page.locator("#verify").filter(visible=True).first)
+                        verified_state = wait_for_target_transition(
+                            page,
+                            lambda: (
+                                "birthday" if page.locator('[data-test="birthday-field"], #birthdayField').filter(visible=True).count() > 0
+                                else "skip" if page.locator('[data-test="@web/auth-components/preference-capture/skip"]').filter(visible=True).count() > 0
+                                else "done" if ("target.com" in (page.url or "").lower() and "/login" not in (page.url or "").lower())
+                                else None
+                            ),
+                            window_ctrl=window_ctrl,
+                            stage_label="Step 6/8 (After Code Retry)",
+                            timeout_sec=35.0,
+                            soft_block_grace_sec=1.5,
+                        )
                 if not verified_state:
                     raise RuntimeError("Target did not confirm account verification after submitting code.")
             else:
@@ -1494,7 +1687,11 @@ def run_target_signup(config: dict):
                 extra_prefs=BROWSER_EXTRA_PREFS,
             ) as browser:
                 ctx = browser.new_context() if hasattr(browser, "new_context") else browser
-                execute_flow(ctx)
+                try:
+                    execute_flow(ctx)
+                except Exception:
+                    capture_failure_artifacts(ctx, "target")
+                    raise
         finally:
             if window_ctrl is not None:
                 window_ctrl.stop()
@@ -1510,7 +1707,11 @@ def run_target_signup(config: dict):
                     locale="en-US",
                     extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
                 )
-                execute_flow(context)
+                try:
+                    execute_flow(context)
+                except Exception:
+                    capture_failure_artifacts(context, "target")
+                    raise
             finally:
                 browser.close()
     else:
@@ -1536,6 +1737,10 @@ def main():
     try:
         run_target_signup(config)
     except Exception as exc:
+        print(
+            "RESULT: " + json.dumps({"ok": False, "code": classify_failure(exc), "message": f"{type(exc).__name__}: {exc}"}),
+            flush=True,
+        )
         report_status("failed", f"{type(exc).__name__}: {exc}")
         sys.exit(1)
 

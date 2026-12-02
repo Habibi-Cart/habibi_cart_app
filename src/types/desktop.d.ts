@@ -214,6 +214,7 @@ declare global {
           stage: string;
           message: string;
           status?: string;
+          code?: string;
           timestamp?: string;
           credentials?: { password?: string; phone?: string; username?: string };
         }) => void) => () => void;

@@ -3,9 +3,13 @@ import assert from 'node:assert/strict';
 import {
   applyBulkStatusWithCompletionOrder,
   applyTaskUpdateWithCompletionOrder,
+  isTerminalFailureCode,
   isTerminalTaskFailure,
   normalizeCreationTaskSortMode,
+  normalizeSignupFailureCode,
   pickNextRotatedProxy,
+  retryCooldownForFailure,
+  shouldRotateProxyForFailure,
   sortCreationTasks,
   type SortableCreationTask
 } from '../src/utils/creationTaskSort';
@@ -23,6 +27,35 @@ const task = (
   addedAt,
   ...(completedAt !== undefined ? { completedAt } : {})
 });
+test('a rejected retry keeps the same proxy for captcha, otp and sms failures', () => {
+  assert.equal(shouldRotateProxyForFailure('captcha'), false);
+  assert.equal(shouldRotateProxyForFailure('otp'), false);
+  assert.equal(shouldRotateProxyForFailure('sms'), false);
+  assert.equal(shouldRotateProxyForFailure('timeout'), false);
+  assert.equal(shouldRotateProxyForFailure('proxy'), true);
+  assert.equal(shouldRotateProxyForFailure(undefined), true);
+  assert.equal(shouldRotateProxyForFailure('unexpected-value'), true);
+});
+
+test('existing-account and closed-browser failure codes stop the retry loop', () => {
+  assert.equal(isTerminalFailureCode('exists'), true);
+  assert.equal(isTerminalFailureCode('closed'), true);
+  assert.equal(isTerminalFailureCode('captcha'), false);
+  assert.equal(isTerminalFailureCode(null), false);
+});
+
+test('captcha retries wait longer than generic failures and grow with the attempt number', () => {
+  assert.equal(normalizeSignupFailureCode(' CAPTCHA '), 'captcha');
+  assert.equal(normalizeSignupFailureCode(''), 'unknown');
+  assert.equal(retryCooldownForFailure('captcha', 1), 15000);
+  assert.equal(retryCooldownForFailure('captcha', 2), 30000);
+  assert.equal(retryCooldownForFailure('captcha', 9), 45000);
+  assert.equal(retryCooldownForFailure('otp', 1), 8000);
+  assert.equal(retryCooldownForFailure('proxy', 1, 3000), 3000);
+  assert.equal(retryCooldownForFailure(undefined, 1, 3000), 3000);
+});
+
+
 
 const ids = (list: readonly SortableCreationTask[]) => list.map(item => item.id);
 

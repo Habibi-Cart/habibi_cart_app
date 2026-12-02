@@ -128,6 +128,7 @@ function runTargetSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onSt
     let stderrBuffer = '';
     let lastStage = 'starting';
     let lastFailureMessage = '';
+    let lastFailureCode = null;
     let isCompleted = false;
 
     child.stdout.setEncoding('utf8');
@@ -139,6 +140,16 @@ function runTargetSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onSt
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
+        if (trimmed.startsWith('RESULT:')) {
+          try {
+            const payload = JSON.parse(trimmed.slice(7).trim());
+            if (payload && typeof payload === 'object' && typeof payload.code === 'string') {
+              lastFailureCode = payload.code;
+            }
+          } catch {
+            // ignore malformed failure payload
+          }
+        }
         if (trimmed.startsWith('STATUS:')) {
           const parts = trimmed.slice(7).trim().split(' ');
           const stage = parts[0] || 'info';
@@ -195,7 +206,9 @@ function runTargetSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onSt
         resolve({ success: true, stage: lastStage });
       } else {
         const errorMsg = lastFailureMessage || stderr.trim() || `Target task exited with code ${code} at stage ${lastStage}`;
-        reject(new Error(errorMsg));
+        const failure = new Error(errorMsg);
+        if (lastFailureCode) failure.code = lastFailureCode;
+        reject(failure);
       }
     });
   });

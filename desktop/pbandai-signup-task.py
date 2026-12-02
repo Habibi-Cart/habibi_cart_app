@@ -109,6 +109,14 @@ BROWSER_EXTRA_PREFS = {
     "intl.accept_languages": "en-US, en",
     "intl.locale.requested": "en-US",
     "javascript.use_us_english_locale": True,
+    # Keep parked (off-screen) windows active: Firefox occlusion/background-timer
+    # throttling stalls reCAPTCHA widgets and makes interactive steps hang.
+    "widget.windows.window_occlusion_tracking.enabled": False,
+    "widget.windows.window_occlusion_tracking.max_optimized_window_size": 0,
+    "widget.windows.window_occlusion_tracking.min_optimized_window_size": 0,
+    "dom.min_background_timeout_value": 4,
+    "dom.timeout.enable_budget_timer_throttling": False,
+    "dom.timeout.background_throttling_max_budget": -1,
 }
 
 
@@ -643,7 +651,11 @@ def fetch_email_otp_from_imap(imap_config: dict | None, since_ms: int) -> str | 
         return None
     mail = None
     try:
-        mail = imaplib.IMAP4_SSL(imap_config.get("server") or "imap.mail.me.com", int(imap_config.get("port") or 993))
+        mail = imaplib.IMAP4_SSL(
+            imap_config.get("server") or "imap.mail.me.com",
+            int(imap_config.get("port") or 993),
+            timeout=20,
+        )
         mail.login(imap_config["email"], imap_config["password"])
         mail.select("INBOX")
         since_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
@@ -916,6 +928,127 @@ def fill_registration_form(
     time.sleep(random.uniform(0.3, 0.6))
 
 
+def is_pbandai_challenge_visible(page) -> bool:
+    """True only when an interactive challenge is genuinely blocking the page.
+
+    Premium Bandai renders the invisible-reCAPTCHA badge on every page, so matching any
+    ``iframe[src*=recaptcha]`` would reveal the browser and stall for minutes on a normal run.
+    """
+    try:
+        if page.is_closed():
+            return False
+        active = page.evaluate(
+            """() => {
+                const visible = (el) => {
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) return false;
+                    const style = window.getComputedStyle(el);
+                    return style.visibility !== 'hidden' && style.display !== 'none';
+                };
+                const badge = document.querySelector('.grecaptcha-badge');
+                const challenge = Array.from(document.querySelectorAll(
+                    'iframe[title*="challenge" i], iframe[src*="hcaptcha" i], iframe[src*="captcha" i][title*="captcha" i]'
+                )).filter(visible).filter((el) => !badge || !badge.contains(el));
+                if (challenge.length > 0) return true;
+                const text = (document.body ? document.body.innerText : '').toLowerCase();
+                return text.includes('verify you are human')
+                    || text.includes('are you a robot')
+                    || text.includes('complete the captcha')
+                    || text.includes('confirm you are human');
+            }"""
+        )
+        return bool(active)
+    except Exception:
+        return False
+
+
+def handle_pbandai_challenge(page, window_ctrl=None, stage_label="Premium Bandai verification", timeout=240):
+    """Reveal the parked browser and wait while an interactive challenge is on screen.
+
+    Without this the flow simply times out on field lookups when a challenge appears, because
+    the browser is hidden and nobody can solve it.
+    """
+    if not is_pbandai_challenge_visible(page):
+        return False
+
+    if window_ctrl is not None:
+        try:
+            window_ctrl.reveal(force=True)
+        except TypeError:
+            try:
+                window_ctrl.reveal()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    report_status(
+        "captcha_manual",
+        f"{stage_label}: CAPTCHA detected — complete it in the browser window to continue...",
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if page.is_closed():
+            raise RuntimeError("Browser window was closed during CAPTCHA verification.")
+        if not is_pbandai_challenge_visible(page):
+            report_status("captcha_cleared", f"{stage_label}: CAPTCHA cleared. Resuming signup...")
+            time.sleep(1.2)
+            return True
+        page.wait_for_timeout(500)
+    raise RuntimeError(f"{stage_label}: CAPTCHA was not completed in time.")
+
+
+DIAG_DIR = Path(
+    os.environ.get("TEMP") or os.environ.get("TMP") or os.path.expanduser("~"),
+    "habibi-diag",
+)
+
+PROXY_FAILURE_RE = re.compile(
+    r"net::err_(?:proxy|tunnel|connection_(?:reset|refused|closed|aborted))|proxy|"
+    r"soft block|access denied|too many (?:requests|attempts)",
+    re.IGNORECASE,
+)
+
+
+def capture_failure_artifacts(browser_context, label="pbandai"):
+    """Save a screenshot + page URL of whatever was on screen when a task failed."""
+    try:
+        pages = [p for p in browser_context.pages if not p.is_closed()]
+    except Exception:
+        return None
+    if not pages:
+        return None
+    page = pages[-1]
+    try:
+        DIAG_DIR.mkdir(parents=True, exist_ok=True)
+        path = DIAG_DIR / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
+        page.screenshot(path=str(path), full_page=False)
+        report_status("diag", f"{path} | {(page.url or '').split('?')[0]}")
+        return str(path)
+    except Exception:
+        return None
+
+
+def classify_failure(exc, stage="") -> str:
+    text = f"{type(exc).__name__}: {exc} [{stage}]"
+    lowered = text.lower()
+    if "browser window was closed" in lowered or "browser was closed" in lowered:
+        return "closed"
+    if re.search(r"already exists|already registered|already in use", lowered):
+        return "exists"
+    if "captcha" in lowered:
+        return "captcha"
+    if "sms" in lowered or "phone number" in lowered:
+        return "sms"
+    if "code" in lowered or "otp" in lowered:
+        return "otp"
+    if PROXY_FAILURE_RE.search(text):
+        return "proxy"
+    if "timeout" in lowered or "timed out" in lowered:
+        return "timeout"
+    return "unknown"
+
+
 def run_pbandai_signup(config: dict):
     email = (config.get("email") or "").strip()
     email_password = config.get("password") or ""
@@ -979,6 +1112,7 @@ def run_pbandai_signup(config: dict):
                 time.sleep(random.uniform(0.6, 1.2))
         except Exception:
             pass
+        handle_pbandai_challenge(page, window_ctrl=window_ctrl, stage_label="Step 2/7 (Landing)")
         human_scroll(page, (1, 2))
 
         # Step 3: Sign In -> SIGN UP NOW -> OVER THE AGE OF 18
@@ -1045,6 +1179,7 @@ def run_pbandai_signup(config: dict):
             time.sleep(random.uniform(1.5, 2.5))
 
         # Wait for member registration page BEFORE requesting any SMS number!
+        handle_pbandai_challenge(page, window_ctrl=window_ctrl, stage_label="Step 4/7 (Registration form)")
         page.locator("#First_name").filter(visible=True).first.wait_for(state="visible", timeout=25000)
 
         # Step 5 & 6: Registration Page + SMS Verification (max 2 phone number attempts)
@@ -1115,7 +1250,7 @@ def run_pbandai_signup(config: dict):
                 sms_input = page.locator("#certification_code").filter(visible=True).first
                 sms_input.wait_for(state="visible", timeout=20000)
 
-                sms_code = poll_sms_code(sms_endpoint, order_id, page, timeout_sec=90)
+                sms_code = poll_sms_code(sms_endpoint, order_id, page, timeout_sec=120)
                 if not sms_code:
                     cancel_sms_order(sms_endpoint, order_id)
                     active_order_id = ""
@@ -1189,6 +1324,9 @@ def run_pbandai_signup(config: dict):
             human_move_and_click(page, final_submit)
             page.wait_for_load_state("domcontentloaded", timeout=30000)
             time.sleep(random.uniform(1.5, 2.5))
+            # The account now exists. Publish the generated password + phone immediately so a
+            # slow/blocked redirect can never cost a successfully created account.
+            report_credentials(password=pbandai_password, phone=verified_phone)
 
         complete_deadline = time.monotonic() + 20.0
         while time.monotonic() < complete_deadline:
@@ -1228,7 +1366,11 @@ def run_pbandai_signup(config: dict):
                 extra_prefs=BROWSER_EXTRA_PREFS,
             ) as browser:
                 ctx = browser.new_context() if hasattr(browser, "new_context") else browser
-                execute_flow(ctx)
+                try:
+                    execute_flow(ctx)
+                except Exception:
+                    capture_failure_artifacts(ctx, "pbandai")
+                    raise
         finally:
             if window_ctrl is not None:
                 window_ctrl.stop()
@@ -1244,7 +1386,11 @@ def run_pbandai_signup(config: dict):
                     locale="en-US",
                     extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
                 )
-                execute_flow(context)
+                try:
+                    execute_flow(context)
+                except Exception:
+                    capture_failure_artifacts(context, "pbandai")
+                    raise
             finally:
                 browser.close()
     else:
@@ -1270,6 +1416,10 @@ def main():
     try:
         run_pbandai_signup(config)
     except Exception as exc:
+        print(
+            "RESULT: " + json.dumps({"ok": False, "code": classify_failure(exc), "message": f"{type(exc).__name__}: {exc}"}),
+            flush=True,
+        )
         report_status("failed", f"{type(exc).__name__}: {exc}")
         sys.exit(1)
 

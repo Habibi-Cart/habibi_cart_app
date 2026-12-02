@@ -18,6 +18,7 @@ const { runTargetSignupTask } = require('./target-signup-task.cjs');
 const { runToppsSignupTask } = require('./topps-signup-task.cjs');
 const { runRiotSignupTask } = require('./riot-signup-task.cjs');
 const { runPbandaiSignupTask } = require('./pbandai-signup-task.cjs');
+const { runPokemonCenterSignupTask } = require('./pokemoncenter-signup-task.cjs');
 const { createCreationStatsReporter } = require('./creation-stats.cjs');
 
 const CLIENT_ID = '8d44c764-f493-4852-b1b8-beb09629be3c';
@@ -1112,8 +1113,9 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       const isToppsTask = task.retailer === 'topps';
       const isRiotTask = task.retailer === 'riot';
       const isPbandaiTask = task.retailer === 'pbandai';
-      const isRetailerTask = isTargetTask || isToppsTask || isRiotTask || isPbandaiTask;
-      const retailerLabel = isPbandaiTask ? 'Premium Bandai' : isRiotTask ? 'Riot' : isToppsTask ? 'Topps' : isTargetTask ? 'Target' : '';
+      const isPokemonCenterTask = task.retailer === 'pokemoncenter';
+      const isRetailerTask = isTargetTask || isToppsTask || isRiotTask || isPbandaiTask || isPokemonCenterTask;
+      const retailerLabel = isPokemonCenterTask ? 'Pokemon Center' : isPbandaiTask ? 'Premium Bandai' : isRiotTask ? 'Riot' : isToppsTask ? 'Topps' : isTargetTask ? 'Target' : '';
       const statsType = isRetailerTask ? task.retailer : 'outlook';
       let creationStatQueued = false;
       const reportTaskCompletion = () => {
@@ -1172,7 +1174,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         return candidates[0]?.url || null;
       };
 
-      if (isRetailerTask) {
+      if (isRetailerTask && !isPokemonCenterTask) {
         const targetMailbox = accounts.find(a =>
           isOutlook(a) && a.email?.toLowerCase() === task.email?.toLowerCase() && a.refreshToken && !a.needsSignIn
         );
@@ -1301,20 +1303,48 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       };
 
       const controller = new AbortController();
+      // Watchdog: a wedged browser (or a hanging IMAP login) used to block every other task
+      // forever because only one signup task may run at a time.
+      const taskStartedAt = Date.now();
+      // Manual CAPTCHA/code waits can legitimately stay quiet for ~5 minutes, so the silence
+      // allowance stays above that.
+      const silenceLimitMs = 8 * 60_000;
+      const totalLimitMs = 25 * 60_000;
+      const watchdogState = { lastProgressAt: Date.now(), stoppedReason: '' };
+      const watchdog = setInterval(() => {
+        if (!activeSignupTasks.has(task.id) || controller.signal.aborted) {
+          clearInterval(watchdog);
+          return;
+        }
+        const silentMs = Date.now() - watchdogState.lastProgressAt;
+        const totalMs = Date.now() - taskStartedAt;
+        if (silentMs > silenceLimitMs) {
+          watchdogState.stoppedReason =
+            `Signup stopped responding for ${Math.round(silentMs / 60000)} minutes. The browser was closed so the task can retry.`;
+          try { controller.abort(); } catch { /* ignore */ }
+        } else if (totalMs > totalLimitMs) {
+          watchdogState.stoppedReason =
+            `Signup exceeded ${Math.round(totalLimitMs / 60000)} minutes. The browser was closed so the task can retry.`;
+          try { controller.abort(); } catch { /* ignore */ }
+        }
+      }, 30_000);
+      if (typeof watchdog.unref === 'function') watchdog.unref();
       activeSignupTasks.set(task.id, { controller, status: 'Starting browser...', accountCreated: false, closeOtpServer, reportTaskCompletion });
 
       if (onSignupProgress) {
         onSignupProgress({
           taskId: task.id,
           stage: 'starting',
-          message: isRetailerTask
-            ? `Queued ${retailerLabel} signup for ${task.email}${otpEndpoint ? ' (Connected Outlook)' : imap ? ` (IMAP: ${imap.email})` : ''}${smsBridge ? ` | SMS: ${smsBridge.providerName}` : ''}`
-            : `Queued signup for ${task.email}${imap ? ` (IMAP: ${imap.email})` : ' (manual verification)'}`,
+          message: isPokemonCenterTask
+            ? `Queued ${retailerLabel} email updates signup for ${task.email}`
+            : isRetailerTask
+              ? `Queued ${retailerLabel} signup for ${task.email}${otpEndpoint ? ' (Connected Outlook)' : imap ? ` (IMAP: ${imap.email})` : ''}${smsBridge ? ` | SMS: ${smsBridge.providerName}` : ''}`
+              : `Queued signup for ${task.email}${imap ? ` (IMAP: ${imap.email})` : ' (manual verification)'}`,
           timestamp: new Date().toISOString()
         });
       }
 
-      const runner = isPbandaiTask ? runPbandaiSignupTask : isRiotTask ? runRiotSignupTask : isToppsTask ? runToppsSignupTask : isTargetTask ? runTargetSignupTask : runSignupTask;
+      const runner = isPokemonCenterTask ? runPokemonCenterSignupTask : isPbandaiTask ? runPbandaiSignupTask : isRiotTask ? runRiotSignupTask : isToppsTask ? runToppsSignupTask : isTargetTask ? runTargetSignupTask : runSignupTask;
       void runner({
         task,
         imap,
@@ -1330,6 +1360,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         },
         onStatus: status => {
           const current = activeSignupTasks.get(task.id);
+          watchdogState.lastProgressAt = Date.now();
           if (current) {
             current.status = status.message;
             if (status.stage === 'account_created' || status.stage === 'completed') {
@@ -1342,12 +1373,14 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
               stage: status.stage,
               message: status.message,
               timestamp: status.timestamp || new Date().toISOString(),
-              ...(status.credentials ? { credentials: status.credentials } : {})
+              ...(status.credentials ? { credentials: status.credentials } : {}),
+              ...(status.code ? { code: status.code } : {})
             });
           }
         }
       }).then(() => {
         closeOtpServer();
+        clearInterval(watchdog);
         activeSignupTasks.delete(task.id);
         reportTaskCompletion();
         if (onSignupProgress) {
@@ -1361,9 +1394,15 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         }
       }).catch(err => {
         closeOtpServer();
+        clearInterval(watchdog);
         const current = activeSignupTasks.get(task.id);
         const alreadyCreated = Boolean(current?.accountCreated);
         activeSignupTasks.delete(task.id);
+        // A watchdog stop is not a user stop: report it as a retryable timeout so the queue
+        // tries again instead of parking the task as terminally stopped.
+        const watchedStop = watchdogState.stoppedReason;
+        const failureMessage = watchedStop || err.message || 'Signup failed';
+        const failureCode = watchedStop ? 'timeout' : err?.code;
         if (onSignupProgress) {
           if (alreadyCreated) {
             reportTaskCompletion();
@@ -1378,9 +1417,10 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
             onSignupProgress({
               taskId: task.id,
               stage: 'failed',
-              message: err.message || 'Signup failed',
+              message: failureMessage,
               status: 'failed',
-              timestamp: new Date().toISOString()
+              timestamp: new Date().toISOString(),
+              ...(failureCode ? { code: failureCode } : {})
             });
           }
         }

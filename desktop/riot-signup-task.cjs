@@ -128,6 +128,7 @@ function runRiotSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onStat
     let stderrBuffer = '';
     let lastStage = 'starting';
     let lastFailureMessage = '';
+    let lastFailureCode = null;
     let isCompleted = false;
 
     child.stdout.setEncoding('utf8');
@@ -139,6 +140,16 @@ function runRiotSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onStat
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
+        if (trimmed.startsWith('RESULT:')) {
+          try {
+            const payload = JSON.parse(trimmed.slice(7).trim());
+            if (payload && typeof payload === 'object' && typeof payload.code === 'string') {
+              lastFailureCode = payload.code;
+            }
+          } catch {
+            // ignore malformed failure payload
+          }
+        }
         if (trimmed.startsWith('CREDENTIALS:')) {
           try {
             const parsed = JSON.parse(trimmed.slice(12).trim());
@@ -204,7 +215,9 @@ function runRiotSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onStat
         resolve({ success: true, stage: lastStage });
       } else {
         const errorMsg = lastFailureMessage || stderr.trim() || `Riot task exited with code ${code} at stage ${lastStage}`;
-        reject(new Error(errorMsg));
+        const failure = new Error(errorMsg);
+        if (lastFailureCode) failure.code = lastFailureCode;
+        reject(failure);
       }
     });
   });

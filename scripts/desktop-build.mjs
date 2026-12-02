@@ -55,6 +55,7 @@ export async function prepareDesktopStage(projectRoot, platform, { requireStatsT
     const toppsSignupHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/topps-signup-task.py')), { level: 9 }).toString('base64');
     const riotSignupHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/riot-signup-task.py')), { level: 9 }).toString('base64');
     const pbandaiSignupHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/pbandai-signup-task.py')), { level: 9 }).toString('base64');
+    const pokemonCenterSignupHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/pokemoncenter-signup-task.py')), { level: 9 }).toString('base64');
     const bundled = await bundle({
       absWorkingDir: projectRoot,
       entryPoints: ['desktop/main.cjs', 'desktop/preload.cjs'],
@@ -76,6 +77,7 @@ export async function prepareDesktopStage(projectRoot, platform, { requireStatsT
         __PACKED_TOPPS_SIGNUP_HELPER__: JSON.stringify(toppsSignupHelper),
         __PACKED_RIOT_SIGNUP_HELPER__: JSON.stringify(riotSignupHelper),
         __PACKED_PBANDAI_SIGNUP_HELPER__: JSON.stringify(pbandaiSignupHelper),
+        __PACKED_POKEMONCENTER_SIGNUP_HELPER__: JSON.stringify(pokemonCenterSignupHelper),
         __HABIBI_STATS_INGEST_TOKEN__: JSON.stringify(statsIngestToken)
       }
     });

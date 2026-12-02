@@ -97,6 +97,15 @@ BROWSER_EXTRA_PREFS = {
     "intl.accept_languages": "en-US, en",
     "intl.locale.requested": "en-US",
     "javascript.use_us_english_locale": True,
+    # Keep the parked (moved off-screen) window rendering like a foreground window.
+    # Firefox occlusion tracking + background timer throttling stall the CAPTCHA
+    # "press & hold" progress animation, which makes holds look too short.
+    "widget.windows.window_occlusion_tracking.enabled": False,
+    "widget.windows.window_occlusion_tracking.max_optimized_window_size": 0,
+    "widget.windows.window_occlusion_tracking.min_optimized_window_size": 0,
+    "dom.min_background_timeout_value": 4,
+    "dom.timeout.enable_budget_timer_throttling": False,
+    "dom.timeout.background_throttling_max_budget": -1,
 }
 
 
@@ -132,17 +141,112 @@ def sanitize_recording_url(raw_url):
     return urlunsplit((parts.scheme, parts.netloc, parts.path, safe_query, ""))
 
 
-def has_challenge_frame(page) -> bool:
+def _on_screen_box(box, min_width=12, min_height=12) -> bool:
+    """True when a bounding box looks like a real, on-screen, clickable target."""
+    if not box:
+        return False
+    if box.get("width", 0) < min_width or box.get("height", 0) < min_height:
+        return False
+    return box.get("x", 0) > -5000 and box.get("y", 0) > -5000
+
+
+def _visible_challenge_frame(page):
+    """Return the frame element of the first attached *and* visibly sized challenge iframe."""
     try:
-        for frame in page.frames:
-            if CAPTCHA_IFRAME_RE.search(frame.url or ""):
-                return True
+        frames = list(page.frames)
+    except Exception:
+        return None
+    for frame in frames:
+        try:
+            if frame == page.main_frame:
+                continue
+            if not CAPTCHA_IFRAME_RE.search(frame.url or ""):
+                continue
+            if frame.is_detached():
+                continue
+            element = frame.frame_element()
+            if not element:
+                continue
+            if _on_screen_box(element.bounding_box(), 40, 30):
+                return element
+        except Exception:
+            continue
+    return None
+
+
+def has_challenge_frame(page) -> bool:
+    """Return True only when an interactive challenge is actually rendered on screen.
+
+    A solved PerimeterX/FunCaptcha widget is frequently left attached but hidden, so a
+    plain frame-URL match reports "still blocked" after success and burns every retry.
+    """
+    if _visible_challenge_frame(page) is not None:
+        return True
+    try:
         frames_loc = page.locator(
-            'iframe[src*="arkose" i], iframe[src*="funcaptcha" i], iframe[title*="challenge" i], iframe[title*="captcha" i]'
-        )
-        return frames_loc.filter(visible=True).count() > 0
+            'iframe[src*="arkose" i], iframe[src*="funcaptcha" i], iframe[title*="challenge" i], '
+            'iframe[title*="captcha" i], iframe[src*="px-captcha" i]'
+        ).filter(visible=True)
+        for index in range(min(frames_loc.count(), 4)):
+            if _on_screen_box(frames_loc.nth(index).bounding_box(), 40, 30):
+                return True
+        prompt = page.get_by_text(re.compile(r"press\s*(?:&|and)\s*hold", re.I)).filter(visible=True)
+        for index in range(min(prompt.count(), 3)):
+            if _on_screen_box(prompt.nth(index).bounding_box(), 40, 20):
+                return True
     except Exception:
         return False
+    return False
+
+
+CODE_REJECTED_RE = re.compile(
+    r"code (?:is|was)?\s*(?:not valid|invalid|incorrect|expired|wrong)|"
+    r"(?:that|this) code (?:didn'?t|doesn'?t|isn'?t) work|"
+    r"try (?:a )?(?:different|another|new) code|"
+    r"we (?:couldn'?t|could not|can'?t|cannot) verify",
+    re.IGNORECASE,
+)
+
+EMAIL_REJECTED_RE = re.compile(
+    r"already (?:in use|added|registered|exists|taken)|"
+    r"can(?:'t|not) use (?:this|that) email|"
+    r"(?:this|that) email (?:address )?is not available|"
+    r"use (?:a )?(?:different|another) email",
+    re.IGNORECASE,
+)
+
+
+def _visible_error_text(page, pattern):
+    """Return the first visible alert/error text that matches ``pattern``."""
+    for frame in page.frames:
+        try:
+            candidates = [
+                frame.locator('[role="alert"], [aria-live="assertive"], [data-testid*="error" i], .error, .error-message'),
+                frame.get_by_text(pattern).filter(visible=True),
+            ]
+            for loc in candidates:
+                for index in range(min(loc.count(), 4)):
+                    try:
+                        text = (loc.nth(index).inner_text(timeout=600) or "").strip().replace("\n", " ")
+                    except Exception:
+                        continue
+                    if text and pattern.search(text):
+                        return text[:180]
+        except Exception:
+            continue
+    return None
+
+
+def _code_entry_visible(page) -> bool:
+    for frame in page.frames:
+        try:
+            if frame.locator(
+                'input[id^="codeEntry-"], input[autocomplete="one-time-code"]'
+            ).filter(visible=True).count() > 0:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def check_signup_blocked(page, stage):
@@ -598,7 +702,7 @@ def _extract_text_from_message(msg):
     return "\n".join(parts)
 
 
-def fetch_verification_code_from_imap(imap_config, minutes_back=10, verbose=True):
+def fetch_verification_code_from_imap(imap_config, minutes_back=10, verbose=True, skip=()):
     if not imap_config or not imap_config.get("email") or not imap_config.get("password"):
         report_status("imap_skip", "No IMAP credentials configured for auto verification code.")
         return None
@@ -612,7 +716,7 @@ def fetch_verification_code_from_imap(imap_config, minutes_back=10, verbose=True
         report_status("imap_connecting", f"Checking IMAP {server}:{port} ({email_addr}) for verification code...")
     mail = None
     try:
-        mail = imaplib.IMAP4_SSL(server, port)
+        mail = imaplib.IMAP4_SSL(server, port, timeout=20)
         mail.login(email_addr, password)
         mail.select("INBOX")
         since = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
@@ -644,7 +748,7 @@ def fetch_verification_code_from_imap(imap_config, minutes_back=10, verbose=True
                 continue
             body = _extract_text_from_message(msg)
             match = VERIFICATION_CODE_RE.search(body)
-            if match:
+            if match and match.group(1) not in skip:
                 code = match.group(1)
                 mail.store(msg_id, "+FLAGS", "\\Seen")
                 report_status("code_found", f"Verification code retrieved from {email_addr}!")
@@ -662,114 +766,179 @@ def fetch_verification_code_from_imap(imap_config, minutes_back=10, verbose=True
 
 
 def find_challenge_iframe_handle(page):
+    return _visible_challenge_frame(page)
+
+
+def _hold_challenge_button(page, x, y, min_hold=12.0, max_hold=20.0):
+    """Press and hold the challenge button while sampling state, then release.
+
+    Returns ``(solved, held_seconds)``. The hold never ends before ``min_hold`` because a
+    short press-and-hold is exactly what PerimeterX reports as a failed attempt.
+    """
+    page.mouse.move(x, y, steps=random.randint(6, 12))
+    time.sleep(random.uniform(0.10, 0.22))
+    page.mouse.down()
+    started = time.monotonic()
+    solved = False
     try:
-        for frame in page.frames:
-            if CAPTCHA_IFRAME_RE.search(frame.url or ""):
-                el = frame.frame_element()
-                if el:
-                    return el
-        candidates = page.locator(
-            'iframe[src*="arkose" i], iframe[src*="funcaptcha" i], iframe[title*="challenge" i], iframe[title*="captcha" i]'
-        )
-        for i in range(candidates.count()):
-            el = candidates.nth(i).element_handle()
-            if el:
-                return el
-    except Exception:
-        pass
-    return None
+        while True:
+            held = time.monotonic() - started
+            if held >= max_hold:
+                break
+            # Tiny pointer activity keeps the widget awake without leaving the target.
+            if random.random() < 0.45:
+                try:
+                    page.mouse.move(x + random.uniform(-1.5, 1.5), y + random.uniform(-1.5, 1.5), steps=2)
+                except Exception:
+                    pass
+            page.wait_for_timeout(400)
+            if held >= min_hold and not has_challenge_frame(page):
+                solved = True
+                break
+    finally:
+        try:
+            page.mouse.move(x, y, steps=2)
+        except Exception:
+            pass
+        page.mouse.up()
+    return solved, time.monotonic() - started
 
 
-def find_challenge_button_box(page, iframe_handle):
-    try:
-        for frame in page.frames:
-            if CAPTCHA_IFRAME_RE.search(frame.url or ""):
-                btn = frame.locator(
-                    '#px-captcha, [role="button"], button, [aria-label*="hold" i], [aria-label*="press" i]'
-                ).filter(visible=True)
-                if btn.count() > 0:
-                    b = btn.first.bounding_box()
-                    if b and b["width"] > 10 and b["height"] > 10:
-                        return b
-    except Exception:
-        pass
-    try:
-        return iframe_handle.bounding_box()
-    except Exception:
-        return None
-
-
-def solve_captcha_interactively(page, window_ctrl=None, max_wait_seconds=90):
+def solve_captcha_interactively(page, window_ctrl=None, max_wait_seconds=140):
     report_status("captcha_detected", "Step 7/10: CAPTCHA detected. Attempting automated press-and-hold...")
     deadline = time.monotonic() + max_wait_seconds
     press_attempts = 0
-    while time.monotonic() < deadline and press_attempts < 3:
-        iframe = find_challenge_iframe_handle(page)
-        if iframe is None:
+    max_auto_attempts = 4
+    escalated = False
+
+    while time.monotonic() < deadline and press_attempts < max_auto_attempts:
+        if not has_challenge_frame(page):
             report_status("captcha_cleared", "CAPTCHA challenge cleared.")
             return True
+
+        box = find_challenge_button_box(page)
+        if box is None:
+            page.wait_for_timeout(700)
+            box = find_challenge_button_box(page)
+        if box is None:
+            # Nothing clickable yet (widget still mounting). Keep watching, do not burn an attempt.
+            page.wait_for_timeout(700)
+            continue
+
+        press_attempts += 1
+        target_x = box["x"] + box["width"] * random.uniform(0.35, 0.65)
+        target_y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
+
+        # Approach the button from outside instead of pre-clicking it: a quick press/release
+        # registers as a failed hold and resets the progress ring.
         try:
-            box = find_challenge_button_box(page, iframe)
-            if box:
-                attempt_num = press_attempts + 1
-                target_x = box["x"] + box["width"] * random.uniform(0.38, 0.62)
-                target_y = box["y"] + box["height"] * random.uniform(0.38, 0.62)
+            page.mouse.move(
+                target_x + random.uniform(60, 150),
+                target_y + random.uniform(40, 110),
+                steps=random.randint(6, 12),
+            )
+            time.sleep(random.uniform(0.25, 0.60))
+        except Exception:
+            pass
 
-                # Extra initial click to focus/activate the challenge button before press-and-hold
-                report_status("captcha_click", f"CAPTCHA attempt {attempt_num}/3: initial click to focus challenge...")
-                page.mouse.move(target_x, target_y)
-                time.sleep(random.uniform(0.15, 0.30))
-                page.mouse.down()
-                time.sleep(random.uniform(0.08, 0.16))
-                page.mouse.up()
-                time.sleep(random.uniform(0.55, 0.95))
+        report_status(
+            "captcha_hold",
+            f"CAPTCHA attempt {press_attempts}/{max_auto_attempts}: pressing and holding the challenge button...",
+        )
+        solved, held = _hold_challenge_button(page, target_x, target_y)
+        report_status(
+            "captcha_wait",
+            f"CAPTCHA attempt {press_attempts}/{max_auto_attempts} released after {held:.1f}s; checking result...",
+        )
+        time.sleep(random.uniform(2.0, 3.2))
 
-                # Press and hold
-                hold_x = target_x + random.uniform(-2.5, 2.5)
-                hold_y = target_y + random.uniform(-2.5, 2.5)
-                hold_seconds = random.uniform(8.0, 12.0)
-                report_status("captcha_hold", f"CAPTCHA attempt {attempt_num}/3: pressing and holding for {hold_seconds:.1f}s...")
-                page.mouse.move(hold_x, hold_y)
-                time.sleep(random.uniform(0.10, 0.22))
-                page.mouse.down()
-                time.sleep(hold_seconds)
-                page.mouse.up()
-                press_attempts += 1
-                report_status("captcha_wait", f"CAPTCHA attempt {press_attempts}/3 released; checking if solved...")
-                time.sleep(random.uniform(2.5, 4.0))
-                continue
-        except Exception as exc:
-            report_status("captcha_retry", f"CAPTCHA interaction error ({type(exc).__name__}), retrying...")
-        page.wait_for_timeout(500)
+        if solved or not has_challenge_frame(page):
+            report_status("captcha_cleared", "CAPTCHA challenge cleared.")
+            return True
 
-    if find_challenge_iframe_handle(page) is None:
+        # Two silent attempts are enough. Escalate to the user instead of failing the task,
+        # otherwise a solvable captcha costs a proxy rotation and a whole retry cycle.
+        if press_attempts >= 2 and not escalated and window_ctrl is not None and window_ctrl.is_hidden:
+            escalated = True
+            report_status(
+                "captcha_manual",
+                "CAPTCHA is resisting automation — showing the browser so it can be completed manually...",
+            )
+            try:
+                window_ctrl.reveal()
+            except Exception:
+                pass
+
+    if not has_challenge_frame(page):
         report_status("captcha_cleared", "CAPTCHA challenge cleared.")
         return True
 
     if window_ctrl is not None and window_ctrl.is_hidden:
+        try:
+            window_ctrl.reveal()
+        except Exception:
+            pass
         report_status(
             "captcha_manual",
-            "CAPTCHA still active — click 'Show Browser' to complete it, or rotating proxy in 25s...",
+            "CAPTCHA still active — the browser is now visible; complete the challenge to continue...",
         )
-        grace_deadline = time.monotonic() + 25
-        while time.monotonic() < grace_deadline:
-            if find_challenge_iframe_handle(page) is None:
-                report_status("captcha_cleared", "CAPTCHA challenge cleared.")
-                return True
-            if not window_ctrl.is_hidden:
-                break
-            page.wait_for_timeout(500)
-        if window_ctrl.is_hidden:
-            raise RuntimeError("CAPTCHA could not be solved while browser was hidden; rotating proxy to retry.")
+        manual_deadline = time.monotonic() + 180
+    else:
+        report_status("captcha_manual", "CAPTCHA still active — please complete it in the browser to continue...")
+        manual_deadline = time.monotonic() + 300
 
-    report_status("captcha_manual", "CAPTCHA still active — please complete it in the browser to continue...")
-    manual_deadline = time.monotonic() + 300
     while time.monotonic() < manual_deadline:
-        if find_challenge_iframe_handle(page) is None:
-            report_status("captcha_cleared", "CAPTCHA challenge cleared manually.")
+        if not has_challenge_frame(page):
+            report_status("captcha_cleared", "CAPTCHA challenge cleared.")
             return True
         page.wait_for_timeout(500)
-    raise RuntimeError("CAPTCHA manual verification timed out.")
+
+    raise RuntimeError("CAPTCHA verification timed out waiting for manual completion.")
+
+
+def find_challenge_button_box(page, iframe_handle=None):
+    """Locate the press-and-hold target, preferring the real button over the iframe box."""
+    scopes = [page]
+    try:
+        scopes.extend(frame for frame in page.frames if frame != page.main_frame)
+    except Exception:
+        pass
+
+    # 1) The actual "Press & Hold" control (on-page or inside the challenge frame).
+    for scope in scopes:
+        try:
+            btn = scope.get_by_role("button", name=re.compile(r"press\s*(?:&|and)\s*hold", re.I)).filter(visible=True)
+            if btn.count() > 0:
+                box = btn.first.bounding_box()
+                if _on_screen_box(box, 20, 15):
+                    return box
+        except Exception:
+            pass
+
+    # 2) Any hold/press-labelled or #px-captcha control.
+    for scope in scopes:
+        try:
+            btn = scope.locator(
+                '#px-captcha button, #px-captcha [role="button"], [role="button"][aria-label*="hold" i], '
+                '[aria-label*="hold" i], [aria-label*="press" i], #px-captcha'
+            ).filter(visible=True)
+            for index in range(min(btn.count(), 3)):
+                box = btn.nth(index).bounding_box()
+                if _on_screen_box(box, 20, 15):
+                    return box
+        except Exception:
+            pass
+
+    # 3) Fall back to the visible challenge iframe; the caller samples its middle band.
+    element = iframe_handle or _visible_challenge_frame(page)
+    if element is not None:
+        try:
+            box = element.bounding_box()
+            if _on_screen_box(box, 40, 30):
+                return box
+        except Exception:
+            pass
+    return None
 
 
 def _find_visible_enabled(page, frame_fn):
@@ -790,7 +959,16 @@ def handle_backup_email_screen(page, backup_email, timeout=120):
     deadline = time.monotonic() + timeout
     cta_clicked = False
     while time.monotonic() < deadline:
+        # Microsoft sometimes skips this screen entirely (or already moved on to the code
+        # entry); never sit here polling for two minutes when that happens.
+        if _code_entry_visible(page) or is_post_signup_url(page.url):
+            report_status("backup_email_skipped", "Backup email step was skipped by Microsoft; continuing...")
+            return True
         try:
+            rejected = _visible_error_text(page, EMAIL_REJECTED_RE)
+            if rejected:
+                report_status("backup_email_rejected", f"Backup email was rejected: {rejected}")
+                return False
             email_field = _find_visible_enabled(
                 page,
                 lambda f: f.locator(
@@ -868,6 +1046,118 @@ def is_post_signup_url(url: str) -> bool:
         "myaccount.microsoft.com",
         "privacynotice.account.microsoft.com"
     ))
+
+
+def _enter_verification_code(page, code) -> bool:
+    """Type a verification code into the code screen (single input or split boxes) and submit."""
+    fields = []
+    for frame in page.frames:
+        try:
+            split = frame.locator('input[id^="codeEntry-"]').filter(visible=True)
+            if split.count() >= 4:
+                fields = [split.nth(index) for index in range(split.count())]
+                break
+            single = frame.locator(
+                'input[autocomplete="one-time-code"], input[aria-label*="code" i]'
+            ).filter(visible=True)
+            if single.count() > 0:
+                fields = [single.first]
+                break
+        except Exception:
+            continue
+    if not fields:
+        report_status("code_error", "Verification code input disappeared before entry.")
+        return False
+    try:
+        if len(fields) == 1:
+            human_move_and_click(page, fields[0])
+            time.sleep(0.2)
+            page.keyboard.type(code)
+        else:
+            for index, digit in enumerate(code[:len(fields)]):
+                human_move_and_click(page, fields[index])
+                time.sleep(0.1)
+                page.keyboard.type(digit)
+                time.sleep(0.1)
+
+        submit = _find_visible_enabled(
+            page,
+            lambda f: f.get_by_role("button", name=re.compile(r"Next|Verify|Continue|Submit", re.I)),
+        )
+        if submit is not None:
+            human_move_and_click(page, submit)
+        time.sleep(2.0)
+        return True
+    except Exception as exc:
+        report_status("code_error", f"Failed entering code: {type(exc).__name__}")
+        return False
+
+
+def _wait_for_code_acceptance(page, timeout=40) -> str:
+    """Return 'accepted', 'rejected' or 'unknown' for a submitted verification code."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rejected = _visible_error_text(page, CODE_REJECTED_RE)
+        if rejected:
+            report_status("code_reject_text", f"Verification code rejected: {rejected}")
+            return "rejected"
+
+        context = getattr(page, "context", None)
+        pages = context.pages if context else [page]
+        for candidate in pages:
+            try:
+                if candidate.is_closed():
+                    continue
+                if is_post_signup_url(candidate.url):
+                    return "accepted"
+            except Exception:
+                continue
+
+        # The code fields disappearing (twice, with no error) means Microsoft accepted it.
+        if not _code_entry_visible(page) and not has_challenge_frame(page):
+            page.wait_for_timeout(900)
+            if not _code_entry_visible(page):
+                return "accepted"
+
+        page.wait_for_timeout(500)
+    return "unknown"
+
+
+def _click_resend_code(page) -> bool:
+    resend_btn = _find_visible_enabled(
+        page,
+        lambda f: f.get_by_role("button", name=re.compile(r"resend|send\s*(?:a\s*new\s*)?code|send\s*again", re.I)),
+    )
+    if resend_btn is None:
+        resend_btn = _find_visible_enabled(
+            page,
+            lambda f: f.get_by_role("link", name=re.compile(r"resend|send\s*(?:a\s*new\s*)?code|send\s*again", re.I)),
+        )
+    if resend_btn is None:
+        resend_btn = _find_visible_enabled(
+            page,
+            lambda f: f.locator('#iResendCode, [data-testid*="resend" i], button:has-text("Resend"), a:has-text("Resend")'),
+        )
+    if resend_btn is None:
+        return False
+    try:
+        human_move_and_click(page, resend_btn)
+        report_status("code_resend", "Clicked 'Resend code' to request a fresh verification code.")
+        return True
+    except Exception:
+        return False
+
+
+def _poll_imap_for_code(imap_config, max_seconds=150, skip=()):
+    if not imap_config or not imap_config.get("email"):
+        return None
+    deadline = time.monotonic() + max_seconds
+    while time.monotonic() < deadline:
+        code = fetch_verification_code_from_imap(imap_config, verbose=False, skip=skip)
+        if code:
+            return code
+        time.sleep(6)
+    return None
 
 
 def handle_verification_code_screen(page, imap_config, timeout=180):
@@ -981,30 +1271,30 @@ def handle_verification_code_screen(page, imap_config, timeout=180):
         return False
 
     report_status("code_entering", f"Entering {len(code)}-digit code...")
-    try:
-        if len(code_fields) == 1:
-            human_move_and_click(page, code_fields[0])
-            time.sleep(0.2)
-            page.keyboard.type(code)
-        else:
-            for i, digit in enumerate(code[:len(code_fields)]):
-                field = code_fields[i]
-                human_move_and_click(page, field)
-                time.sleep(0.1)
-                page.keyboard.type(digit)
-                time.sleep(0.1)
-
-        submit = _find_visible_enabled(
-            page,
-            lambda f: f.get_by_role("button", name=re.compile(r"Next|Verify|Continue|Submit", re.I))
-        )
-        if submit is not None:
-            human_move_and_click(page, submit)
-        time.sleep(2.0)
-        return True
-    except Exception as exc:
-        report_status("code_error", f"Failed entering code: {type(exc).__name__}")
+    if not _enter_verification_code(page, code):
         return False
+
+    state = _wait_for_code_acceptance(page)
+    if state == "rejected":
+        # A stale code is the most common cause. Ask for a new one and try exactly once more
+        # instead of reporting the account as created on an unverified mailbox.
+        report_status("code_rejected", "Microsoft rejected the code — requesting a fresh code and retrying once...")
+        _click_resend_code(page)
+        time.sleep(6)
+        retry_code = _poll_imap_for_code(imap_config, max_seconds=150, skip={code})
+        if not retry_code:
+            report_status("code_retry_unavailable", "No fresh verification code arrived in the mailbox.")
+            return False
+        report_status("code_entering", f"Entering resent {len(retry_code)}-digit code...")
+        if not _enter_verification_code(page, retry_code):
+            return False
+        state = _wait_for_code_acceptance(page)
+
+    if state == "rejected":
+        return False
+    if state == "accepted":
+        report_status("code_accepted", "Verification code accepted by Microsoft.")
+    return True
 
 
 def wait_for_inbox_opened(page, timeout=75):
@@ -1397,6 +1687,58 @@ class BrowserWindowController:
             self._stop_event.wait(0.08 if self.is_hidden else 0.35)
 
 
+DIAG_DIR = Path(
+    os.environ.get("TEMP") or os.environ.get("TMP") or os.path.expanduser("~"),
+    "habibi-diag",
+)
+
+PROXY_FAILURE_RE = re.compile(
+    r"net::err_(?:proxy|tunnel|connection_(?:reset|refused|closed|aborted))|proxy|"
+    r"soft block|access denied|too many (?:requests|attempts)",
+    re.IGNORECASE,
+)
+
+
+def capture_failure_artifacts(browser_context, label="outlook"):
+    """Save a screenshot + page URL of whatever was on screen when a task failed."""
+    try:
+        pages = [p for p in browser_context.pages if not p.is_closed()]
+    except Exception:
+        return None
+    if not pages:
+        return None
+    page = pages[-1]
+    try:
+        DIAG_DIR.mkdir(parents=True, exist_ok=True)
+        path = DIAG_DIR / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
+        page.screenshot(path=str(path), full_page=False)
+        report_status("diag", f"{path} | {sanitize_recording_url(page.url)}")
+        return str(path)
+    except Exception:
+        return None
+
+
+def classify_failure(exc, stage="") -> str:
+    """Map a worker exception to a stable failure code the desktop app can retry on."""
+    text = f"{type(exc).__name__}: {exc} [{stage}]"
+    lowered = text.lower()
+    if "browser window was closed" in lowered or "browser was closed" in lowered:
+        return "closed"
+    if re.search(r"already exists|already registered|already in use", lowered):
+        return "exists"
+    if "captcha" in lowered or "verification timed out" in lowered:
+        return "captcha"
+    if "sms" in lowered:
+        return "sms"
+    if "verification code" in lowered or ("code" in lowered and "otp" in lowered):
+        return "otp"
+    if PROXY_FAILURE_RE.search(text):
+        return "proxy"
+    if "timeout" in lowered or "timed out" in lowered:
+        return "timeout"
+    return "unknown"
+
+
 def run_signup_task(config: dict):
     first_name = config.get("firstName") or "User"
     last_name = config.get("lastName") or "Account"
@@ -1466,6 +1808,15 @@ def run_signup_task(config: dict):
         human_move_and_click(signup_page, signup_page.locator('button[data-testid="primaryButton"]'))
         wait_with_block_detection(signup_page, "after_email", 4, 8)
 
+        taken = _visible_error_text(
+            signup_page,
+            re.compile(r"already (?:has|have|is|in use|registered|taken|exists)|someone already", re.I),
+        )
+        if taken:
+            # The handle exists already. Retrying through three proxies cannot fix that.
+            report_status("existing_account", f"Microsoft rejected the email handle: {taken}")
+            raise RuntimeError(f"Outlook account already exists for {handle}@outlook.com.")
+
         # Step 5: Password
         report_status("password", "Step 5/10: Entering account password...")
         password_input = find_signup_input(signup_page, "password")
@@ -1499,11 +1850,26 @@ def run_signup_task(config: dict):
         signup_page.wait_for_load_state("domcontentloaded")
         time.sleep(2)
         report_status("backup_email", f"Step 8/10: Handling backup email ({backup_email})...")
-        handle_backup_email_screen(signup_page, backup_email)
+        backup_email_ok = handle_backup_email_screen(signup_page, backup_email)
+        if not backup_email_ok:
+            # Not fatal on its own (Microsoft sometimes rejects/skips it), but the account is
+            # unusable for recovery, so surface it instead of silently continuing.
+            report_status(
+                "backup_email_warning",
+                "Backup email was not accepted. Use an unused backup address so the account can be recovered.",
+            )
 
         signup_page.wait_for_load_state("domcontentloaded")
         report_status("verification_code", "Step 8/10: Waiting for verification code screen & IMAP code...")
-        handle_verification_code_screen(signup_page, imap_config)
+        verified = handle_verification_code_screen(signup_page, imap_config)
+        if not verified:
+            # Do not report a created account we never verified: this used to emit
+            # account_created even when the code was rejected, producing dead accounts
+            # and false creation stats.
+            raise RuntimeError(
+                "Outlook verification code was not accepted, so the account was not confirmed. "
+                "Check the mailbox or click Show Browser and enter the code manually, then retry."
+            )
 
         # Handle KMSI ("Stay signed in?") prompt if it appears
         report_status("kmsi", "Step 9/10: Checking for 'Stay signed in?' prompt...")
@@ -1512,7 +1878,17 @@ def run_signup_task(config: dict):
             report_status("kmsi_clicked", "Dismissed 'Stay signed in?' prompt.")
 
         # Step 9: Wait for Inbox / Account landing
-        wait_for_inbox_opened(signup_page, timeout=60)
+        landed = wait_for_inbox_opened(signup_page, timeout=75)
+        if not landed:
+            try:
+                landed = is_post_signup_url(signup_page.url)
+            except Exception:
+                landed = False
+        if not landed:
+            report_status(
+                "inbox_unconfirmed",
+                "Account verification completed but the mailbox did not open in time; continuing.",
+            )
 
         # Mark account created immediately so even if test email fails or browser closes,
         # the task is GUARANTEED to resolve as completed!
@@ -1552,7 +1928,11 @@ def run_signup_task(config: dict):
                 locale="en-US",
                 extra_prefs=BROWSER_EXTRA_PREFS,
             ) as browser:
-                execute_flow(browser)
+                try:
+                    execute_flow(browser)
+                except Exception:
+                    capture_failure_artifacts(browser, "outlook")
+                    raise
         finally:
             if window_ctrl is not None:
                 window_ctrl.stop()
@@ -1568,7 +1948,11 @@ def run_signup_task(config: dict):
                     locale="en-US",
                     extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
                 )
-                execute_flow(context)
+                try:
+                    execute_flow(context)
+                except Exception:
+                    capture_failure_artifacts(context, "outlook")
+                    raise
             finally:
                 browser.close()
     else:
@@ -1603,9 +1987,14 @@ def main():
     try:
         run_signup_task(config)
     except SignupBlockedError as exc:
+        print("RESULT: " + json.dumps({"ok": False, "code": "proxy", "message": str(exc)}), flush=True)
         report_status("blocked", str(exc))
         sys.exit(2)
     except Exception as exc:
+        print(
+            "RESULT: " + json.dumps({"ok": False, "code": classify_failure(exc), "message": f"{type(exc).__name__}: {exc}"}),
+            flush=True,
+        )
         report_status("failed", f"{type(exc).__name__}: {exc}")
         sys.exit(1)
 
