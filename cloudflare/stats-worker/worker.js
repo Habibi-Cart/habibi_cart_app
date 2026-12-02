@@ -3,7 +3,8 @@ const TYPES = {
   target: { channelId: '1577117296319660062', label: 'Target Accounts' },
   topps: { channelId: '1577117297477292214', label: 'Topps Accounts' },
   riot: { channelId: '1577117299284905994', label: 'Riot Accounts' },
-  pbandai: { channelId: '1577117300207652946', label: 'Bandai Accounts' }
+  pbandai: { channelId: '1577117300207652946', label: 'Bandai Accounts' },
+  pokemoncenter: { channelId: '1577787981635518585', label: 'PKC Newsletter' }
 };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;

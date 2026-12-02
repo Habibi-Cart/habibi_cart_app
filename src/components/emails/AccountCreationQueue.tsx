@@ -24,7 +24,11 @@ import {
 import { useContextMenu } from '../common/ContextMenu';
 import { EmailDialog } from './EmailAccountEditor';
 import { useProfileStore } from '../../store/useProfileStore';
-import { formatProxyLine } from '../../utils/batchProfileGenerator';
+import {
+  buildBatchAccountEntries,
+  formatProxyLine,
+  parseBatchAccountEmailLines
+} from '../../utils/batchProfileGenerator';
 import {
   CREATION_TASK_SORT_OPTIONS,
   applyTaskUpdateWithCompletionOrder,
@@ -53,6 +57,7 @@ import {
   RetailerBrandIcon,
   assignProxyGroupToTasks,
   hideBrowserStorageKey,
+  loadProxyPoolForGroup,
   maxStoredTaskLogs,
   maxTaskAttempts,
   proxyGroupDisplay,
@@ -486,9 +491,14 @@ export function AccountCreationQueue({
   const [newGroup, setNewGroup] = useState(false);
   const [renamingGroupId, setRenamingGroupId] = useState('');
   const [renameDraft, setRenameDraft] = useState('');
-  const [addMode, setAddMode] = useState<'from-emails' | 'single'>('from-emails');
+  const [addMode, setAddMode] = useState<'from-emails' | 'batch' | 'single'>('from-emails');
   const [importEmailGroupId, setImportEmailGroupId] = useState('');
   const [importSelectedIds, setImportSelectedIds] = useState<Set<string>>(new Set());
+  const [batchText, setBatchText] = useState('');
+  const [batchUseSharedPassword, setBatchUseSharedPassword] = useState(false);
+  const [batchSharedPassword, setBatchSharedPassword] = useState('');
+  const [batchProxyGroupId, setBatchProxyGroupId] = useState('');
+  const [batchImapAccountId, setBatchImapAccountId] = useState('');
   const [singleProxyGroupId, setSingleProxyGroupId] = useState('');
   const [singleImapAccountId, setSingleImapAccountId] = useState('');
   const [singleWarmup, setSingleWarmup] = useState(true);
@@ -1122,6 +1132,8 @@ export function AccountCreationQueue({
 
   function closeForm() {
     setError('');
+    setBatchText('');
+    setBatchSharedPassword('');
     if (newGroup) setNewGroup(false);
     else onCloseTask();
   }
@@ -1267,6 +1279,70 @@ export function AccountCreationQueue({
       status: 'pending'
     };
     appendTasks([task], 'pending');
+  }
+
+  async function handleAddBatchEmails(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!group) return;
+    const existingEmails = new Set(group.tasks.map(t => t.email.toLowerCase()));
+    const parsed = parseBatchAccountEmailLines(batchText, existingEmails);
+    if (parsed.entries.length === 0) {
+      if (parsed.duplicateCount > 0 && parsed.invalidLines.length === 0) {
+        setError(`All pasted emails already exist in this ${retailerName} group.`);
+      } else {
+        setError('Paste at least one valid email (email:password or email, one per line).');
+      }
+      return;
+    }
+
+    const needsPassword = selectedRetailer !== 'pokemoncenter';
+    if (needsPassword && parsed.withoutPasswordCount > 0 && batchUseSharedPassword && !batchSharedPassword.trim()) {
+      setError('Enter a shared password, or turn off shared password to generate random passwords.');
+      return;
+    }
+
+    const proxyLines = batchProxyGroupId ? await loadProxyPoolForGroup(batchProxyGroupId, proxies) : [];
+    const generated = buildBatchAccountEntries({
+      entries: parsed.entries,
+      passwordMode: batchUseSharedPassword ? 'shared' : 'random',
+      sharedPassword: batchSharedPassword,
+      needsPassword,
+      proxyGroupId: batchProxyGroupId || undefined,
+      proxyLines
+    });
+
+    const addedAt = Date.now();
+    const explicitImap = batchImapAccountId
+      ? accounts?.find(a => a.id === batchImapAccountId)
+      : undefined;
+
+    const toAdd: AccountTask[] = generated.map((entry, idx) => {
+      const matchedImap = explicitImap ?? accounts?.find(a => a.email.toLowerCase() === entry.email);
+      return {
+        id: crypto.randomUUID(),
+        retailer: selectedRetailer,
+        email: entry.email,
+        password: entry.password,
+        smsProvider: selectedRetailer === 'pbandai' ? (singleSmsProvider || undefined) : undefined,
+        firstName: entry.firstName,
+        lastName: entry.lastName,
+        birthdate: entry.birthdate,
+        proxy: entry.proxy,
+        proxyGroupId: entry.proxyGroupId,
+        imapAccountId: matchedImap?.id,
+        imapEmail: matchedImap?.email,
+        warmupEnabled: singleWarmup,
+        addedAt: addedAt + idx,
+        status: 'pending'
+      };
+    });
+
+    appendTasks(toAdd, 'pending');
+    const skippedParts: string[] = [];
+    if (parsed.duplicateCount > 0) skippedParts.push(`${parsed.duplicateCount} duplicate`);
+    if (parsed.invalidLines.length > 0) skippedParts.push(`${parsed.invalidLines.length} invalid`);
+    const skippedSuffix = skippedParts.length ? ` (${skippedParts.join(', ')} skipped)` : '';
+    showToast(`Added ${toAdd.length} ${retailerName} ${toAdd.length === 1 ? 'task' : 'tasks'} to ${group.name}${skippedSuffix}.`);
   }
 
   function handleImportFromCreatedEmails() {
@@ -1482,7 +1558,6 @@ export function AccountCreationQueue({
           </div>
           <ul className="account-retailer-list">
             {RETAILERS.map(retailer => {
-              const count = queue.groups.filter(g => g.retailer === retailer.id).length;
               const isSelected = selectedRetailer === retailer.id;
               return (
                 <li
@@ -1515,7 +1590,6 @@ export function AccountCreationQueue({
                       setError('');
                     }}
                   >
-                    {retailer.enabled && <span className="account-retailer-count">{count}</span>}
                     <span className="account-retailer-icon">
                       <RetailerBrandIcon retailer={retailer.id} size={22} />
                     </span>
@@ -2310,7 +2384,7 @@ export function AccountCreationQueue({
         <EmailDialog
           title={`Add ${retailerName} account task`}
           onClose={closeForm}
-          className={addMode === 'from-emails' ? 'w-[min(48rem,calc(100%-2rem))]' : 'w-[min(38rem,calc(100%-2rem))]'}
+          className={addMode === 'single' ? 'w-[min(38rem,calc(100%-2rem))]' : 'w-[min(48rem,calc(100%-2rem))]'}
         >
           <div className="email-task-modes mb-3" role="group" aria-label="Task source">
             <button
@@ -2320,6 +2394,14 @@ export function AccountCreationQueue({
               onClick={() => { setError(''); setAddMode('from-emails'); }}
             >
               From Created Emails
+            </button>
+            <button
+              type="button"
+              className="email-control"
+              aria-pressed={addMode === 'batch'}
+              onClick={() => { setError(''); setAddMode('batch'); }}
+            >
+              Batch emails
             </button>
             <button
               type="button"
@@ -2448,7 +2530,135 @@ export function AccountCreationQueue({
                 </>
               )}
             </div>
-          ) : (
+          ) : addMode === 'batch' ? (() => {
+            const batchExisting = new Set(group.tasks.map(t => t.email.toLowerCase()));
+            const batchPreview = parseBatchAccountEmailLines(batchText, batchExisting);
+            return (
+              <form className="space-y-3" onSubmit={e => void handleAddBatchEmails(e)}>
+                <label className="email-form-field">
+                  Emails (one per line — email:password or email)
+                  <textarea
+                    className="email-field font-mono text-xs min-h-[150px] resize-y"
+                    rows={7}
+                    value={batchText}
+                    onChange={e => { setError(''); setBatchText(e.target.value); }}
+                    placeholder={'alex.smith@outlook.com:MyPassword123!\njordan.lee@outlook.com'}
+                    autoFocus
+                  />
+                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs email-muted">
+                  <span>Random first name, last name, and birthday are generated for every email.</span>
+                  {batchText.trim() && (
+                    <span className="font-medium text-slate-700 dark:text-slate-200">
+                      {batchPreview.entries.length} ready
+                      {selectedRetailer !== 'pokemoncenter' && batchPreview.withoutPasswordCount > 0
+                        ? ` · ${batchPreview.withoutPasswordCount} without password`
+                        : ''}
+                      {batchPreview.duplicateCount > 0 ? ` · ${batchPreview.duplicateCount} duplicate skipped` : ''}
+                      {batchPreview.invalidLines.length > 0 ? ` · ${batchPreview.invalidLines.length} invalid` : ''}
+                    </span>
+                  )}
+                </div>
+
+                {selectedRetailer !== 'pokemoncenter' && (
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3 space-y-2.5 bg-slate-50/70 dark:bg-slate-800/40">
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 rounded border-slate-300 text-violet-600 focus:ring-violet-500"
+                        checked={batchUseSharedPassword}
+                        onChange={e => { setError(''); setBatchUseSharedPassword(e.target.checked); }}
+                      />
+                      <span className="text-xs">
+                        <strong className="block text-slate-800 dark:text-slate-100">
+                          Use shared password for emails pasted without a password
+                        </strong>
+                        <span className="email-muted">
+                          Off = unique random password generated for each email without :password. Pasted email:password lines always keep their own password.
+                        </span>
+                      </span>
+                    </label>
+                    {batchUseSharedPassword && (
+                      <label className="email-form-field">
+                        Shared password
+                        <input
+                          className="email-field font-mono text-xs"
+                          type="text"
+                          value={batchSharedPassword}
+                          onChange={e => { setError(''); setBatchSharedPassword(e.target.value); }}
+                          placeholder="Enter shared password for emails missing :password"
+                        />
+                      </label>
+                    )}
+                  </div>
+                )}
+
+                <label className="email-form-field">
+                  Proxy Group (distributed across all pasted emails)
+                  <select className="email-field" value={batchProxyGroupId} onChange={e => setBatchProxyGroupId(e.target.value)}>
+                    <option value="">Direct (no proxy)</option>
+                    {proxies?.groups?.map(g => (
+                      <option key={g.id} value={g.id}>{g.name} ({g.count})</option>
+                    ))}
+                  </select>
+                </label>
+
+                {selectedRetailer !== 'target' && selectedRetailer !== 'pokemoncenter' && (
+                  <label className="email-form-field">
+                    Verification IMAP Inbox (optional — auto-matches connected Outlook/IMAP)
+                    <select className="email-field" value={batchImapAccountId} onChange={e => setBatchImapAccountId(e.target.value)}>
+                      <option value="">Auto-match email address (or manual)</option>
+                      {connectedImapAccounts.map(acc => (
+                        <option key={acc.id} value={acc.id}>{acc.email} ({acc.provider})</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {selectedRetailer === 'pbandai' && (
+                  <label className="email-form-field">
+                    SMS Provider
+                    <select
+                      className="email-field"
+                      value={singleSmsProvider}
+                      onChange={e => setSingleSmsProvider(e.target.value as SmsProviderId | '')}
+                    >
+                      <option value="">
+                        Use Default ({smsSettings?.defaultProvider ? smsProviderLabels[smsSettings.defaultProvider] : 'Set in Settings → SMS'})
+                      </option>
+                      {(Object.keys(smsProviderLabels) as SmsProviderId[]).map(id => {
+                        const info = smsSettings?.providers.find(p => p.id === id);
+                        return (
+                          <option key={id} value={id}>
+                            {smsProviderLabels[id]}{info?.configured ? (info.lastBalance ? ` (${info.lastBalance})` : ' (Connected)') : ' (Not connected)'}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      className="rounded border-slate-300 text-violet-600 focus:ring-violet-500"
+                      checked={singleWarmup}
+                      onChange={e => setSingleWarmup(e.target.checked)}
+                    />
+                    <span>Enable post-signup browsing warmup</span>
+                  </label>
+                  <button
+                    type="submit"
+                    className="email-control email-primary"
+                    disabled={batchPreview.entries.length === 0}
+                  >
+                    Add {batchPreview.entries.length || ''} to {group.name}
+                  </button>
+                </div>
+              </form>
+            );
+          })() : (
             <form className="space-y-3" onSubmit={e => void addSingleTask(e)}>
               <label className="email-form-field">
                 Email Address

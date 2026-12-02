@@ -162,3 +162,106 @@ export function generateBatchProfiles({
 
   return profiles;
 }
+
+export interface ParsedBatchAccountEmail {
+  email: string;
+  password: string;
+}
+
+export interface BatchAccountEmailParseResult {
+  entries: ParsedBatchAccountEmail[];
+  withoutPasswordCount: number;
+  duplicateCount: number;
+  invalidLines: string[];
+}
+
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function parseBatchAccountEmailLines(
+  rawText: string,
+  existingEmails?: ReadonlySet<string>
+): BatchAccountEmailParseResult {
+  const entries: ParsedBatchAccountEmail[] = [];
+  const invalidLines: string[] = [];
+  const seen = new Set<string>(existingEmails ? Array.from(existingEmails, e => e.toLowerCase()) : []);
+  let duplicateCount = 0;
+  let withoutPasswordCount = 0;
+
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    const colonIdx = trimmed.indexOf(':');
+    const email = (colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed).trim().toLowerCase();
+    const password = colonIdx >= 0 ? trimmed.slice(colonIdx + 1).trim() : '';
+
+    if (!SIMPLE_EMAIL_RE.test(email)) {
+      invalidLines.push(trimmed);
+      continue;
+    }
+    if (seen.has(email)) {
+      duplicateCount += 1;
+      continue;
+    }
+    seen.add(email);
+    if (!password) withoutPasswordCount += 1;
+    entries.push({ email, password });
+  }
+
+  return { entries, withoutPasswordCount, duplicateCount, invalidLines };
+}
+
+export interface GeneratedBatchAccountEntry {
+  email: string;
+  password?: string;
+  firstName: string;
+  lastName: string;
+  birthdate: TaskBirthdate;
+  proxy?: string;
+  proxyGroupId?: string;
+}
+
+export function buildBatchAccountEntries({
+  entries,
+  passwordMode,
+  sharedPassword = '',
+  needsPassword = true,
+  proxyGroupId,
+  proxyLines = [],
+  random = Math.random
+}: {
+  entries: ParsedBatchAccountEmail[];
+  passwordMode: 'shared' | 'random';
+  sharedPassword?: string;
+  needsPassword?: boolean;
+  proxyGroupId?: string;
+  proxyLines?: string[];
+  random?: () => number;
+}): GeneratedBatchAccountEntry[] {
+  const cleanShared = sharedPassword.trim();
+  return entries.map((entry, idx) => {
+    const firstName = generateRandomFirstName('mixed', random);
+    const lastName = generateRandomLastName(random);
+    const birthdate = generateBirthdate(random);
+
+    let password: string | undefined;
+    if (entry.password) {
+      password = entry.password;
+    } else if (needsPassword) {
+      password = passwordMode === 'shared' && cleanShared
+        ? cleanShared
+        : generateStandardPassword(12, 16, random);
+    }
+
+    const proxy = proxyLines.length > 0 ? proxyLines[idx % proxyLines.length] : undefined;
+    return {
+      email: entry.email,
+      password,
+      firstName,
+      lastName,
+      birthdate,
+      proxy,
+      proxyGroupId: proxyGroupId || undefined
+    };
+  });
+}

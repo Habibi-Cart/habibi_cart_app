@@ -1,12 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildBatchAccountEntries,
   cleanDomainName,
   formatProxyLine,
   generateBirthdate,
   generateHandle,
   generateStandardPassword,
-  generateBatchProfiles
+  generateBatchProfiles,
+  parseBatchAccountEmailLines
 } from '../src/utils/batchProfileGenerator';
 
 test('cleanDomainName cleans leading @, spaces, and path suffixes', () => {
@@ -131,4 +133,74 @@ test('generateBatchProfiles attaches imapAccountId and imapEmail when provided',
     assert.equal(item.imapAccountId, 'acc-imap-123');
     assert.equal(item.imapEmail, 'verifier@icloud.com');
   }
+});
+
+test('parseBatchAccountEmailLines parses email:password and bare emails while skipping duplicates and invalid rows', () => {
+  const raw = [
+    '  Alice@Example.com:Pass:WithColon1!  ',
+    'bob@example.com',
+    'alice@example.com:DuplicateIgnored!',
+    'existing@example.com:KeepOut!',
+    'not-an-email',
+    '',
+    'carol@example.com:Secret99!'
+  ].join('\n');
+
+  const parsed = parseBatchAccountEmailLines(raw, new Set(['existing@example.com']));
+  assert.equal(parsed.entries.length, 3);
+  assert.deepEqual(parsed.entries[0], { email: 'alice@example.com', password: 'Pass:WithColon1!' });
+  assert.deepEqual(parsed.entries[1], { email: 'bob@example.com', password: '' });
+  assert.deepEqual(parsed.entries[2], { email: 'carol@example.com', password: 'Secret99!' });
+  assert.equal(parsed.withoutPasswordCount, 1);
+  assert.equal(parsed.duplicateCount, 2);
+  assert.deepEqual(parsed.invalidLines, ['not-an-email']);
+});
+
+test('buildBatchAccountEntries randomizes names & birthdates, preserves pasted passwords, applies shared/random fallback, and rotates proxies', () => {
+  const entries = [
+    { email: 'one@example.com', password: 'PastedPassword1!' },
+    { email: 'two@example.com', password: '' },
+    { email: 'three@example.com', password: '' }
+  ];
+  const proxyLines = ['192.0.2.10:8000:u1:p1', '192.0.2.11:8000:u2:p2'];
+
+  const withShared = buildBatchAccountEntries({
+    entries,
+    passwordMode: 'shared',
+    sharedPassword: 'SharedFallback99!',
+    needsPassword: true,
+    proxyGroupId: 'grp-1',
+    proxyLines
+  });
+  assert.equal(withShared.length, 3);
+  assert.equal(withShared[0].password, 'PastedPassword1!');
+  assert.equal(withShared[1].password, 'SharedFallback99!');
+  assert.equal(withShared[2].password, 'SharedFallback99!');
+  assert.equal(withShared[0].proxy, proxyLines[0]);
+  assert.equal(withShared[1].proxy, proxyLines[1]);
+  assert.equal(withShared[2].proxy, proxyLines[0]);
+  for (const item of withShared) {
+    assert.ok(item.firstName.length > 0);
+    assert.ok(item.lastName.length > 0);
+    assert.ok(item.birthdate.month >= 1 && item.birthdate.month <= 12);
+    assert.ok(item.birthdate.day >= 1 && item.birthdate.day <= 31);
+    assert.equal(item.proxyGroupId, 'grp-1');
+  }
+
+  const withRandom = buildBatchAccountEntries({
+    entries,
+    passwordMode: 'random',
+    needsPassword: true
+  });
+  assert.equal(withRandom[0].password, 'PastedPassword1!');
+  assert.ok(withRandom[1].password && withRandom[1].password.length >= 12);
+  assert.ok(withRandom[2].password && withRandom[2].password.length >= 12);
+
+  const withoutPasswordRequired = buildBatchAccountEntries({
+    entries,
+    passwordMode: 'random',
+    needsPassword: false
+  });
+  assert.equal(withoutPasswordRequired[0].password, 'PastedPassword1!');
+  assert.equal(withoutPasswordRequired[1].password, undefined);
 });

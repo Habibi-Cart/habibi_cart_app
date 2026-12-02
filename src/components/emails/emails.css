@@ -451,22 +451,12 @@
 }
 .account-retailer-icon { display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
 .account-retailer-label { font-size: 11px; font-weight: 600; line-height: 1.1; white-space: nowrap; color: var(--email-ink); }
-.account-retailer-count {
-  position: absolute;
-  top: 3px;
-  right: 5px;
-  font-size: 10px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: var(--email-muted);
-}
 .account-retailer-button[aria-current="true"] {
   border-color: var(--email-accent);
   background: var(--email-selected);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--email-accent) 30%, transparent);
 }
-.account-retailer-button[aria-current="true"] .account-retailer-label,
-.account-retailer-button[aria-current="true"] .account-retailer-count {
+.account-retailer-button[aria-current="true"] .account-retailer-label {
   color: var(--email-accent);
 }
 @container (max-width: 680px) {
