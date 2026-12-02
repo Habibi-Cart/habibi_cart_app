@@ -1,27 +1,27 @@
 {
-  "version": "2.9.40",
-  "label": "v2.9.40 (Beta)",
-  "intro": "This update refreshes Creator, adds Pokémon Center account creation, and strengthens signup retries and challenge handling across every supported retailer.",
+  "version": "2.9.41",
+  "label": "v2.9.41 (Beta)",
+  "intro": "This update adds faster batch task creation, cleans up the Creator retailer view, and connects Pokémon Center newsletter completions to Discord statistics.",
   "highlights": [
     [
-      "Creator UI refresh",
-      "Retailers, groups, and task queues are cleaner and easier to navigate, with improved selection and bulk task controls."
+      "Batch email paste",
+      "Add Account Task can now turn a pasted email list into multiple retailer tasks with validation and a clear preview before saving."
     ],
     [
-      "Pokémon Center",
-      "Creator now includes Pokémon Center account tasks with the same saved groups, proxies, and queue workflow as other retailers."
+      "PKC Newsletter statistics",
+      "Successful Pokémon Center newsletter signups now update the dedicated Discord counter through the protected statistics worker."
     ],
     [
-      "Smarter retries",
-      "CAPTCHA, verification-code, and SMS failures retry on the same proxy, while genuine network failures rotate proxies automatically."
+      "Cleaner retailer selection",
+      "Retailer count badges were removed so the Creator header stays compact and easier to scan as more retailers are added."
     ],
     [
-      "Challenge handling",
-      "Press-and-hold and interactive verification challenges are detected more accurately, with the browser revealed when manual completion is needed."
+      "Safer task generation",
+      "Batch entries preserve retailer-specific password and birthday requirements while preventing invalid or duplicate task rows."
     ],
     [
       "Reliability",
-      "Outlook verification, failure reporting, task timeouts, diagnostics, and retailer signup flows were hardened and regression-tested."
+      "Creator task generation and all six Discord creation counters were regression-tested before release."
     ]
   ]
 }
