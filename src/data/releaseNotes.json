@@ -1,27 +1,27 @@
 {
-  "version": "2.9.39",
-  "label": "v2.9.39 (Beta)",
-  "intro": "This update expands Creator with new retailer workflows, SMS verification support, clearer task management, and stronger signup reliability.",
+  "version": "2.9.40",
+  "label": "v2.9.40 (Beta)",
+  "intro": "This update refreshes Creator, adds Pokémon Center account creation, and strengthens signup retries and challenge handling across every supported retailer.",
   "highlights": [
     [
-      "New account creators",
-      "Creator now supports Riot Games and Premium Bandai US alongside Target and Topps."
+      "Creator UI refresh",
+      "Retailers, groups, and task queues are cleaner and easier to navigate, with improved selection and bulk task controls."
     ],
     [
-      "SMS verification",
-      "Premium Bandai tasks can use 5sim, SMSPool, Wealth SMS, or TextVerified, with provider settings and balance checks built into the app."
+      "Pokémon Center",
+      "Creator now includes Pokémon Center account tasks with the same saved groups, proxies, and queue workflow as other retailers."
     ],
     [
-      "Creator task management",
-      "Email and account queues now include search, status filters, completion times, and completed-first sorting."
+      "Smarter retries",
+      "CAPTCHA, verification-code, and SMS failures retry on the same proxy, while genuine network failures rotate proxies automatically."
     ],
     [
-      "Add & Connect",
-      "Account selection, connection progress, and sign-in errors are clearer while active tasks continue safely across Creator tabs."
+      "Challenge handling",
+      "Press-and-hold and interactive verification challenges are detected more accurately, with the browser revealed when manual completion is needed."
     ],
     [
       "Reliability",
-      "Target challenge handling, proxy rotation, task error reporting, and shutdown protection were strengthened and regression-tested."
+      "Outlook verification, failure reporting, task timeouts, diagnostics, and retailer signup flows were hardened and regression-tested."
     ]
   ]
 }
