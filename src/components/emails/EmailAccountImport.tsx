@@ -73,7 +73,7 @@ export function EmailAccountImport({ api, accounts, groups, disabled, onImport }
   const inboxes = (refreshedAccounts ?? accounts).filter(account => account.provider !== 'outlook' && account.connected);
   const validRows = preview?.filter(row => !row.issue) ?? [];
   const canSaveBulk = validRows.length > 0 && !validRows.some(row => row.backupIssue || row.proxyIssue);
-  const canSaveOutlookPassword = provider === 'outlook' && window.desktopApp?.platform === 'win32';
+  const canSaveOutlookPassword = provider === 'outlook' && window.desktopApp?.platform !== 'web';
   const sharedLabel = (id?: string) => inboxes.find(inbox => inbox.id === id)?.email ?? (id ? 'Unavailable inbox' : 'Unlinked');
 
   function invalidatePreview() {

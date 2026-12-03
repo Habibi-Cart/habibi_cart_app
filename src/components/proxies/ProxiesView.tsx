@@ -20,9 +20,9 @@ const quantity = (count: number, singular: string, plural = singular + 's') =>
 
 export function ProxiesView() {
   const api = window.desktopApp?.outlook;
-  return api?.listProxies && window.desktopApp?.platform === 'win32' ? <ProxyGroups api={api}/>
+  return api?.listProxies && window.desktopApp?.platform !== 'web' ? <ProxyGroups api={api}/>
     : <section className="proxy-workspace"><header className="proxy-header"><div><h1><Network size={23}/>Proxies</h1>
-      <p>Open Habibi Cart for Windows to manage Outlook sign-in proxies.</p></div></header></section>;
+      <p>Open the Habibi Cart desktop app to manage proxies.</p></div></header></section>;
 }
 
 function ProxyGroups({ api }: { api: EmailApi }) {

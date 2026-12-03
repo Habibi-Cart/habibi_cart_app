@@ -281,14 +281,15 @@ if (!app.requestSingleInstanceLock()) {
         catch { throw new OutlookError('Could not save the account export. Choose another location and try again.'); }
         return true;
       },
-      openLoginTask: process.platform === 'win32' ? options => {
+      openLoginTask: options => {
         const legacyAycdDir = path.join(app.getPath('desktop'), 'habibi_aycd-main');
         const hasLegacyAycd = existsSync(path.join(legacyAycdDir, 'habibi', 'automation', 'pages.py'));
         return openAycdLoginTask({
           ...options,
+          runtimeDir: path.join(app.getPath('userData'), 'signup-runtime'),
           aycdDirectory: hasLegacyAycd ? legacyAycdDir : null
         });
-      } : undefined,
+      },
       openExternal: url => shell.openExternal(url),
       onSignupProgress: progress => {
         if (mainWindow && !mainWindow.isDestroyed()) {

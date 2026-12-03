@@ -1616,7 +1616,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       return { accounts: updated.map(publicAccount), added: added.length, rows: rows.map(publicImportRow) };
     }),
     saveLoginPassword: input => serialize(async () => {
-      if (!openLoginTask) throw new OutlookError('The AYCD Login Task is available on Windows.');
+      if (!openLoginTask) throw new OutlookError('The Login Task is available in the desktop app.');
       const accounts = await readAccounts();
       const account = accountById(accounts, input?.id);
       if (!isOutlook(account) || typeof input.password !== 'string' || input.password.length > 4096) {

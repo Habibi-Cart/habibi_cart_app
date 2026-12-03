@@ -128,7 +128,7 @@ test('Mac and Windows staging contain only bundled runtimes, dashboard assets an
       const main = await readFile(path.join(stage,'desktop/main.cjs'),'utf8');
       assert.ok(main.includes('Mac DMG'));
       const helper = gzipSync(await readFile(path.join(root,'desktop/outlook-login-task.py')), { level: 9 }).toString('base64');
-      assert.equal(main.includes(helper), platform === 'win32');
+      assert.equal(main.includes(helper), true);
       assert.ok(!(await readdir(path.join(stage,'dist/assets'))).some(file=>file.endsWith('.map')));
     } finally { await removeDesktopStage(stage); }
   }

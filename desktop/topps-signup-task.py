@@ -27,8 +27,12 @@ import urllib.parse
 import urllib.request
 
 try:
-    from invisible_playwright import InvisiblePlaywright
-    HAS_INVISIBLE = True
+    if sys.platform != "darwin":
+        from invisible_playwright import InvisiblePlaywright
+        HAS_INVISIBLE = True
+    else:
+        HAS_INVISIBLE = False
+        InvisiblePlaywright = None
 except Exception:
     HAS_INVISIBLE = False
     InvisiblePlaywright = None
@@ -311,14 +315,18 @@ class BrowserWindowController:
 def parse_proxy(proxy_string: str):
     if not proxy_string:
         return None
-    raw = proxy_string.strip()
+    raw = str(proxy_string).strip()
+    if not raw or raw.lower() in ("direct", "direct (no proxy)", "none", "null", "localhost", "no proxy"):
+        return None
     scheme_match = re.match(r"^([a-z0-9]+)://", raw, flags=re.I)
     scheme = scheme_match.group(1).lower() if scheme_match else "http"
     clean = raw[scheme_match.end():] if scheme_match else raw
     parts = clean.split(":")
     if len(parts) < 2:
         return None
-    host, port = parts[0], parts[1]
+    host, port = parts[0].strip(), parts[1].strip()
+    if not host or not port or not port.isdigit():
+        return None
     if len(parts) >= 4:
         return {
             "server": f"{scheme}://{host}:{port}",
@@ -326,6 +334,52 @@ def parse_proxy(proxy_string: str):
             "password": ":".join(parts[3:]),
         }
     return {"server": f"{scheme}://{host}:{port}"}
+
+
+def _detect_local_iana_timezone() -> str:
+    try:
+        tz_env = os.environ.get("TZ", "").strip()
+        if tz_env and "/" in tz_env:
+            return tz_env
+        offset_sec = -time.altzone if (time.daylight and time.localtime().tm_isdst > 0) else -time.timezone
+        offset_hr = round(offset_sec / 3600)
+        return {
+            -5: "America/New_York",
+            -4: "America/New_York",
+            -6: "America/Chicago",
+            -7: "America/Denver",
+            -8: "America/Los_Angeles",
+            -9: "America/Anchorage",
+            -10: "Pacific/Honolulu",
+            0: "UTC",
+        }.get(offset_hr, "America/New_York")
+    except Exception:
+        return "America/New_York"
+
+
+def _enter_invisible(proxy_config, pw_headless):
+    kwargs = {
+        "proxy": proxy_config,
+        "headless": pw_headless,
+        "locale": "en-US",
+        "extra_prefs": BROWSER_EXTRA_PREFS,
+    }
+    ctx_mgr = InvisiblePlaywright(**kwargs)
+    try:
+        return ctx_mgr, ctx_mgr.__enter__()
+    except Exception as first_err:
+        if proxy_config is None:
+            report_status(
+                "browser_retry",
+                f"Direct geo lookup failed ({type(first_err).__name__}); retrying with local timezone...",
+            )
+            kwargs["timezone"] = _detect_local_iana_timezone()
+            ctx_mgr2 = InvisiblePlaywright(**kwargs)
+            try:
+                return ctx_mgr2, ctx_mgr2.__enter__()
+            except Exception:
+                raise first_err
+        raise
 
 
 def human_move_and_click(page, locator):
@@ -1326,29 +1380,10 @@ def run_topps_signup(config: dict):
         time.sleep(3)
         return True
 
-    if HAS_INVISIBLE:
-        report_status("browser_launch", "Launching browser for Topps signup...")
-        pw_headless = False if use_win_park else bool(hide_browser)
-        if window_ctrl is not None:
-            window_ctrl.start()
-        try:
-            with InvisiblePlaywright(
-                proxy=proxy_config,
-                headless=pw_headless,
-                locale="en-US",
-                extra_prefs=BROWSER_EXTRA_PREFS,
-            ) as browser:
-                ctx = browser.new_context() if hasattr(browser, "new_context") else browser
-                try:
-                    execute_flow(ctx)
-                except Exception:
-                    capture_failure_artifacts(ctx, "topps")
-                    raise
-        finally:
-            if window_ctrl is not None:
-                window_ctrl.stop()
-    elif sync_playwright is not None:
-        report_status("browser_launch", "Launching browser for Topps signup...")
+    def run_with_standard_playwright():
+        if sync_playwright is None:
+            raise RuntimeError("Neither invisible-playwright nor playwright is installed in this Python environment.")
+        report_status("browser_launch", "Launching Firefox browser for Topps signup...")
         with sync_playwright() as p:
             launch_args = {"firefox_user_prefs": BROWSER_EXTRA_PREFS}
             if proxy_config:
@@ -1366,8 +1401,40 @@ def run_topps_signup(config: dict):
                     raise
             finally:
                 browser.close()
+
+    if HAS_INVISIBLE:
+        report_status("browser_launch", "Launching browser for Topps signup...")
+        pw_headless = False if use_win_park else bool(hide_browser)
+        if window_ctrl is not None:
+            window_ctrl.start()
+        try:
+            ctx_mgr = None
+            browser = None
+            try:
+                ctx_mgr, browser = _enter_invisible(proxy_config, pw_headless)
+            except Exception as launch_err:
+                if sync_playwright is not None:
+                    report_status(
+                        "browser_fallback",
+                        f"Direct/stealth launcher unavailable ({type(launch_err).__name__}); falling back to standard Firefox...",
+                    )
+                    run_with_standard_playwright()
+                    return
+                raise
+            try:
+                ctx = browser.new_context() if hasattr(browser, "new_context") else browser
+                try:
+                    execute_flow(ctx)
+                except Exception:
+                    capture_failure_artifacts(ctx, "topps")
+                    raise
+            finally:
+                ctx_mgr.__exit__(None, None, None)
+        finally:
+            if window_ctrl is not None:
+                window_ctrl.stop()
     else:
-        raise RuntimeError("Neither invisible-playwright nor playwright is installed in this Python environment.")
+        run_with_standard_playwright()
 
 
 def main():

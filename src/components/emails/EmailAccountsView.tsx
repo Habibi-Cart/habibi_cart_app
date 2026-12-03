@@ -190,7 +190,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
   const showingActiveTask = !!activeSignIn?.id && activeSignIn.id === account?.id;
   const canLoadConnected = !busy || !!activeSignIn;
   const canEditAccounts = !busy && !activeSignIn;
-  const canRunTask = window.desktopApp?.platform === 'win32';
+  const canRunTask = Boolean(window.desktopApp?.outlook) && window.desktopApp?.platform !== 'web';
   const listLayoutKey = JSON.stringify([search, filter, providerFilter, accountDomain, groupId, sortBy, direction, grouped, collapsedProviders]);
   const workspaceScroll = useEmailScroll(manager ? 'account-workspace' : 'workspace', emailsActive, !busy);
   const accountScroll = useEmailScroll('accounts', manager && !creating, !busy && accountsLoaded.current, listLayoutKey);

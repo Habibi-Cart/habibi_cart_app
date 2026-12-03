@@ -89,28 +89,38 @@ async function probePython(candidate, signal) {
   return null;
 }
 
-async function hasSignupBrowserModule(pythonExe, signal) {
+async function hasPlaywrightBrowserBinary(pythonExe, browserName, signal) {
   try {
     const res = await runProcess(pythonExe, [
       '-c',
-      'import invisible_playwright; print("invisible_playwright")'
+      `import os; from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    exe = getattr(p, ${JSON.stringify(browserName)}).executable_path
+    print("OK" if exe and os.path.exists(exe) else "MISSING")`
     ], { signal });
-    if (res.code === 0 && res.stdout.includes('invisible_playwright')) {
-      return 'invisible_playwright';
-    }
+    return res.code === 0 && res.stdout.includes('OK');
   } catch {
-    // try fallback check
+    return false;
   }
-  try {
-    const res = await runProcess(pythonExe, [
-      '-c',
-      'import playwright.sync_api; print("playwright")'
-    ], { signal });
-    if (res.code === 0 && res.stdout.includes('playwright')) {
-      return 'playwright';
+}
+
+async function hasSignupBrowserModule(pythonExe, signal) {
+  // invisible-playwright only ships Windows & Linux binaries (macOS support was dropped upstream).
+  if (process.platform !== 'darwin') {
+    try {
+      const res = await runProcess(pythonExe, [
+        '-c',
+        'import invisible_playwright; print("invisible_playwright")'
+      ], { signal });
+      if (res.code === 0 && res.stdout.includes('invisible_playwright')) {
+        return 'invisible_playwright';
+      }
+    } catch {
+      // try fallback check
     }
-  } catch {
-    // neither available
+  }
+  if (await hasPlaywrightBrowserBinary(pythonExe, 'firefox', signal)) {
+    return 'playwright';
   }
   return null;
 }
@@ -236,11 +246,21 @@ async function ensureSignupPython({ runtimeDir, signal, emitStatus }) {
     }
   }
 
+  const isMac = process.platform === 'darwin';
+  const packages = isMac ? ['playwright'] : ['invisible-playwright'];
   const pipRes = await runProcess(venvPython, [
-    '-m', 'pip', 'install', '--upgrade', '--no-input', '--quiet', '--disable-pip-version-check', 'invisible-playwright'
+    '-m', 'pip', 'install', '--upgrade', '--no-input', '--quiet', '--disable-pip-version-check', ...packages
   ], { signal });
   if (pipRes.code !== 0) {
     throw new Error(`Could not install browser runtime automatically: ${pipRes.stderr?.trim() || `exit ${pipRes.code}`}`);
+  }
+
+  if (isMac) {
+    emitStatus('setup_install', 'First-time setup: downloading Firefox browser for macOS (runs once)...');
+    const pwInstallRes = await runProcess(venvPython, ['-m', 'playwright', 'install', 'firefox'], { signal });
+    if (pwInstallRes.code !== 0) {
+      throw new Error(`Could not install Firefox browser runtime automatically: ${pwInstallRes.stderr?.trim() || `exit ${pwInstallRes.code}`}`);
+    }
   }
 
   const installedMod = await hasSignupBrowserModule(venvPython, signal);
@@ -250,6 +270,61 @@ async function ensureSignupPython({ runtimeDir, signal, emitStatus }) {
 
   emitStatus('setup_ready', 'First-time setup complete.');
   return { pythonExe: venvPython, moduleName: installedMod };
+}
+
+async function ensureLoginChromiumPython({ runtimeDir, signal, emitStatus } = {}) {
+  const isWin = process.platform === 'win32';
+  const targetDir = runtimeDir || path.join(os.tmpdir(), 'habibi-signup-runtime');
+  const venvDir = path.join(targetDir, 'venv');
+  const venvPython = path.join(venvDir, isWin ? 'Scripts/python.exe' : 'bin/python');
+
+  let basePython = null;
+  const candidates = await listPythonCandidates(targetDir);
+  for (const candidate of candidates) {
+    if (signal?.aborted) throw new Error('Task was cancelled.');
+    const resolvedExe = await probePython(candidate, signal);
+    if (!resolvedExe) continue;
+    if (!basePython) basePython = resolvedExe;
+    if (await hasPlaywrightBrowserBinary(resolvedExe, 'chromium', signal)) {
+      return resolvedExe;
+    }
+  }
+
+  if (!basePython) {
+    // Delegate Python 3 installation/discovery to ensureSignupPython first
+    const resolved = await ensureSignupPython({
+      runtimeDir: targetDir,
+      signal,
+      emitStatus: emitStatus || (() => {})
+    });
+    basePython = resolved.pythonExe;
+    if (await hasPlaywrightBrowserBinary(basePython, 'chromium', signal)) {
+      return basePython;
+    }
+  }
+
+  await mkdir(targetDir, { recursive: true });
+  if (emitStatus) emitStatus('setup_install', 'First-time setup: preparing Chromium for Outlook sign-in (runs once)...');
+  if (!existsSync(venvPython)) {
+    const venvRes = await runProcess(basePython, ['-m', 'venv', venvDir], { signal });
+    if (venvRes.code !== 0 || !existsSync(venvPython)) {
+      throw new Error(`Could not prepare Outlook sign-in runtime: ${venvRes.stderr?.trim() || `exit ${venvRes.code}`}`);
+    }
+  }
+
+  const pipRes = await runProcess(venvPython, [
+    '-m', 'pip', 'install', '--upgrade', '--no-input', '--quiet', '--disable-pip-version-check', 'playwright'
+  ], { signal });
+  if (pipRes.code !== 0) {
+    throw new Error(`Could not install Playwright for Outlook sign-in: ${pipRes.stderr?.trim() || `exit ${pipRes.code}`}`);
+  }
+
+  const browserRes = await runProcess(venvPython, ['-m', 'playwright', 'install', 'chromium'], { signal });
+  if (browserRes.code !== 0) {
+    throw new Error(`Could not install Chromium for Outlook sign-in: ${browserRes.stderr?.trim() || `exit ${browserRes.code}`}`);
+  }
+
+  return venvPython;
 }
 
 function runSignupTask({ task, imap, runtimeDir, signal, onStatus, onRegisterControls }) {
@@ -459,4 +534,4 @@ function runSignupTask({ task, imap, runtimeDir, signal, onStatus, onRegisterCon
   });
 }
 
-module.exports = { runSignupTask, ensureSignupPython };
+module.exports = { runSignupTask, ensureSignupPython, ensureLoginChromiumPython };

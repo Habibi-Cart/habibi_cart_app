@@ -1,7 +1,9 @@
 const { spawn } = require('node:child_process');
 const { readFile } = require('node:fs/promises');
+const { existsSync } = require('node:fs');
 const { gunzipSync } = require('node:zlib');
 const path = require('node:path');
+const { ensureLoginChromiumPython } = require('./signup-task.cjs');
 
 const messages = {
   browser: 'Opening Microsoft sign-in in minimized Chromium…',
@@ -79,12 +81,27 @@ const completedSteps = {
   consent_sent: 'Habibi Cart’s Outlook access was approved'
 };
 
-function createSession(script, { aycdDirectory, login }) {
+function defaultLoginPythonCommand() {
+  if (process.platform === 'win32') {
+    return { cmd: 'py', args: ['-3'] };
+  }
+  for (const candidate of [
+    '/opt/homebrew/bin/python3',
+    '/usr/local/bin/python3',
+    '/Library/Frameworks/Python.framework/Versions/Current/bin/python3',
+    '/usr/bin/python3'
+  ]) {
+    if (existsSync(candidate)) return { cmd: candidate, args: [] };
+  }
+  return { cmd: 'python3', args: [] };
+}
+
+function createSession(script, { aycdDirectory, login, pythonExe }) {
   const env = { ...process.env };
   delete env.DEBUG;
   delete env.PWDEBUG;
   // Python cannot open a packaged Electron asar path. Send the source over the private pipe
-  // so the worker also fits within Windows' command-line length limit.
+  // so the worker also fits within command-line length limits on every OS.
   const bootstrap = [
     'import json, os, sys',
     'def read_lines():',
@@ -95,7 +112,8 @@ function createSession(script, { aycdDirectory, login }) {
     'pipe = read_lines()',
     'exec(compile(json.loads(next(pipe)), "outlook-login-task.py", "exec"))'
   ].join('\n');
-  const child = spawn('py', ['-3', '-E', '-B', '-P', '-X', 'utf8', '-c', bootstrap], {
+  const pythonCmd = pythonExe ? { cmd: pythonExe, args: [] } : defaultLoginPythonCommand();
+  const child = spawn(pythonCmd.cmd, [...pythonCmd.args, '-E', '-B', '-X', 'utf8', '-c', bootstrap], {
     env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true
   });
   const attempts = new Map();
@@ -214,7 +232,7 @@ function createSession(script, { aycdDirectory, login }) {
   };
 }
 
-async function openAycdLoginTask({ aycdDirectory, url, login, signal, onStatus, session, onSession }) {
+async function openAycdLoginTask({ aycdDirectory, runtimeDir, url, login, signal, onStatus, session, onSession }) {
   signal.throwIfAborted();
   if (!session || session.closed) {
     const packedHelper = typeof __PACKED_OUTLOOK_HELPER__ === 'string' ? __PACKED_OUTLOOK_HELPER__ : null;
@@ -222,7 +240,22 @@ async function openAycdLoginTask({ aycdDirectory, url, login, signal, onStatus, 
       ? gunzipSync(Buffer.from(packedHelper, 'base64')).toString('utf8')
       : await readFile(path.join(__dirname, 'outlook-login-task.py'), 'utf8');
     signal.throwIfAborted();
-    session = createSession(script, { aycdDirectory, login });
+    let pythonExe;
+    if (runtimeDir) {
+      try {
+        pythonExe = await ensureLoginChromiumPython({
+          runtimeDir,
+          signal,
+          emitStatus: (_stage, message) => {
+            if (onStatus && !signal.aborted) onStatus({ wait: message });
+          }
+        });
+      } catch {
+        // Fall back to default system Python command so standard error reporting handles missing runtimes.
+      }
+      signal.throwIfAborted();
+    }
+    session = createSession(script, { aycdDirectory, login, pythonExe });
   }
   onSession(session);
   await session.run({ url, login, signal, onStatus });

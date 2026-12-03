@@ -164,5 +164,26 @@ class RejectionPatternTest(unittest.TestCase):
         self.assertTrue(re.fullmatch(r"\d{6}", "123456"))
 
 
+class DirectProxyAndTimezoneTest(unittest.TestCase):
+    def test_parse_proxy_treats_direct_and_localhost_placeholders_as_none(self):
+        for value in ("", "   ", "Direct", "Direct (no proxy)", "localhost", "none", "no proxy"):
+            self.assertIsNone(signup.parse_proxy(value), f"Expected None for {value!r}")
+
+    def test_parse_proxy_parses_authenticated_and_plain_proxies(self):
+        self.assertEqual(
+            signup.parse_proxy("192.0.2.10:8080:user:pass:word"),
+            {"server": "http://192.0.2.10:8080", "username": "user", "password": "pass:word"},
+        )
+        self.assertEqual(
+            signup.parse_proxy("socks5://192.0.2.11:1080"),
+            {"server": "socks5://192.0.2.11:1080"},
+        )
+
+    def test_detect_local_iana_timezone_returns_non_empty_zone(self):
+        tz = signup._detect_local_iana_timezone()
+        self.assertIsInstance(tz, str)
+        self.assertTrue(len(tz) >= 3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

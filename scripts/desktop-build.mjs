@@ -47,9 +47,7 @@ export async function prepareDesktopStage(projectRoot, platform, { requireStatsT
       await obfuscateRenderer(path.join(stage, 'dist'));
     }
     // Bundle runtime dependencies too. Only runtime files enter the staged app.
-    const outlookHelper = platform === 'win32'
-      ? gzipSync(await readFile(path.join(projectRoot, 'desktop/outlook-login-task.py')), { level: 9 }).toString('base64')
-      : null;
+    const outlookHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/outlook-login-task.py')), { level: 9 }).toString('base64');
     const signupHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/signup-task.py')), { level: 9 }).toString('base64');
     const targetSignupHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/target-signup-task.py')), { level: 9 }).toString('base64');
     const toppsSignupHelper = gzipSync(await readFile(path.join(projectRoot, 'desktop/topps-signup-task.py')), { level: 9 }).toString('base64');

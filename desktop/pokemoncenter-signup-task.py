@@ -22,8 +22,12 @@ import threading
 import time
 
 try:
-    from invisible_playwright import InvisiblePlaywright
-    HAS_INVISIBLE = True
+    if sys.platform != "darwin":
+        from invisible_playwright import InvisiblePlaywright
+        HAS_INVISIBLE = True
+    else:
+        HAS_INVISIBLE = False
+        InvisiblePlaywright = None
 except Exception:
     HAS_INVISIBLE = False
     InvisiblePlaywright = None
@@ -291,14 +295,18 @@ class BrowserWindowController:
 def parse_proxy(proxy_string: str):
     if not proxy_string:
         return None
-    raw = proxy_string.strip()
+    raw = str(proxy_string).strip()
+    if not raw or raw.lower() in ("direct", "direct (no proxy)", "none", "null", "localhost", "no proxy"):
+        return None
     scheme_match = re.match(r"^([a-z0-9]+)://", raw, flags=re.I)
     scheme = scheme_match.group(1).lower() if scheme_match else "http"
     clean = raw[scheme_match.end():] if scheme_match else raw
     parts = clean.split(":")
     if len(parts) < 2:
         return None
-    host, port = parts[0], parts[1]
+    host, port = parts[0].strip(), parts[1].strip()
+    if not host or not port or not port.isdigit():
+        return None
     if len(parts) >= 4:
         return {
             "server": f"{scheme}://{host}:{port}",
@@ -306,6 +314,52 @@ def parse_proxy(proxy_string: str):
             "password": ":".join(parts[3:]),
         }
     return {"server": f"{scheme}://{host}:{port}"}
+
+
+def _detect_local_iana_timezone() -> str:
+    try:
+        tz_env = os.environ.get("TZ", "").strip()
+        if tz_env and "/" in tz_env:
+            return tz_env
+        offset_sec = -time.altzone if (time.daylight and time.localtime().tm_isdst > 0) else -time.timezone
+        offset_hr = round(offset_sec / 3600)
+        return {
+            -5: "America/New_York",
+            -4: "America/New_York",
+            -6: "America/Chicago",
+            -7: "America/Denver",
+            -8: "America/Los_Angeles",
+            -9: "America/Anchorage",
+            -10: "Pacific/Honolulu",
+            0: "UTC",
+        }.get(offset_hr, "America/New_York")
+    except Exception:
+        return "America/New_York"
+
+
+def _enter_invisible(proxy_config, pw_headless):
+    kwargs = {
+        "proxy": proxy_config,
+        "headless": pw_headless,
+        "locale": "en-US",
+        "extra_prefs": BROWSER_EXTRA_PREFS,
+    }
+    ctx_mgr = InvisiblePlaywright(**kwargs)
+    try:
+        return ctx_mgr, ctx_mgr.__enter__()
+    except Exception as first_err:
+        if proxy_config is None:
+            report_status(
+                "browser_retry",
+                f"Direct geo lookup failed ({type(first_err).__name__}); retrying with local timezone...",
+            )
+            kwargs["timezone"] = _detect_local_iana_timezone()
+            ctx_mgr2 = InvisiblePlaywright(**kwargs)
+            try:
+                return ctx_mgr2, ctx_mgr2.__enter__()
+            except Exception:
+                raise first_err
+        raise
 
 
 _SESSION_PACE = {
@@ -426,19 +480,6 @@ def detect_block_or_challenge(page) -> tuple[str | None, str]:
         )):
             return "challenge", title or "Verification challenge detected"
 
-        for frame in page.frames:
-            if frame == page.main_frame:
-                continue
-            f_url = frame.url or ""
-            if CHALLENGE_IFRAME_RE.search(f_url):
-                try:
-                    el = frame.frame_element()
-                    box = el.bounding_box()
-                    if box and box["width"] >= 80 and box["height"] >= 50:
-                        return "challenge", "Interactive verification frame visible"
-                except Exception:
-                    pass
-
         if any(phrase in hay for phrase in (
             "access denied",
             "request unsuccessful. incapsula incident",
@@ -449,6 +490,49 @@ def detect_block_or_challenge(page) -> tuple[str | None, str]:
         )):
             snippet = (title or body_text.splitlines()[0] if body_text else "Access Denied")[:140]
             return "blocked", snippet
+
+        # If the real Pokemon Center storefront or email-signup modal is already rendered,
+        # ignore passive background security/reCAPTCHA anchor iframes unless a large visible
+        # interactive challenge frame (like bframe) is actively blocking the viewport.
+        storefront_loaded = False
+        try:
+            storefront_loaded = (
+                page.locator(
+                    '#onetrust-accept-btn-handler, button:has-text("GET EMAIL UPDATES"), '
+                    '[data-testid="email-signup-form"], #email-signup-modal, main#main'
+                ).count() > 0
+            )
+        except Exception:
+            storefront_loaded = False
+
+        for frame in page.frames:
+            if frame == page.main_frame or frame.is_detached():
+                continue
+            f_url = frame.url or ""
+            f_low = f_url.lower()
+            if not CHALLENGE_IFRAME_RE.search(f_url):
+                continue
+            # Ignore always-present invisible reCAPTCHA badge/anchor frames
+            if "recaptcha" in f_low and ("anchor" in f_low or "size=invisible" in f_low):
+                continue
+            # When the storefront itself is loaded, only trigger on actual interactive challenge frames
+            if storefront_loaded and not any(k in f_low for k in ("bframe", "hcaptcha", "arkose", "funcaptcha", "turnstile", "px-captcha")):
+                continue
+            try:
+                el = frame.frame_element()
+                if not el.is_visible():
+                    continue
+                box = el.bounding_box()
+                if (
+                    box
+                    and box["width"] >= 120
+                    and box["height"] >= 80
+                    and (box["x"] + box["width"]) > 0
+                    and (box["y"] + box["height"]) > 0
+                ):
+                    return "challenge", "Interactive verification frame visible"
+            except Exception:
+                pass
     except Exception:
         pass
     return None, ""
@@ -741,40 +825,56 @@ def run_pokemoncenter_signup(config: dict):
             time.sleep(random.uniform(1.0, 2.2) * _SESSION_PACE["speed"])
         report_status("completed", f"Pokemon Center email updates signup completed for {email}!")
 
+    def run_with_standard_playwright():
+        if sync_playwright is None:
+            raise RuntimeError("Neither invisible_playwright nor playwright is installed in the signup runtime.")
+        report_status("browser_launch", "Launching Firefox browser for Pokemon Center signup...")
+        with sync_playwright() as p:
+            launch_args = {"headless": bool(headless) if sys.platform != "win32" else False, "firefox_user_prefs": BROWSER_EXTRA_PREFS}
+            if proxy_config:
+                launch_args["proxy"] = proxy_config
+            browser = p.firefox.launch(**launch_args)
+            try:
+                ctx = browser.new_context(
+                    locale="en-US",
+                    extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+                )
+                try:
+                    execute_in_context(ctx)
+                except Exception:
+                    capture_failure_artifacts(ctx, "pokemoncenter")
+                    raise
+            finally:
+                browser.close()
+
     window_ctrl.start()
     try:
         if HAS_INVISIBLE:
             report_status("browser_launch", "Launching browser for Pokemon Center signup...")
-            with InvisiblePlaywright(
-                proxy=proxy_config,
-                headless=False,
-                locale="en-US",
-                extra_prefs=BROWSER_EXTRA_PREFS,
-            ) as browser:
+            ctx_mgr = None
+            browser = None
+            try:
+                ctx_mgr, browser = _enter_invisible(proxy_config, False)
+            except Exception as launch_err:
+                if sync_playwright is not None:
+                    report_status(
+                        "browser_fallback",
+                        f"Direct/stealth launcher unavailable ({type(launch_err).__name__}); falling back to standard Firefox...",
+                    )
+                    run_with_standard_playwright()
+                    return
+                raise
+            try:
                 ctx = browser.new_context() if hasattr(browser, "new_context") else browser
                 try:
                     execute_in_context(ctx)
                 except Exception:
                     capture_failure_artifacts(ctx, "pokemoncenter")
                     raise
-        elif sync_playwright is not None:
-            report_status("browser_launch", "Launching browser for Pokemon Center signup...")
-            with sync_playwright() as p:
-                launch_args = {"headless": False, "firefox_user_prefs": BROWSER_EXTRA_PREFS}
-                if proxy_config:
-                    launch_args["proxy"] = proxy_config
-                browser = p.firefox.launch(**launch_args)
-                try:
-                    ctx = browser.new_context(locale="en-US")
-                    try:
-                        execute_in_context(ctx)
-                    except Exception:
-                        capture_failure_artifacts(ctx, "pokemoncenter")
-                        raise
-                finally:
-                    browser.close()
+            finally:
+                ctx_mgr.__exit__(None, None, None)
         else:
-            raise RuntimeError("Neither invisible_playwright nor playwright is installed in the signup runtime.")
+            run_with_standard_playwright()
     finally:
         window_ctrl.stop()
 

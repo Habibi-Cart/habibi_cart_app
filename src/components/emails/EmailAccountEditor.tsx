@@ -86,7 +86,7 @@ export function EmailAccountEditor({ api, account, imapAccounts, onSave }: {
               <button className={emailButton} type="submit">Save backup settings</button>
             </fieldset>
           </form>
-          {window.desktopApp?.platform === 'win32' && (
+          {window.desktopApp?.platform !== 'web' && (
             <form className="border-t border-slate-200 pt-4 dark:border-slate-700" onSubmit={event => {
               event.preventDefault();
               const password = String(new FormData(event.currentTarget).get('password'));

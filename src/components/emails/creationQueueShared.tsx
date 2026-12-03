@@ -215,8 +215,9 @@ export async function resolveRotatedProxy(
     }
   }
 
-  // If no specific group could be resolved at all (legacy custom proxy without groupId), fall back to all saved proxies
-  if (pool.length === 0 && !groupId) {
+  // If no specific group could be resolved at all (legacy custom proxy without groupId), fall back to all saved proxies.
+  // Never assign a proxy to a task that was intentionally configured as Direct (no proxy).
+  if (pool.length === 0 && !groupId && task.proxy) {
     pool = await loadProxyPoolForGroup(undefined, currentProxies);
   }
 

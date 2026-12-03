@@ -251,7 +251,7 @@ export function EmailInbox({ api, account, messages, active, deleteBusy, blocked
             </dl>
             {account.provider === 'outlook' && <p>
               {account.deletionAccess === 'ready' ? 'Deletion access is enabled. Habibi Cart renews it automatically.'
-                : 'Microsoft requires permission to read and change mail. Outlook setup also enables the one-time test email. On Windows, Habibi Cart uses your saved login and backup inbox to finish its standard permission request automatically. Extra account verification opens for you when needed. Access is saved and this message moves after setup.'}
+                : 'Microsoft requires permission to read and change mail. Outlook setup also enables the one-time test email. Habibi Cart uses your saved login and backup inbox to finish its standard permission request automatically. Extra account verification opens for you when needed. Access is saved and this message moves after setup.'}
               {account.deletionAccess !== 'ready' && !account.testEmail && account.backupEmail && <>
                 {' '}The setup sends one email to {account.backupEmail}, with subject “Habibi Cart test email” and body “This is a test message from Habibi Cart.”
               </>}
