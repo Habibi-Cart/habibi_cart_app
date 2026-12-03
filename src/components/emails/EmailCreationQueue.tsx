@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, type FormEvent, type MouseEvent } from 'react';
-import { BookmarkPlus, Check, ChevronDown, Clock, Copy, Ellipsis, Eye, EyeOff, FileText, Folder, Link2, ListChecks, Loader2, Pause, Pencil, Play, Plus, Search, ShoppingBag, Shuffle, SkipForward, Square, Trash2, X } from 'lucide-react';
+import { BookmarkPlus, Check, ChevronDown, Clock, Copy, Download, Ellipsis, Eye, EyeOff, FileText, Folder, Link2, ListChecks, Loader2, Pause, Pencil, Play, Plus, Search, ShoppingBag, Shuffle, SkipForward, Square, Trash2, X } from 'lucide-react';
 import { useContextMenu } from '../common/ContextMenu';
 import { EmailDialog } from './EmailAccountEditor';
 import { emailDomain } from '../../utils/emailView';
@@ -40,6 +40,8 @@ import {
 import {
   RetailerBrandIcon,
   assignProxyGroupToTasks,
+  detectAppPlatformLabel,
+  downloadTaskLogsFile,
   resolveRotatedProxy as resolveSharedRotatedProxy
 } from './creationQueueShared';
 
@@ -1371,6 +1373,7 @@ function TaskLogsDialog({
   function buildCopyableReport(): string {
     const lines = [
       '=== Habibi Cart Account Creation Logs ===',
+      `Platform: ${detectAppPlatformLabel()}`,
       `Account: ${task.email}`,
       `Name: ${[task.firstName, task.lastName].filter(Boolean).join(' ') || 'N/A'}`,
       `Backup Email: ${task.backupEmail || 'N/A'}`,
@@ -1397,6 +1400,10 @@ function TaskLogsDialog({
     }
   }
 
+  function handleDownloadLogs() {
+    downloadTaskLogsFile(buildCopyableReport(), 'Outlook Email', task.email);
+  }
+
   return (
     <EmailDialog
       title={`Task Logs — ${task.email}`}
@@ -1413,14 +1420,24 @@ function TaskLogsDialog({
             {task.imapEmail && <span>· IMAP: {task.imapEmail}</span>}
             <span>· Proxy Group: {proxyGroup || 'Direct'}</span>
           </div>
-          <button
-            type="button"
-            className="email-control email-primary text-xs flex items-center gap-1.5"
-            onClick={() => void handleCopyLogs()}
-          >
-            {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-            <span>{copied ? 'Copied logs!' : 'Copy logs'}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className="email-control text-xs flex items-center gap-1.5"
+              onClick={handleDownloadLogs}
+            >
+              <Download size={14} aria-hidden="true" />
+              <span>Download .txt</span>
+            </button>
+            <button
+              type="button"
+              className="email-control email-primary text-xs flex items-center gap-1.5"
+              onClick={() => void handleCopyLogs()}
+            >
+              {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+              <span>{copied ? 'Copied logs!' : 'Copy logs'}</span>
+            </button>
+          </div>
         </div>
 
         <div
@@ -1447,7 +1464,7 @@ function TaskLogsDialog({
         </div>
 
         <p className="email-muted text-[11px]">
-          Passwords and proxy credentials are automatically excluded from copied logs so you can safely paste and share them for troubleshooting.
+          Passwords and proxy credentials are automatically excluded from copied and downloaded logs so you can safely share them for troubleshooting.
         </p>
 
         <div className="flex justify-end pt-1">

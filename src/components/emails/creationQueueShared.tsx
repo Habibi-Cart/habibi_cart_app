@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Check, Copy, ShoppingBag } from 'lucide-react';
+import { Check, Copy, Download, ShoppingBag } from 'lucide-react';
 import { EmailDialog } from './EmailAccountEditor';
 import { useProfileStore } from '../../store/useProfileStore';
 import { emailLists, listAccounts, uniqueAccounts } from '../../utils/savedLibrary';
@@ -465,6 +465,42 @@ export function SaveToSavedEmailsDialog({
   );
 }
 
+export function detectAppPlatformLabel(): string {
+  const platform = window.desktopApp?.platform;
+  const osLabel = platform === 'darwin'
+    ? 'macOS'
+    : platform === 'win32'
+      ? 'Windows'
+      : platform === 'linux'
+        ? 'Linux'
+        : /Mac|iPhone|iPad/i.test(navigator.userAgent)
+          ? 'macOS'
+          : /Win/i.test(navigator.userAgent)
+            ? 'Windows'
+            : 'Desktop';
+  const version = typeof __APP_DISPLAY_VERSION__ === 'string' && __APP_DISPLAY_VERSION__.trim()
+    ? ` (${__APP_DISPLAY_VERSION__.trim()})`
+    : '';
+  return `${osLabel}${version}`;
+}
+
+export function downloadTaskLogsFile(content: string, headerLabel: string, email: string): void {
+  const slug = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  const labelSlug = slug(headerLabel.replace(/\baccount creation logs\b/i, '').trim()) || 'task';
+  const emailSlug = slug(email) || 'account';
+  const stamp = new Date().toISOString().slice(0, 10);
+  const filename = `habibi-cart-${labelSlug}-logs-${emailSlug}-${stamp}.txt`;
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function SharedTaskLogsDialog({
   task,
   headerLabel = 'Account Creation Logs',
@@ -494,6 +530,7 @@ export function SharedTaskLogsDialog({
   function buildCopyableReport(): string {
     const lines = [
       `=== Habibi Cart ${headerLabel} ===`,
+      `Platform: ${detectAppPlatformLabel()}`,
       `Account: ${task.email}`,
       `Name: ${[task.firstName, task.lastName].filter(Boolean).join(' ') || 'N/A'}`,
       ...(task.backupEmail ? [`Backup Email: ${task.backupEmail}`] : []),
@@ -520,6 +557,10 @@ export function SharedTaskLogsDialog({
     }
   }
 
+  function handleDownloadLogs() {
+    downloadTaskLogsFile(buildCopyableReport(), headerLabel, task.email);
+  }
+
   return (
     <EmailDialog
       title={`Task Logs — ${task.email}`}
@@ -539,14 +580,24 @@ export function SharedTaskLogsDialog({
             {task.imapEmail && <span>· IMAP: {task.imapEmail}</span>}
             <span>· Proxy Group: {proxyGroup || 'Direct'}</span>
           </div>
-          <button
-            type="button"
-            className="email-control email-primary text-xs flex items-center gap-1.5"
-            onClick={() => void handleCopyLogs()}
-          >
-            {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-            <span>{copied ? 'Copied logs!' : 'Copy logs'}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className="email-control text-xs flex items-center gap-1.5"
+              onClick={handleDownloadLogs}
+            >
+              <Download size={14} aria-hidden="true" />
+              <span>Download .txt</span>
+            </button>
+            <button
+              type="button"
+              className="email-control email-primary text-xs flex items-center gap-1.5"
+              onClick={() => void handleCopyLogs()}
+            >
+              {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+              <span>{copied ? 'Copied logs!' : 'Copy logs'}</span>
+            </button>
+          </div>
         </div>
 
         <div
@@ -573,7 +624,7 @@ export function SharedTaskLogsDialog({
         </div>
 
         <p className="email-muted text-[11px]">
-          Passwords and proxy credentials are automatically excluded from copied logs so you can safely paste and share them for troubleshooting.
+          Passwords and proxy credentials are automatically excluded from copied and downloaded logs so you can safely share them for troubleshooting.
         </p>
 
         <div className="flex justify-end pt-1">
