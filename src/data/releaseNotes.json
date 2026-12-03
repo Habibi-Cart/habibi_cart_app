@@ -1,27 +1,23 @@
 {
-  "version": "2.9.41",
-  "label": "v2.9.41 (Beta)",
-  "intro": "This update adds faster batch task creation, cleans up the Creator retailer view, and connects Pokémon Center newsletter completions to Discord statistics.",
+  "version": "2.9.42",
+  "label": "v2.9.42 (Beta)",
+  "intro": "This update brings full Creator and Outlook parity to macOS, improves Direct task reliability across platforms, and makes task logs easier to export and share.",
   "highlights": [
     [
-      "Batch email paste",
-      "Add Account Task can now turn a pasted email list into multiple retailer tasks with validation and a clear preview before saving."
+      "Full macOS parity",
+      "macOS now supports Proxies management, Outlook Login Task with saved passwords, the bundled Outlook login helper, and automatic Playwright Firefox/Chromium setup without the previous Creator launch crash."
     ],
     [
-      "PKC Newsletter statistics",
-      "Successful Pokémon Center newsletter signups now update the dedicated Discord counter through the protected statistics worker."
+      "Reliable Direct launches",
+      "Direct, no-proxy, and localhost task launches now work on Windows and macOS with local-timezone retry, standard Firefox fallback, and Direct retry preservation."
     ],
     [
-      "Cleaner retailer selection",
-      "Retailer count badges were removed so the Creator header stays compact and easier to scan as more retailers are added."
+      "Pokémon Center verification fix",
+      "Passive background verification iframes no longer cause a false-positive challenge stall after the real verification step is complete."
     ],
     [
-      "Safer task generation",
-      "Batch entries preserve retailer-specific password and birthday requirements while preventing invalid or duplicate task rows."
-    ],
-    [
-      "Reliability",
-      "Creator task generation and all six Discord creation counters were regression-tested before release."
+      "Downloadable Creator logs",
+      "Creator task logs now include a Download .txt button beside Copy logs, with the Windows or macOS platform and app version included at the top of each export."
     ]
   ]
 }
