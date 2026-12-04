@@ -1,23 +1,23 @@
 {
-  "version": "2.9.42",
-  "label": "v2.9.42 (Beta)",
-  "intro": "This update brings full Creator and Outlook parity to macOS, improves Direct task reliability across platforms, and makes task logs easier to export and share.",
+  "version": "2.9.50",
+  "label": "v2.9.50 (Beta)",
+  "intro": "This update adds Costco order scanning and product photos, fixes forwarded Pokémon Center orders, introduces faster incremental inbox scanning with automatic enrollment, persists report date ranges, and hardens Creator queue and Target signup reliability.",
   "highlights": [
     [
-      "Full macOS parity",
-      "macOS now supports Proxies management, Outlook Login Task with saved passwords, the bundled Outlook login helper, and automatic Playwright Firefox/Chromium setup without the previous Creator launch crash."
+      "Costco & Pokémon Center order scanning",
+      "Added Costco order lifecycle and AVIF product photo support, fixed Samsung/mobile single-line forwarded headers and split-line Pokémon Center item summaries, and made shipped-only orders appear directly in Confirmed orders and Dashboard."
     ],
     [
-      "Reliable Direct launches",
-      "Direct, no-proxy, and localhost task launches now work on Windows and macOS with local-timezone retry, standard Firefox fallback, and Direct retry preservation."
+      "Faster incremental scanning & auto-enrollment",
+      "Newly connected Outlook and IMAP inboxes are now enrolled in order scanning automatically, IMAP scans track UID watermarks so previously scanned mail is skipped unless Rescan chosen history is enabled, oversized emails truncate safely, and iCloud evening timezone misses are fixed."
     ],
     [
-      "Pokémon Center verification fix",
-      "Passive background verification iframes no longer cause a false-positive challenge stall after the real verification step is complete."
+      "Saved Dashboard, Finance & Analyzer date ranges",
+      "Dashboard, Finance, and Analyzer now remember your last selected date range across restarts while keeping relative presets like Past 7 days current each day."
     ],
     [
-      "Downloadable Creator logs",
-      "Creator task logs now include a Download .txt button beside Copy logs, with the Windows or macOS platform and app version included at the top of each export."
+      "Creator queue controls & reliability",
+      "Added Move to group and fixed multi-select bulk actions in Email/Account Creator, prevented PKC group focus jumps during Target runs, added cross-task proxy rotation, rate-limit queue backoff, repeat-failure parking, and faster Target auth-error reporting without retry collisions."
     ]
   ]
 }
