@@ -1329,7 +1329,12 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         }
       }, 30_000);
       if (typeof watchdog.unref === 'function') watchdog.unref();
-      activeSignupTasks.set(task.id, { controller, status: 'Starting browser...', accountCreated: false, closeOtpServer, reportTaskCompletion });
+      // A user stop already reports its own terminal progress ('stopped' / 'completed').
+      // Without this flag the aborted runner's then()/catch() handlers reported a second,
+      // contradictory terminal event ('failed: Task was stopped by user.'), which made the
+      // queue log the task as an unclassified failure and could schedule a phantom retry.
+      const progressState = { terminalReported: false };
+      activeSignupTasks.set(task.id, { controller, status: 'Starting browser...', accountCreated: false, closeOtpServer, reportTaskCompletion, progressState });
 
       if (onSignupProgress) {
         onSignupProgress({
@@ -1383,7 +1388,8 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         clearInterval(watchdog);
         activeSignupTasks.delete(task.id);
         reportTaskCompletion();
-        if (onSignupProgress) {
+        if (onSignupProgress && !progressState.terminalReported) {
+          progressState.terminalReported = true;
           onSignupProgress({
             taskId: task.id,
             stage: 'completed',
@@ -1403,9 +1409,10 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         const watchedStop = watchdogState.stoppedReason;
         const failureMessage = watchedStop || err.message || 'Signup failed';
         const failureCode = watchedStop ? 'timeout' : err?.code;
-        if (onSignupProgress) {
+        if (onSignupProgress && !progressState.terminalReported) {
           if (alreadyCreated) {
             reportTaskCompletion();
+            progressState.terminalReported = true;
             onSignupProgress({
               taskId: task.id,
               stage: 'completed',
@@ -1414,6 +1421,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
               timestamp: new Date().toISOString()
             });
           } else {
+            progressState.terminalReported = true;
             onSignupProgress({
               taskId: task.id,
               stage: 'failed',
@@ -1433,6 +1441,9 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       const active = activeSignupTasks.get(taskId);
       if (active) {
         const alreadyCreated = Boolean(active.accountCreated);
+        // Mark the terminal event as reported before aborting so the runner's then()/catch()
+        // handlers do not emit a second, contradictory terminal status for this stop.
+        if (active.progressState) active.progressState.terminalReported = true;
         active.closeOtpServer?.();
         active.controller.abort();
         activeSignupTasks.delete(taskId);
@@ -1856,6 +1867,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
           return publicAccount(account);
         });
         completedAccountId = connected.id;
+        await orders.enrollConnectedAccount(connected.id).catch(() => {});
         if (completeOutlookSetup) {
           updateProgress({ lastCompleted: 'Mailbox and deletion access verified.', wait: 'Sending the first-connection test email…' });
           connected.testEmail = await finishSetupTestEmail(connected.id, attempt);
@@ -1917,6 +1929,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
             current.imapReady = true;
             await saveAccounts(accounts);
           });
+          await orders.enrollConnectedAccount(id).catch(() => {});
         }
         if (cursor == null) void orders.ordersInboxRefreshed(id).catch(() => {});
         return messages;

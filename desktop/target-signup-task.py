@@ -344,6 +344,27 @@ def _enter_invisible(proxy_config, pw_headless):
         raise
 
 
+def report_session_egress(ctx_mgr):
+    """
+    Log the exit IP / timezone / locale the humanised launcher resolved for this attempt.
+
+    Diagnostic only: it attributes a run to a real egress instead of guessing from the proxy
+    string, so a pool that silently resolves to a non-US exit is visible in the log.
+    """
+    try:
+        egress = getattr(ctx_mgr, "_webrtc_egress_ip", None)
+        tz = getattr(ctx_mgr, "_timezone", None)
+        loc = getattr(ctx_mgr, "_locale", None)
+    except Exception:
+        return
+    if not any((egress, tz, loc)):
+        return
+    report_status(
+        "session_geo",
+        f"Resolved session egress IP {egress or 'unknown'} | timezone {tz or 'unknown'} | locale {loc or 'unknown'}",
+    )
+
+
 # Per-run randomized pacing profile so every run has slightly different click, typing, and scroll rhythm
 _SESSION_PACE = {
     "speed": random.uniform(0.75, 1.35),
@@ -711,7 +732,10 @@ TARGET_SOFT_BLOCK_RE = re.compile(
     r"can(?:'t|not) create your account|"
     r"having trouble (?:signing|creating|processing)|"
     r"access denied|"
+    r"429\s+too\s+many\s+requests|"
     r"too many (?:requests|attempts)|"
+    r"sorry for the wait|"
+    r"busier than we expected|"
     r"temporarily unavailable|"
     r"we(?:'re| are) sorry[^.\n]{0,80}(?:try again|trouble|error)|"
     r"try again later",
@@ -725,11 +749,13 @@ def detect_target_soft_block(page) -> str | None:
         if page.is_closed():
             return None
 
-        # Only treat banners as a soft block while an auth form is on screen: promo, cart
-        # and toast alerts also say "something went wrong" and used to kill healthy runs.
+        # Only treat generic auth banners as a soft block while an auth form is on screen:
+        # promo, cart and toast alerts also say "something went wrong" and used to kill healthy runs.
+        cur_url = (page.url or "").lower()
         auth_context = (
-            "/login" in (page.url or "").lower()
-            or "login.target.com" in (page.url or "").lower()
+            "/login" in cur_url
+            or "login.target.com" in cur_url
+            or "gsp.target.com" in cur_url
             or page.locator("#username, #firstname, #password").filter(visible=True).count() > 0
         )
 
@@ -753,21 +779,26 @@ def detect_target_soft_block(page) -> str | None:
                     continue
                 return " ".join(txt.split())[:180]
 
-        # 2. Visible page-level soft-block text (e.g., Access Denied or inline error without role=alert)
-        inline_err = page.evaluate("""() => {
+        # 2. Visible page-level soft-block / rate-limit / waiting-room text
+        inline_err = page.evaluate("""(authContext) => {
             const title = (document.title || '').trim();
-            if (/access denied/i.test(title)) return title;
+            if (/access denied|too many requests|429/i.test(title)) return title;
+            const alwaysRe = /access denied|429\\s+too\\s+many\\s+requests|too many (?:requests|attempts)|sorry for the wait|busier than we expected/i;
+            const authRe = /something went wrong|unable to (?:process|create|complete|sign)|can(?:'t|not) create your account|having trouble (?:signing|creating|processing)|temporarily unavailable|try again later/i;
             const nodes = Array.from(document.querySelectorAll('h1, h2, h3, p, div, span'));
-            const re = /something went wrong|unable to (?:process|create|complete|sign)|can(?:'t|not) create your account|having trouble (?:signing|creating|processing)|access denied|too many (?:requests|attempts)|temporarily unavailable|try again later/i;
             for (const el of nodes) {
                 if (el.offsetParent === null && !el.getClientRects().length) continue;
                 if (el.children.length > 3) continue;
                 const t = (el.innerText || '').trim();
                 if (!t || t.length > 260) continue;
-                if (re.test(t)) return t.replace(/\\s+/g, ' ');
+                if (alwaysRe.test(t) || (authContext && authRe.test(t))) return t.replace(/\\s+/g, ' ');
+            }
+            const bodyText = (document.body?.innerText || '').trim();
+            if (bodyText && bodyText.length < 800 && alwaysRe.test(bodyText)) {
+                return bodyText.replace(/\\s+/g, ' ');
             }
             return null;
-        }""")
+        }""", auth_context)
         if inline_err:
             return str(inline_err)[:180]
     except Exception:
@@ -853,6 +884,298 @@ def handle_target_captcha_if_present(page, window_ctrl=None, stage_label="CAPTCH
     raise RuntimeError("Target verification timed out waiting for manual completion.")
 
 
+AUTH_HOST_HINTS = ("gsp.target.com", "login.target.com")
+AUTH_PATH_HINTS = (
+    "/login",
+    "auth_codes",
+    "authentications",
+    "auth-service",
+    "user_session",
+    "create_session",
+    "/oauth",
+)
+# Statuses that are a hard block even with an empty body: the gsp 429/503 pages render as a
+# browser error document, so there is nothing for the DOM soft-block scan to read.
+AUTH_HARD_BLOCK_STATUSES = frozenset({429, 503})
+# Statuses that only count as a block when the body carries an error message (401/404/409 are
+# normal traffic on the auth hosts and must never fail an attempt on their own).
+AUTH_BODY_ERROR_STATUSES = frozenset({400, 403, 500, 502, 504})
+AUTH_BODY_ERROR_RE = re.compile(
+    r'"(?:error|errorCode|error_code|message|detail|reason)"\s*:\s*"[^"]{0,160}', re.I
+)
+# Normal auth traffic that merely *looks* like an error: a brand-new email legitimately gets
+# "Account not found" from the pre-auth check, and that must never fail a healthy step.
+AUTH_BENIGN_ERROR_RE = re.compile(
+    r"_ERR_USER_DOES_NOT_EXIST|account not found|does not exist|"
+    r"_ERR_(?:NO_SUCH_USER|USER_NOT_FOUND|USERNAME_NOT_FOUND)",
+    re.I,
+)
+# Target's fraud gateway refusing the session outright (not a rate limit, not a proxy fault).
+AUTH_DENIED_RE = re.compile(r"_ERR_AUTH_DENIED|_ERR_ACCESS_DENIED|error code t\d{6,}", re.I)
+# A deny on these endpoints is the real gate: the SPA shows "Something went wrong" and no retry
+# will help. `passwordless_preauthentications` is deliberately absent — a run was observed where
+# that call denied once and the SPA re-requested it successfully a few seconds later.
+AUTH_WRITE_PATH_HINTS = ("v2/accounts", "v1/accounts", "username_validations")
+# Denies on these paths are frequently transient (the SPA retries internally), so they only count
+# as a block once the same step has been denied twice.
+AUTH_RETRYABLE_PATH_HINTS = ("passwordless_preauthentications", "session_validations", "user_session")
+
+
+class TargetAuthWatch:
+    """
+    Remembers auth-host HTTP outcomes so a 429/503, or a 2xx that still carries an error body,
+    fails the step in about a second instead of burning a 30-35s transition timeout as
+    "unknown". Firefox renders those responses as an internal error page with an empty
+    innerText, so the DOM scan cannot see them; the response hook can.
+    """
+
+    def __init__(self, clock=time.monotonic, max_events: int = 40):
+        self._clock = clock
+        self._max_events = max(1, int(max_events))
+        self._events = []
+        self._consumed = 0
+
+    @staticmethod
+    def should_track(url: str) -> bool:
+        low = (url or "").lower()
+        if not low:
+            return False
+        if any(host in low for host in AUTH_HOST_HINTS):
+            return True
+        return any(hint in low for hint in AUTH_PATH_HINTS)
+
+    @staticmethod
+    def _has_error_body(body: str) -> bool:
+        return bool(body) and bool(AUTH_BODY_ERROR_RE.search(body))
+
+    def note(
+        self,
+        *,
+        status,
+        url: str,
+        method: str = "",
+        body: str = "",
+        content_type: str = "",
+        body_error: str = "",
+    ):
+        # Self-guarding: a stray analytics/promo response can never poison a real step.
+        if not self.should_track(url):
+            return None
+        event = {
+            "status": int(status or 0),
+            "url": url or "",
+            "method": method or "",
+            "body": (body or "").strip()[:240],
+            "content_type": content_type or "",
+            "body_error": body_error or "",
+            "at": self._clock(),
+        }
+        self._events.append(event)
+        if len(self._events) > self._max_events:
+            dropped = len(self._events) - self._max_events
+            self._events = self._events[dropped:]
+            self._consumed = max(0, self._consumed - dropped)
+        return event
+
+    @staticmethod
+    def _describe(event: dict) -> str:
+        path = (event["url"] or "").split("?")[0]
+        if event["body"]:
+            detail = event["body"]
+        elif event["body_error"]:
+            detail = f"<body unavailable: {event['body_error']}>"
+        else:
+            detail = "<empty body>"
+        return f"HTTP {event['status']} {path}: {detail}"
+
+    @staticmethod
+    def _looks_like_json(body: str) -> bool:
+        return body.lstrip()[:1] in ("{", "[")
+
+    def _deny_strength(self, event: dict):
+        """'write' when a gateway denial can never recover, 'retryable' when the SPA retries it."""
+        if not AUTH_DENIED_RE.search(event["body"] or ""):
+            return None
+        path = (event["url"] or "").lower()
+        if any(hint in path for hint in AUTH_WRITE_PATH_HINTS):
+            return "write"
+        if any(hint in path for hint in AUTH_RETRYABLE_PATH_HINTS):
+            return "retryable"
+        # An explicit denial on an unknown endpoint is treated as final.
+        return "write"
+
+    def _is_blocking(self, event: dict) -> bool:
+        status = event["status"]
+        if status in AUTH_HARD_BLOCK_STATUSES:
+            return True
+        body = event["body"] or ""
+        # "Account not found" is the expected pre-auth answer for a brand-new email.
+        if AUTH_BENIGN_ERROR_RE.search(body):
+            return False
+        # Explicit denials are judged by endpoint in blocking(), not here.
+        if AUTH_DENIED_RE.search(body):
+            return False
+        has_error_body = self._has_error_body(body)
+        if status in AUTH_BODY_ERROR_STATUSES:
+            return has_error_body
+        # A 2xx auth response that still carries {"error": ...} is how Target surfaces
+        # "Something went wrong on our end" without failing the request itself. The JSON check
+        # keeps an HTML login document (which can embed an "error" key in its state blob) out.
+        return status < 400 and has_error_body and self._looks_like_json(event["body"])
+
+    def blocking(self, since: float, grace_sec: float = 0.0):
+        """Describe an unconsumed blocking response recorded after `since`, else None."""
+        cutoff = float(since) + max(0.0, float(grace_sec))
+        retryable_denials = 0
+        for index in range(self._consumed, len(self._events)):
+            event = self._events[index]
+            if event["at"] < cutoff:
+                continue
+            strength = self._deny_strength(event)
+            if strength == "write":
+                return self._describe(event)
+            if strength == "retryable":
+                # The SPA re-requests these itself; only a repeat means it really is stuck.
+                retryable_denials += 1
+                if retryable_denials >= 2:
+                    return self._describe(event)
+                continue
+            if self._is_blocking(event):
+                return self._describe(event)
+        return None
+
+    def consume(self) -> None:
+        """Mark every recorded response as handled so it can only fail one step."""
+        self._consumed = len(self._events)
+
+    def summary(self) -> str:
+        """One-line description of the most recent auth response (for diagnostics)."""
+        if not self._events:
+            return "no auth responses recorded"
+        return self._describe(self._events[-1])
+
+    def counts(self) -> dict:
+        """Status histogram, e.g. {'429': 2, '200': 5}, used in the failure metadata dump."""
+        histogram = {}
+        for event in self._events:
+            key = str(event["status"])
+            histogram[key] = histogram.get(key, 0) + 1
+        return histogram
+
+
+def is_target_login_surface(page) -> bool:
+    """True only when the browser is actually on Target's sign-in form."""
+    try:
+        url = (page.url or "").lower()
+    except Exception:
+        url = ""
+    if "/login" in url or "login.target.com" in url:
+        return True
+    # NOTE: gsp.target.com is deliberately absent. A 429/error document served from the auth
+    # host is not a login form, and treating it as one is what made the worker wait 35s on a
+    # dead page instead of re-opening Account -> Sign in.
+    try:
+        return page.locator("#username").filter(visible=True).count() > 0
+    except Exception:
+        return False
+
+
+def is_bare_target_homepage(page) -> bool:
+    """True for https://www.target.com/ (or the bare host) — the shape of a redirect bounce."""
+    try:
+        low = (page.url or "").lower()
+    except Exception:
+        return False
+    if "target.com" not in low or "/login" in low:
+        return False
+    if "gsp.target.com" in low or "login.target.com" in low:
+        return False
+    path = low.split("target.com", 1)[1].split("?", 1)[0].strip()
+    return path in ("", "/")
+
+
+def target_signed_in_evidence(page, first_name: str = "") -> dict:
+    """
+    Look for positive proof that an account is really signed in.
+
+    Returns {"signed_in": bool, "evidence": str}; the evidence string is always logged, so a
+    wrong assumption shows up in the log instead of silently flipping successes to failures.
+    """
+    link_text = ""
+    account_link_visible = 0
+    sign_in_visible = 0
+    try:
+        account_link = page.locator('[data-test="@web/AccountLink"]').filter(visible=True)
+        account_link_visible = account_link.count()
+        if account_link_visible:
+            try:
+                link_text = (account_link.first.inner_text(timeout=800) or "").strip()
+            except Exception:
+                link_text = ""
+    except Exception:
+        account_link_visible = 0
+    try:
+        sign_in_visible = page.locator('[data-test="accountNav-signIn"]').filter(visible=True).count()
+    except Exception:
+        sign_in_visible = 0
+
+    lowered = link_text.lower()
+    name_hit = bool(first_name) and first_name.lower() in lowered
+    greeting = bool(re.search(r"^\s*(?:hi|hello|hey)\b", lowered)) or "sign out" in lowered
+    signed_in = bool(name_hit or greeting)
+    evidence = (
+        f"url={(getattr(page, 'url', '') or '').split('?')[0]} "
+        f"accountLink={link_text!r} visible={account_link_visible} "
+        f"signInButton={bool(sign_in_visible)}"
+    )
+    return {"signed_in": signed_in, "evidence": evidence}
+
+
+def px_cookie_fingerprint(page) -> str:
+    """
+    Short, stable fingerprint of the PerimeterX token.
+
+    Comparing this between page load and the failure tells you whether the sensor is actually
+    minting fresh tokens (the value rotates) or whether the site is holding a stale one.
+    """
+    try:
+        cookies = page.context.cookies()
+    except Exception:
+        return "_px3:unavailable"
+    for cookie in cookies:
+        if cookie.get("name") == "_px3":
+            value = str(cookie.get("value") or "")
+            return f"_px3:len{len(value)}:{value[:8]}"
+    return "_px3:absent"
+
+
+def is_useless_console_text(text: str) -> bool:
+    """True for console entries that carry no information (Firefox renders some objects as 'object')."""
+    lowered = (text or "").strip().lower()
+    return not lowered or lowered in ("object", "[object object]", "undefined", "null")
+
+
+def console_message_text(message) -> str:
+    """Firefox reports 'object' for non-string console arguments; resolve the real values."""
+    try:
+        text = (message.text or "").strip()
+    except Exception:
+        return ""
+    if text and text.lower() != "object":
+        return text[:240]
+    parts = []
+    try:
+        for arg in message.args or []:
+            try:
+                parts.append(str(arg.json_value()))
+            except Exception:
+                parts.append(str(arg))
+    except Exception:
+        parts = []
+    joined = " ".join(part for part in parts if part).strip()
+    return (joined or text)[:240]
+
+
 def wait_for_target_transition(
     page,
     target_check,
@@ -861,6 +1184,7 @@ def wait_for_target_transition(
     timeout_sec: float = 35.0,
     allow_overlays: bool = True,
     soft_block_grace_sec: float = 0.0,
+    auth_watch=None,
 ):
     """
     Poll patiently (accommodating slow residential proxies) until `target_check()` succeeds,
@@ -886,6 +1210,18 @@ def wait_for_target_transition(
             deadline = time.monotonic() + timeout_sec
             continue
 
+        # The auth hosts answer 429/503 (and sometimes a 2xx with an error body) with a response
+        # the DOM cannot show us, so fail on the recorded HTTP outcome instead of waiting out the
+        # whole timeout. Checked after the CAPTCHA branch so a solvable challenge still wins.
+        if auth_watch is not None and (time.monotonic() - start_time) >= soft_block_grace_sec:
+            auth_block = auth_watch.blocking(start_time)
+            if auth_block:
+                # Name the stage after what actually happened: a gateway denial is not a proxy fault.
+                block_stage = "auth_denied" if AUTH_DENIED_RE.search(auth_block) else "proxy_blocked"
+                report_status(block_stage, f"{stage_label}: Target returned {auth_block}")
+                auth_watch.consume()
+                raise RuntimeError(f"Target soft block ({stage_label}): {auth_block}")
+
         if allow_overlays and dismiss_target_overlays(page):
             deadline = max(deadline, time.monotonic() + 12.0)
             continue
@@ -904,6 +1240,13 @@ def wait_for_target_transition(
         res = target_check()
         if res:
             return res
+    if auth_watch is not None:
+        auth_block = auth_watch.blocking(start_time)
+        if auth_block:
+            block_stage = "auth_denied" if AUTH_DENIED_RE.search(auth_block) else "proxy_blocked"
+            report_status(block_stage, f"{stage_label}: Target returned {auth_block}")
+            auth_watch.consume()
+            raise RuntimeError(f"Target soft block ({stage_label}): {auth_block}")
     soft_block = detect_target_soft_block(page)
     if soft_block:
         report_status("proxy_blocked", f"{stage_label}: Target soft block detected — '{soft_block}'")
@@ -1107,6 +1450,108 @@ def retrieve_fresh_target_code(
     return None
 
 
+def sign_in_to_existing_target_account(
+    page,
+    email,
+    password,
+    *,
+    window_ctrl=None,
+    auth_watch=None,
+    browser_context=None,
+    otp_endpoint=None,
+    imap_config=None,
+) -> bool:
+    """
+    Target answered the email step with a password prompt, so an account already exists for this
+    address — usually one an earlier attempt created while the create call looked like it failed.
+
+    Signing in with the password this task generated turns that into a completed account instead of
+    a failed task, and handles the new-device verification code through the same mailbox we use for
+    signup. Returns True only on positive signed-in evidence.
+    """
+    report_status("existing_signin", f"Signing in to the existing Target account for {email}...")
+    code_selector = 'input[placeholder="Enter your code"], input[name*="code" i]'
+
+    def signed_in_now() -> bool:
+        try:
+            if "/login" in (page.url or "").lower():
+                return False
+        except Exception:
+            return False
+        return bool(target_signed_in_evidence(page, "").get("signed_in"))
+
+    try:
+        pwd_input = page.locator("#password").filter(visible=True).first
+        pwd_input.wait_for(state="visible", timeout=15000)
+        type_and_verify(page, pwd_input, password, "Existing account password")
+        keep = page.locator("#keepMeSignedIn").filter(visible=True)
+        if keep.count() > 0:
+            try:
+                if not keep.first.is_checked():
+                    human_move_and_click(page, keep.first)
+                    time.sleep(0.3)
+            except Exception:
+                pass
+        time.sleep(random.uniform(0.4, 0.9))
+        submit = page.locator(
+            '#login, [data-test="form-submit-button"], button:has-text("Sign in")'
+        ).filter(visible=True).first
+        human_move_and_click(page, submit)
+
+        state = wait_for_target_transition(
+            page,
+            lambda: (
+                "signed_in" if signed_in_now()
+                else "code" if page.locator(code_selector).filter(visible=True).count() > 0
+                else "rejected" if page.locator(
+                    '[role="alert"], [data-test="auth-alert-message"]'
+                ).filter(visible=True).count() > 0
+                else None
+            ),
+            window_ctrl=window_ctrl,
+            stage_label="Existing account sign-in",
+            timeout_sec=40.0,
+            soft_block_grace_sec=1.5,
+            auth_watch=auth_watch,
+        )
+
+        if state == "code" and browser_context is not None:
+            report_status("existing_signin_code", "Target wants a verification code for this sign-in — fetching one...")
+            code = retrieve_fresh_target_code(
+                browser_context, page, otp_endpoint, imap_config, email, password,
+                int(time.time() * 1000) - 5 * 60 * 1000,
+            )
+            if code:
+                code_input = page.locator(code_selector).filter(visible=True).first
+                type_and_verify(page, code_input, code, "Sign-in verification code")
+                time.sleep(random.uniform(0.4, 0.8))
+                human_move_and_click(page, page.locator("#verify").filter(visible=True).first)
+                wait_for_target_transition(
+                    page,
+                    lambda: "signed_in" if signed_in_now() else None,
+                    window_ctrl=window_ctrl,
+                    stage_label="Existing account sign-in (after code)",
+                    timeout_sec=35.0,
+                    soft_block_grace_sec=1.5,
+                    auth_watch=auth_watch,
+                )
+
+        if signed_in_now():
+            report_status("existing_signed_in", f"Signed in to the existing Target account for {email}.")
+            return True
+        report_status(
+            "existing_signin_failed",
+            f"Target did not sign in with the stored password for {email} (state={state or 'no transition'}).",
+        )
+        return False
+    except Exception as exc:
+        report_status(
+            "existing_signin_failed",
+            f"Existing-account sign-in stopped ({type(exc).__name__}): {exc}",
+        )
+        return False
+
+
 def dismiss_target_overlays(page) -> bool:
     """Dismiss Target homepage/privacy overlays such as the Health Data Consent modal ('Continue shopping')."""
     dismissed = False
@@ -1225,29 +1670,121 @@ DIAG_DIR = Path(
 )
 
 PROXY_FAILURE_RE = re.compile(
-    r"net::err_(?:proxy|tunnel|connection_(?:reset|refused|closed|aborted))|proxy|"
-    r"soft block|access denied|too many (?:requests|attempts)",
+    r"net::err_(?:proxy|tunnel|connection_(?:reset|refused|closed|aborted))|proxy|\b429\b|"
+    r"soft block|access denied|too many (?:requests|attempts)|"
+    r"sorry for the wait|busier than we expected",
     re.IGNORECASE,
 )
 
 
-def capture_failure_artifacts(browser_context, label="target"):
-    """Save a screenshot + page URL of whatever was on screen when a task failed."""
+def capture_failure_artifacts(browser_context, label="target", preferred_page=None, extra_note="", diagnostics=None):
+    """
+    Save a screenshot, page metadata and a DOM dump of the page that failed.
+
+    `preferred_page` must be the flow's own tab: when the Outlook-Web OTP helper opens a second
+    tab, `pages[-1]` is that tab and the screenshot showed the wrong window.
+    """
     try:
         pages = [p for p in browser_context.pages if not p.is_closed()]
     except Exception:
         return None
-    if not pages:
-        return None
-    page = pages[-1]
+    page = None
+    if preferred_page is not None:
+        try:
+            if not preferred_page.is_closed():
+                page = preferred_page
+        except Exception:
+            page = None
+    if page is None:
+        if not pages:
+            return None
+        page = pages[-1]
     try:
         DIAG_DIR.mkdir(parents=True, exist_ok=True)
-        path = DIAG_DIR / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = DIAG_DIR / f"{label}-{stamp}.png"
         page.screenshot(path=str(path), full_page=False)
-        report_status("diag", f"{path} | {(page.url or '').split('?')[0]}")
+        title = ""
+        try:
+            title = (page.title() or "").strip()
+        except Exception:
+            title = "<title unavailable>"
+        collect_page_metadata(page, DIAG_DIR / f"{label}-{stamp}.txt", diagnostics)
+        dump_page_html(page, DIAG_DIR / f"{label}-{stamp}.html")
+        note = f" | {extra_note}" if extra_note else ""
+        report_status("diag", f"{path} | {(page.url or '').split('?')[0]} | {title}{note}")
         return str(path)
     except Exception:
         return None
+
+
+def collect_page_metadata(page, path, diagnostics=None):
+    """Write the small set of browser facts that explains 'hidden mode looked wrong' runs."""
+    lines = []
+    try:
+        lines.append(f"url={page.url}")
+    except Exception as exc:
+        lines.append(f"url=<{type(exc).__name__}>")
+    for name, script in (
+        ("title", "() => document.title || ''"),
+        ("readyState", "() => document.readyState || ''"),
+        ("visibilityState", "() => document.visibilityState || ''"),
+        ("webdriver", "() => String(navigator.webdriver)"),
+        ("screenXY", "() => `${window.screenX},${window.screenY}`"),
+        ("hasFocus", "() => String(document.hasFocus())"),
+    ):
+        try:
+            lines.append(f"{name}={page.evaluate(script)}")
+        except Exception as exc:
+            lines.append(f"{name}=<{type(exc).__name__}>")
+    try:
+        lines.append(f"username_visible={page.locator('#username').filter(visible=True).count()}")
+        lines.append(f"firstname_visible={page.locator('#firstname').filter(visible=True).count()}")
+    except Exception:
+        pass
+    try:
+        cookie_names = sorted({c.get("name", "") for c in page.context.cookies() if c.get("name")})
+        lines.append("cookies=" + ", ".join(cookie_names[:40]))
+    except Exception as exc:
+        lines.append(f"cookies=<{type(exc).__name__}>")
+    try:
+        px_dom = page.evaluate("""() => {
+            const sensor = document.querySelector('#humanSensor');
+            return {
+                humanSensor: Boolean(sensor),
+                humanSensorSrc: sensor ? (sensor.getAttribute('src') || '') : '',
+                appId: window._pxAppId || '',
+                captchaModal: Boolean(document.querySelector('#px-captcha-modal'))
+            };
+        }""")
+        lines.append("px_dom=" + json.dumps(px_dom))
+    except Exception as exc:
+        lines.append(f"px_dom=<{type(exc).__name__}>")
+    lines.append(f"px_cookie={px_cookie_fingerprint(page)}")
+    if diagnostics:
+        lines.append(f"login_csp={diagnostics.get('csp_header') or '<not captured>'}")
+        blocked = diagnostics.get("csp_blocks") or []
+        lines.append("csp_blocked=" + (", ".join(blocked) if blocked else "none"))
+    try:
+        Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def dump_page_html(page, path, limit=512_000):
+    """Keep the failing DOM so a soft block can be inspected offline."""
+    try:
+        html = page.content() or ""
+    except Exception as exc:
+        try:
+            Path(path).write_text(f"<page content unavailable: {type(exc).__name__}>", encoding="utf-8")
+        except Exception:
+            pass
+        return
+    try:
+        Path(path).write_text(html[:limit], encoding="utf-8")
+    except Exception:
+        pass
 
 
 def classify_failure(exc, stage="") -> str:
@@ -1257,6 +1794,10 @@ def classify_failure(exc, stage="") -> str:
         return "closed"
     if re.search(r"already exists|already registered|already in use", lowered):
         return "exists"
+    if AUTH_DENIED_RE.search(text):
+        # Target's fraud gateway refused this session (_ERR_AUTH_DENIED / "Error Code T…").
+        # Rotating the proxy does not help and burns a good IP, so the queue parks the task.
+        return "auth_denied"
     if "captcha" in lowered or "verification timed out" in lowered:
         return "captcha"
     if "sms" in lowered:
@@ -1300,29 +1841,148 @@ def run_target_signup(config: dict):
         f"Starting Target signup for {email} | Proxy: {proxy_label} | Hidden: {hide_browser}",
     )
 
+    # Created outside execute_flow so the failure handlers can report what the auth host returned
+    # and screenshot the flow's own tab even when the flow fails before/while opening it.
+    auth_watch = TargetAuthWatch()
+    diagnostics = {"csp_blocks": [], "csp_header": ""}
+    active_page = {"page": None}
+
+    def failure_note() -> str:
+        note = f"last auth: {auth_watch.summary()} | auth statuses: {auth_watch.counts()}"
+        if diagnostics["csp_blocks"]:
+            note += f" | CSP blocked: {', '.join(diagnostics['csp_blocks'][:3])}"
+        return note
+
     def execute_flow(browser_context):
-        try:
-            browser_context.set_extra_http_headers({"Accept-Language": "en-US,en;q=0.9"})
-        except Exception:
-            pass
         page = browser_context.new_page()
+        active_page["page"] = page
+
+        logged_events = set()
+
+        def log_once(key, stage, message, limit=12):
+            """Log at most `limit` distinct diagnostics per run so a retry storm cannot flood the task log."""
+            if key in logged_events or len(logged_events) >= limit:
+                return
+            logged_events.add(key)
+            report_status(stage, message)
+
+        def read_body_text(response):
+            """Read a body without letting an unreadable body look like an empty one."""
+            try:
+                return (response.text() or "")[:240].strip().replace("\n", " ")
+            except Exception as exc:
+                return f"<body unavailable: {type(exc).__name__}>"
 
         def on_api_response(response):
             try:
-                url = response.url.lower()
-                if any(k in url for k in ("auth-service", "user_session", "session", "oauth", "create_session")):
-                    status = response.status
-                    if status >= 400:
-                        body = ""
-                        try:
-                            body = (response.text() or "")[:200].strip().replace("\n", " ")
-                        except Exception:
-                            pass
-                        report_status("api_error", f"Target API [{status}] {response.url.split('?')[0]}: {body}")
+                url = response.url or ""
+                if not TargetAuthWatch.should_track(url):
+                    return
+                status = response.status
+                method = ""
+                try:
+                    method = response.request.method or ""
+                except Exception:
+                    method = ""
+                content_type = ""
+                try:
+                    content_type = (response.headers or {}).get("content-type", "") or ""
+                except Exception:
+                    content_type = ""
+                # Keep the login document's CSP so a blocked sensor can be traced to the policy
+                # the page actually shipped (see the csp_block stage below).
+                try:
+                    if getattr(response.request, "resource_type", "") == "document":
+                        csp = (response.headers or {}).get("content-security-policy", "") or ""
+                        if csp:
+                            diagnostics["csp_header"] = csp[:600]
+                except Exception:
+                    pass
+                body = read_body_text(response)
+                body_error = ""
+                if body.startswith("<body unavailable: "):
+                    body_error = body[len("<body unavailable: ") : -1]
+                    body = ""
+                auth_watch.note(
+                    status=status,
+                    url=url,
+                    method=method,
+                    body=body,
+                    content_type=content_type,
+                    body_error=body_error,
+                )
+                # A 2xx auth response can still carry {"error": ...}; that is how Target reports
+                # "Something went wrong on our end" without ever failing the HTTP request.
+                looks_like_error = bool(body) and bool(AUTH_BODY_ERROR_RE.search(body))
+                if status >= 400 or looks_like_error:
+                    path = url.split("?")[0]
+                    detail = body or (f"<body unavailable: {body_error}>" if body_error else "<empty body>")
+                    log_once(
+                        f"{status}|{path}|{detail[:60]}",
+                        "api_error",
+                        f"Target API [{status}] {method} {path} ({content_type or 'no content-type'}): {detail}",
+                    )
+            except Exception:
+                pass
+
+        def on_request_failed(request):
+            try:
+                url = request.url or ""
+                failure = getattr(request, "failure", "")
+                if callable(failure):
+                    failure = failure()
+                failure = str(failure or "")
+                tracks = TargetAuthWatch.should_track(url)
+                # SPA route changes cancel in-flight requests; ERR_ABORTED on a content URL is
+                # normal browsing, not a failure worth logging.
+                if "err_aborted" in failure.lower() and not tracks:
+                    return
+                if not (tracks or ("target.com" in url.lower() and "net::err_" in failure.lower())):
+                    return
+                path = url.split("?")[0]
+                log_once(
+                    f"rf|{path}|{failure[:40]}",
+                    "request_failed",
+                    f"Request failed: {path} — {failure or 'unknown'}",
+                    limit=8,
+                )
+            except Exception:
+                pass
+
+        def on_page_error(exc):
+            try:
+                log_once(f"pe|{str(exc)[:60]}", "page_error", f"Page error: {str(exc)[:200]}")
+            except Exception:
+                pass
+
+        def on_console(message):
+            try:
+                if message.type != "error":
+                    return
+                text = console_message_text(message)
+                if is_useless_console_text(text):
+                    return
+                if "content-security-policy" in text.lower():
+                    match = re.search(r"(https?://[^\s\"')\\]+)", text)
+                    blocked = match.group(1) if match else "unknown resource"
+                    if blocked not in diagnostics["csp_blocks"]:
+                        diagnostics["csp_blocks"].append(blocked)
+                    log_once(
+                        f"csp|{blocked}",
+                        "csp_block",
+                        f"CSP blocked {blocked} — the page's own script never ran "
+                        f"(login_csp={'captured' if diagnostics['csp_header'] else 'not captured'})",
+                        limit=6,
+                    )
+                    return
+                log_once(f"ce|{text[:60]}", "console_error", f"Console error: {text}", limit=8)
             except Exception:
                 pass
 
         page.on("response", on_api_response)
+        page.on("requestfailed", on_request_failed)
+        page.on("pageerror", on_page_error)
+        page.on("console", on_console)
 
         # Step 1-2: Open Target landing directly (skip extra httpbin.org hop) & handle consent/privacy modals
         report_status("landing", "Step 1/8: Navigating to https://www.target.com/...")
@@ -1348,92 +2008,117 @@ def run_target_signup(config: dict):
                     return loc.first
             return None
 
-        acct_ready = wait_for_target_transition(
-            page,
-            lambda: page.locator('[data-test="@web/AccountLink"]').filter(visible=True).count() > 0,
-            window_ctrl=window_ctrl,
-            stage_label="Step 2/8 (Landing)",
-            timeout_sec=35.0,
-        )
-        if not acct_ready:
-            raise RuntimeError("Target Account menu link did not appear on landing page.")
-        acct_link = page.locator('[data-test="@web/AccountLink"]').filter(visible=True).first
+        def is_on_login_surface() -> bool:
+            return is_target_login_surface(page)
 
-        sign_in_btn = None
-        for nav_attempt in range(3):
-            cur_url = (page.url or "").lower()
-            if (
-                "/login" in cur_url
-                or "login.target.com" in cur_url
-                or page.locator("#username").filter(visible=True).count() > 0
-                or is_target_captcha_present(page)
-            ):
-                break
-            dismiss_target_overlays(page)
-            # If the hover/account popover is already open with the Sign in button, use it directly
-            sign_in_btn = find_visible_sign_in()
-            if sign_in_btn is None:
-                # Scroll back to top if the homepage header collapsed while scrolling
-                if page.locator('[data-test="@web/AccountLink"]').filter(visible=True).count() == 0:
+        def open_login_from_homepage():
+            acct_ready = wait_for_target_transition(
+                page,
+                lambda: is_on_login_surface()
+                or page.locator('[data-test="@web/AccountLink"]').filter(visible=True).count() > 0,
+                window_ctrl=window_ctrl,
+                stage_label="Step 2/8 (Landing)",
+                timeout_sec=35.0,
+                auth_watch=auth_watch,
+            )
+            if not acct_ready:
+                raise RuntimeError(
+                    f"Target Account menu link did not appear on landing page (last auth: {auth_watch.summary()})."
+                )
+
+            for nav_attempt in range(3):
+                if is_on_login_surface() or is_target_captcha_present(page):
+                    break
+                dismiss_target_overlays(page)
+                # If the hover/account popover is already open with the Sign in button, use it directly
+                sign_in_btn = find_visible_sign_in()
+                if sign_in_btn is None:
+                    # Scroll back to top if the homepage header collapsed while scrolling
+                    if page.locator('[data-test="@web/AccountLink"]').filter(visible=True).count() == 0:
+                        try:
+                            page.evaluate("window.scrollTo(0, 0)")
+                            time.sleep(0.5)
+                        except Exception:
+                            pass
+                    acct_loc = page.locator('[data-test="@web/AccountLink"]').filter(visible=True)
+                    if acct_loc.count() == 0:
+                        # Page may already be transitioning away from homepage toward login
+                        time.sleep(1.5)
+                        continue
+                    human_move_and_click(page, acct_loc.first)
+                    time.sleep(random.uniform(0.7, 1.3))
+                    if dismiss_target_overlays(page):
+                        # An overlay intercepted the Account click; retry once cleared
+                        continue
+                    for _ in range(10):
+                        sign_in_btn = find_visible_sign_in()
+                        if sign_in_btn is not None:
+                            break
+                        if dismiss_target_overlays(page):
+                            break
+                        time.sleep(0.35)
+                if sign_in_btn is not None:
+                    dismiss_target_overlays(page)
+                    human_move_and_click(page, sign_in_btn)
                     try:
-                        page.evaluate("window.scrollTo(0, 0)")
-                        time.sleep(0.5)
+                        page.wait_for_load_state("domcontentloaded", timeout=15000)
                     except Exception:
                         pass
-                acct_loc = page.locator('[data-test="@web/AccountLink"]').filter(visible=True)
-                if acct_loc.count() == 0:
-                    # Page may already be transitioning away from homepage toward login
-                    time.sleep(1.5)
+                    # Wait for the navigation/login form before deciding to retry. A short 4s budget
+                    # used to re-click Account -> Sign in on a slow proxy, which fired a second auth
+                    # request and fed the very rate limiter we are trying to stay under.
+                    for _ in range(25):
+                        if is_on_login_surface() or is_target_captcha_present(page):
+                            break
+                        time.sleep(0.4)
+                    if is_on_login_surface() or is_target_captcha_present(page):
+                        break
+                    # Still on homepage (e.g., an overlay appeared or popover closed mid-click); retry
+                    dismiss_target_overlays(page)
                     continue
-                human_move_and_click(page, acct_loc.first)
-                time.sleep(random.uniform(0.7, 1.3))
-                if dismiss_target_overlays(page):
-                    # An overlay intercepted the Account click; retry once cleared
-                    continue
-                for _ in range(10):
-                    sign_in_btn = find_visible_sign_in()
-                    if sign_in_btn is not None:
-                        break
-                    if dismiss_target_overlays(page):
-                        break
-                    time.sleep(0.35)
-            if sign_in_btn is not None:
-                dismiss_target_overlays(page)
-                human_move_and_click(page, sign_in_btn)
-                try:
-                    page.wait_for_load_state("domcontentloaded", timeout=15000)
-                except Exception:
-                    pass
-                # Wait briefly for navigation or login form to appear before deciding to retry
-                for _ in range(10):
-                    after_url = (page.url or "").lower()
-                    if (
-                        "/login" in after_url
-                        or "login.target.com" in after_url
-                        or page.locator("#username").filter(visible=True).count() > 0
-                        or is_target_captcha_present(page)
-                    ):
-                        break
-                    time.sleep(0.4)
-                after_url = (page.url or "").lower()
-                if (
-                    "/login" in after_url
-                    or "login.target.com" in after_url
-                    or page.locator("#username").filter(visible=True).count() > 0
-                    or is_target_captcha_present(page)
-                ):
-                    break
-                # Still on homepage (e.g., an overlay appeared or popover closed mid-click); retry
-                dismiss_target_overlays(page)
-                continue
-            if nav_attempt == 2:
-                raise RuntimeError("Could not open Target 'Sign in or create account' button after dismissing overlays.")
+                if nav_attempt == 2:
+                    raise RuntimeError("Could not open Target 'Sign in or create account' button after dismissing overlays.")
+
+        open_login_from_homepage()
 
         time.sleep(random.uniform(0.5, 1.0))
-        handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 3/8 (Login)")
+        cleared_login_captcha = handle_target_captcha_if_present(
+            page, window_ctrl=window_ctrl, stage_label="Step 3/8 (Login)"
+        )
         dismiss_target_overlays(page)
 
+        # Target sometimes bounces back to the target.com homepage right after verification clears
+        # (and occasionally without any verification at all). Re-open Account -> Sign in instead of
+        # waiting 35s for #username on a page that will never show it.
+        for reopen_attempt in range(2):
+            if is_on_login_surface():
+                break
+            if "gsp.target.com" in (page.url or "").lower():
+                # An auth-host error document cannot be recovered by clicking; fail fast with the
+                # recorded blocking status instead of waiting 35s for #username on an error page.
+                report_status(
+                    "account_nav",
+                    f"Step 3/8: Target auth host returned an error page; last auth: {auth_watch.summary()}",
+                )
+                auth_block = auth_watch.blocking(0.0)
+                if auth_block:
+                    block_stage = "auth_denied" if AUTH_DENIED_RE.search(auth_block) else "proxy_blocked"
+                    report_status(block_stage, f"Step 3/8 (Login screen): Target returned {auth_block}")
+                    auth_watch.consume()
+                    raise RuntimeError(f"Target soft block (Step 3/8 (Login screen)): {auth_block}")
+                break
+            reason = "verification redirect" if cleared_login_captcha else "homepage bounce"
+            report_status(
+                "account_nav",
+                f"Step 3/8: Reopening Account menu after {reason} (attempt {reopen_attempt + 1}/2)...",
+            )
+            time.sleep(random.uniform(0.8, 1.5))
+            open_login_from_homepage()
+            handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 3/8 (Login retry)")
+            dismiss_target_overlays(page)
+
         # Step 4: Email step (patiently wait on slow resi proxies while watching for late challenges / soft blocks)
+        report_status("px_state", f"PerimeterX token at login: {px_cookie_fingerprint(page)}")
         report_status("email", f"Step 4/8: Waiting for Target email prompt ({email})...")
         username_ready = wait_for_target_transition(
             page,
@@ -1441,9 +2126,12 @@ def run_target_signup(config: dict):
             window_ctrl=window_ctrl,
             stage_label="Step 4/8 (Login screen)",
             timeout_sec=35.0,
+            auth_watch=auth_watch,
         )
         if not username_ready:
-            raise RuntimeError("Target email input (#username) did not appear.")
+            raise RuntimeError(
+                f"Target email input (#username) did not appear (last auth: {auth_watch.summary()})."
+            )
         username_input = page.locator("#username").filter(visible=True).first
         time.sleep(random.uniform(1.0, 2.0))
         type_and_verify(page, username_input, email, "Email")
@@ -1465,6 +2153,7 @@ def run_target_signup(config: dict):
             stage_label="Step 4/8 (After Email Continue)",
             timeout_sec=30.0,
             soft_block_grace_sec=1.5,
+            auth_watch=auth_watch,
         )
         if not email_step_result:
             # One clean retry if still sitting on #username without an error banner (e.g. slow click)
@@ -1485,13 +2174,32 @@ def run_target_signup(config: dict):
                     stage_label="Step 4/8 (After Email Retry)",
                     timeout_sec=25.0,
                     soft_block_grace_sec=1.0,
+                    auth_watch=auth_watch,
                 )
         if not email_step_result:
             report_status("proxy_blocked", "Target did not advance past email step (possible soft block).")
-            raise RuntimeError("Target did not advance past email step.")
+            raise RuntimeError(
+                "Target soft block (Step 4/8): email step did not advance after clicking Continue."
+            )
         if email_step_result == "existing":
-            report_status("existing_account", f"Target account already exists for {email}.")
-            raise RuntimeError(f"Target account already exists for {email}.")
+            report_status("existing_account", f"Target account already exists for {email} — trying to sign in instead of failing...")
+            if sign_in_to_existing_target_account(
+                page,
+                email,
+                password,
+                window_ctrl=window_ctrl,
+                auth_watch=auth_watch,
+                browser_context=browser_context,
+                otp_endpoint=otp_endpoint,
+                imap_config=imap_config,
+            ):
+                report_status("account_created", f"Step 7/8: Signed in to the existing Target account for {email}!")
+                if warmup_enabled:
+                    perform_post_signup_warmup(page)
+                report_status("completed", f"Target account setup completed for {email} (existing account recovered)!")
+                time.sleep(2)
+                return True
+            raise RuntimeError(f"Target account already exists for {email} and the stored password was rejected.")
 
         # Step 5: Name, password option, password & Create account
         report_status("details", f"Step 5/8: Entering name ({first_name} {last_name}) & password...")
@@ -1572,6 +2280,7 @@ def run_target_signup(config: dict):
         # Step 6: Verification code (continuously watch for late challenges & soft blocks on slow proxies)
         report_status("verification_code", "Step 6/8: Waiting for Target verification code screen...")
         code_selector = 'input[placeholder="Enter your code"], input[name*="code" i]'
+        otp_verified = False
         post_create = wait_for_target_transition(
             page,
             lambda: (
@@ -1584,9 +2293,12 @@ def run_target_signup(config: dict):
             stage_label="Step 5/8 (After Create Account)",
             timeout_sec=35.0,
             soft_block_grace_sec=1.5,
+            auth_watch=auth_watch,
         )
         if not post_create:
-            raise RuntimeError("Target verification code screen did not appear after clicking Create account.")
+            raise RuntimeError(
+                f"Target verification code screen did not appear after clicking Create account (last auth: {auth_watch.summary()})."
+            )
 
         if post_create == "code":
             code_input = page.locator(code_selector).filter(visible=True).first
@@ -1634,6 +2346,7 @@ def run_target_signup(config: dict):
                     stage_label="Step 6/8 (After Code Verify)",
                     timeout_sec=35.0,
                     soft_block_grace_sec=1.5,
+                    auth_watch=auth_watch,
                 )
                 if not verified_state:
                     # A stale or mistyped code is the usual cause; fetch a different one and
@@ -1674,13 +2387,25 @@ def run_target_signup(config: dict):
                             stage_label="Step 6/8 (After Code Retry)",
                             timeout_sec=35.0,
                             soft_block_grace_sec=1.5,
+                            auth_watch=auth_watch,
                         )
                 if not verified_state:
-                    raise RuntimeError("Target did not confirm account verification after submitting code.")
+                    raise RuntimeError(
+                        f"Target did not confirm account verification after submitting code (last auth: {auth_watch.summary()})."
+                    )
+                otp_verified = True
             else:
                 if window_ctrl is not None and window_ctrl.is_hidden:
                     window_ctrl.reveal()
-                report_status("code_manual", "Could not retrieve Target code automatically — please enter it in the browser...")
+                # A hidden run is unattended: nobody is going to type the code, so sitting on the
+                # manual window for four minutes just stalls the queue (one attempt cost 503s).
+                manual_wait = 90.0 if hide_browser else 240.0
+                report_status(
+                    "code_manual",
+                    f"Could not retrieve Target code automatically — unattended run, waiting {int(manual_wait)}s for the page to advance..."
+                    if hide_browser
+                    else "Could not retrieve Target code automatically — please enter it in the browser...",
+                )
                 manual_ok = wait_for_target_transition(
                     page,
                     lambda: (
@@ -1691,11 +2416,13 @@ def run_target_signup(config: dict):
                     ),
                     window_ctrl=window_ctrl,
                     stage_label="Step 6/8 (Manual Code Entry)",
-                    timeout_sec=240.0,
+                    timeout_sec=manual_wait,
                     soft_block_grace_sec=3.0,
+                    auth_watch=auth_watch,
                 )
                 if not manual_ok:
                     raise RuntimeError("Timed out waiting for manual Target verification code entry.")
+                otp_verified = True
 
         # Step 7: Target Circle birthday (MM/DD) & skip preferences
         report_status("target_circle", f"Step 7/8: Entering Target Circle birthday ({mm_dd})...")
@@ -1718,6 +2445,18 @@ def run_target_signup(config: dict):
         except Exception:
             pass
 
+        # Guard against a false-positive completion: the "done" branch of the create-account
+        # transition only proves we left /login, and a redirect bounce to the bare homepage looks
+        # exactly like that. Requiring either a completed code step or positive signed-in evidence
+        # keeps a bounced run from being recorded as a created account.
+        signin = target_signed_in_evidence(page, first_name)
+        report_status("signed_in_probe", f"Signed-in evidence: {signin['evidence']}")
+        if not otp_verified and not signin["signed_in"] and is_bare_target_homepage(page):
+            raise RuntimeError(
+                f"Target did not confirm sign-in after Create account ({signin['evidence']}; "
+                f"last auth: {auth_watch.summary()})."
+            )
+
         report_status("account_created", f"Step 7/8: Target account created & verified for {email}!")
 
         # Step 8: Post-signup warmup
@@ -1738,14 +2477,17 @@ def run_target_signup(config: dict):
                 launch_args["proxy"] = proxy_config
             browser = p.firefox.launch(headless=bool(hide_browser), **launch_args)
             try:
-                context = browser.new_context(
-                    locale="en-US",
-                    extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
-                )
+                context = browser.new_context(locale="en-US")
                 try:
                     execute_flow(context)
                 except Exception:
-                    capture_failure_artifacts(context, "target")
+                    capture_failure_artifacts(
+                        context,
+                        "target",
+                        preferred_page=active_page["page"],
+                        extra_note=failure_note(),
+                        diagnostics=diagnostics,
+                    )
                     raise
             finally:
                 browser.close()
@@ -1760,11 +2502,24 @@ def run_target_signup(config: dict):
             browser = None
             try:
                 ctx_mgr, browser = _enter_invisible(proxy_config, pw_headless)
+                report_session_egress(ctx_mgr)
             except Exception as launch_err:
+                detail = f"{type(launch_err).__name__}: {launch_err}"
+                if proxy_config is not None:
+                    # Never fall back to a plain (non-humanised) Firefox on a proxy: those runs are
+                    # blocked almost immediately and used to be logged as ordinary proxy soft
+                    # blocks, which hid the real problem. Fail loudly as a proxy failure instead.
+                    report_status(
+                        "browser_launch_failed",
+                        f"Humanised launcher could not start with {proxy_label} ({detail}). "
+                        "No fallback browser was used for this proxy, so the attempt was not wasted.",
+                    )
+                    raise RuntimeError(f"Target proxy launch failed for {proxy_label}: {detail}") from launch_err
                 if sync_playwright is not None:
                     report_status(
                         "browser_fallback",
-                        f"Direct/stealth launcher unavailable ({type(launch_err).__name__}); falling back to standard Firefox...",
+                        f"Humanised launcher unavailable on the direct connection ({detail}); "
+                        "falling back to standard Firefox on this computer's network...",
                     )
                     run_with_standard_playwright()
                     return
@@ -1774,7 +2529,13 @@ def run_target_signup(config: dict):
                 try:
                     execute_flow(ctx)
                 except Exception:
-                    capture_failure_artifacts(ctx, "target")
+                    capture_failure_artifacts(
+                        ctx,
+                        "target",
+                        preferred_page=active_page["page"],
+                        extra_note=failure_note(),
+                        diagnostics=diagnostics,
+                    )
                     raise
             finally:
                 ctx_mgr.__exit__(None, None, None)

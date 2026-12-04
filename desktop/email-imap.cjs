@@ -212,7 +212,7 @@ function readBridgeImap(account, message, maxBytes, Client) {
   }, Client);
 }
 
-function scanImapOrders(account, { since, until, cursor, signal }, Client) {
+function scanImapOrders(account, { since, until, cursor, watermark, signal }, Client) {
   return withInbox(account, async client => {
     const abort = () => client.close();
     signal.addEventListener('abort', abort, { once: true });
@@ -220,26 +220,41 @@ function scanImapOrders(account, { since, until, cursor, signal }, Client) {
       signal.throwIfAborted();
       const validity = String(client.mailbox.uidValidity);
       if (cursor && cursor.validity !== validity) throw Object.assign(new Error('Inbox UIDVALIDITY changed. Start this scan again.'), { code: 'SCAN_UID_CHANGED' });
-      const uids = (await client.search({ since: new Date(since), before: new Date(Date.parse(until) + 86400_000) }, { uid: true }) || [])
-        .filter(uid => uid > (cursor?.uid ?? 0)).sort((a, b) => a - b);
+      const watermarkUid = !cursor && watermark && watermark.validity === validity && Number.isInteger(watermark.uid) && watermark.uid > 0
+        ? watermark.uid
+        : 0;
+      const minUid = cursor?.uid ?? watermarkUid;
+      // IMAP SEARCH SINCE is day-only in the server's timezone (e.g. PST on iCloud), while
+      // imapflow formats dates in UTC; back up by 1 day so evening scans never miss same-day mail.
+      const searchSince = new Date(Date.parse(since) - 86400_000);
+      const uids = (await client.search({ since: searchSince, before: new Date(Date.parse(until) + 86400_000) }, { uid: true }) || [])
+        .filter(uid => uid > minUid).sort((a, b) => a - b);
       const selected = uids.slice(0, 25);
       if (!selected.length) return { messages: [], nextCursor: null };
       const rows = await client.fetchAll(selected, { uid: true, envelope: true, internalDate: true, bodyStructure: true,
         headers: ['X-Original-To', 'Delivered-To', 'Envelope-To'] }, { uid: true });
       const messages = [];
+      let highestUid = minUid;
       for (const row of rows) {
         signal.throwIfAborted();
         const date = row.internalDate?.toISOString();
-        if (!date || date < since || date > until) continue;
+        if (!date || date > until) continue;
+        if (row.uid > highestUid) highestUid = row.uid;
+        if (date < since) continue;
         const parts = textParts(row.bodyStructure), part = parts.find(p => p.type === 'text/html') ?? parts[0];
         let body = '';
         if (part) {
           const limit = part.type === 'text/html' ? 150_000 : 64 * 1024;
           const { content } = await client.download(row.uid, part.part || '1', { uid: true, maxBytes: limit, chunkSize: 16 * 1024 });
           const chunks = []; let size = 0;
-          for await (const chunk of content ?? []) { size += chunk.length; if (size > limit) throw new Error('Message exceeds scan limit'); chunks.push(chunk); }
-          const decoded = Buffer.concat(chunks).toString('utf8');
-          body = decoded;
+          for await (const chunk of content ?? []) {
+            if (size >= limit) break;
+            const remaining = limit - size;
+            const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+            chunks.push(slice);
+            size += slice.length;
+          }
+          body = Buffer.concat(chunks).toString('utf8');
         }
         const headers = String(row.headers ?? '').replace(/\r?\n[ \t]+/g, ' ').split(/\r?\n/).map(line => {
           const colon = line.indexOf(':'); return { name: line.slice(0, colon), value: line.slice(colon + 1).trim() };
@@ -247,7 +262,11 @@ function scanImapOrders(account, { since, until, cursor, signal }, Client) {
         messages.push({ id: `${validity}:${row.uid}`, subject: row.envelope?.subject, from: row.envelope?.from?.[0]?.address,
           to: row.envelope?.to?.map(r => r.address), receivedAt: date, internetMessageId: row.envelope?.messageId, headers, body, html: part?.type === 'text/html' });
       }
-      return { messages, nextCursor: uids.length > selected.length ? { validity, uid: selected.at(-1) } : null };
+      return {
+        messages,
+        nextCursor: uids.length > selected.length ? { validity, uid: selected.at(-1) } : null,
+        ...(highestUid > 0 ? { highestUid: { validity, uid: highestUid } } : {})
+      };
     } finally { signal.removeEventListener('abort', abort); }
   }, Client);
 }

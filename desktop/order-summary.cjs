@@ -61,6 +61,8 @@ function orderSummary(order) {
   const events = [...(order.events ?? [])].sort((a, b) => (a.occurredAt ?? '').localeCompare(b.occurredAt ?? '') || a.id.localeCompare(b.id));
   const whole = events.filter(e => !e.partial && !e.unconfirmed);
   const purchased = whole.filter(e => e.kind === 'ordered');
+  const fulfilled = whole.filter(e => (e.kind === 'shipped' || e.kind === 'delivered') && e.source?.type !== 'discord');
+  const confirmed = purchased.length ? purchased : fulfilled;
   const first = kind => whole.find(e => e.kind === kind)?.occurredAt;
   const last = kind => whole.filter(e => e.kind === kind).at(-1)?.occurredAt;
   const actionableIssues = (order.issues ?? []).filter(issue =>
@@ -69,10 +71,10 @@ function orderSummary(order) {
   const reviewPriority = actionableIssues.some(i => /conflict|disagree|multiple|ambiguous|not reconcile|partial|uncertain|unconfirmed|not a confirmed/i.test(i)) ? 'conflict' : actionableIssues.length ? 'missing' : 'none';
   return {
     ...shippingSummary(order),
-    checkoutOutcome: purchased.length || order.manualConfirmation ? 'succeeded' : order.attempt || whole.some(e => e.kind === 'declined') ? 'declined' : whole.some(e => e.kind === 'pending_review') ? 'pending_review' : 'unknown',
-    checkoutEvidence: purchased.some(e => e.source.type !== 'discord') ? 'email' : purchased.length ? 'discord' : order.manualConfirmation ? 'manual' : undefined,
-    checkoutAt: purchased.find(e => e.purchaseAt)?.purchaseAt ?? purchased[0]?.occurredAt ?? order.manualConfirmation?.checkoutAt ?? first('declined') ?? first('pending_review'),
-    checkoutDateBasis: purchased.find(e => e.purchaseAt)?.dateBasis ?? purchased[0]?.dateBasis ?? 'first-observed',
+    checkoutOutcome: confirmed.length || order.manualConfirmation ? 'succeeded' : order.attempt || whole.some(e => e.kind === 'declined') ? 'declined' : whole.some(e => e.kind === 'pending_review') ? 'pending_review' : 'unknown',
+    checkoutEvidence: confirmed.some(e => e.source?.type !== 'discord') ? 'email' : confirmed.length ? 'discord' : order.manualConfirmation ? 'manual' : undefined,
+    checkoutAt: confirmed.find(e => e.purchaseAt)?.purchaseAt ?? confirmed[0]?.occurredAt ?? order.manualConfirmation?.checkoutAt ?? first('declined') ?? first('pending_review'),
+    checkoutDateBasis: confirmed.find(e => e.purchaseAt)?.dateBasis ?? confirmed[0]?.dateBasis ?? 'first-observed',
     canceledAt: last('canceled'), declinedAt: last('declined'), refundedAt: last('refunded'),
     deliveryReportedAt: whole.find(event => event.kind === 'delivered' && event.source?.type !== 'discord' && event.occurredAt)?.occurredAt,
     firstSeenAt: events.map(e => e.source.receivedAt || e.occurredAt).filter(Boolean).sort()[0], reviewPriority, actionableIssues,

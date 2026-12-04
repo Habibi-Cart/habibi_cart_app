@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { OrderRecord, OrderWorkspace } from '../../types/orders';
-import { checkout, currentReportRange, financeRows, localDay, presetRange, uniqueOrders, usableAmount, type FinanceDimension, type ReportRange } from '../../utils/order-reporting';
+import { checkout, currentReportRange, financeRows, localDay, presetRange, readSavedReportRange, saveReportRange, uniqueOrders, usableAmount, type FinanceDimension, type ReportRange } from '../../utils/order-reporting';
 import { reuseOrderData } from '../../utils/order-data';
 import { CheckoutAnalyzer } from './CheckoutAnalyzer';
 import { DashboardView, type OpenDashboardOrders } from './DashboardView';
@@ -19,12 +19,17 @@ export function OrderReports(props: ReportProps) {
   const [, setToday] = useState(() => localDay(new Date()));
   const visible = props.page === 'dashboard' || props.visible;
   const saved = remembered.get(page);
-  const [reportRange, setReportRange] = useState(() => saved ? currentReportRange(saved.range) : presetRange(page === 'checkout-analyzer' ? 'last7' : 'last30'));
+  const [reportRange, setReportRange] = useState(() => saved
+    ? currentReportRange(saved.range)
+    : readSavedReportRange(`habibi-report-range-${page}`, page === 'checkout-analyzer' ? 'last7' : 'last30'));
   const range = props.page === 'dashboard' ? props.range : reportRange;
   const [retailer, setRetailer] = useState(saved?.retailer ?? 'all'), [search, setSearch] = useState(saved?.search ?? ''), [dimension, setDimension] = useState<FinanceDimension>(saved?.dimension ?? 'card');
   const [groupKey, setGroupKey] = useState<string | undefined>(saved?.groupKey);
   useEffect(() => {
-    if (page !== 'dashboard') remembered.set(page, { range, retailer, search, dimension, groupKey });
+    if (page !== 'dashboard') {
+      remembered.set(page, { range, retailer, search, dimension, groupKey });
+      saveReportRange(`habibi-report-range-${page}`, range);
+    }
   }, [page, range, retailer, search, dimension, groupKey]);
   useEffect(() => {
     if (!visible) return;

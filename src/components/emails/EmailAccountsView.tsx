@@ -1346,6 +1346,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
               proxies={proxies}
               accounts={accounts}
               focusGroupId={focusAccountGroupId}
+              onClearFocusGroup={() => setFocusAccountGroupId('')}
               externalRunRequest={externalAccountRunRequest}
               onClearExternalRun={() => setExternalAccountRunRequest(null)}
               onActiveStateChange={state => {

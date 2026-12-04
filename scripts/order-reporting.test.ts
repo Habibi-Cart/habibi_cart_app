@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createRequire } from 'node:module';
 import type { OrderRecord } from '../src/types/orders';
-import { checkout, cohortDate, dashboardProducts, dashboardProgress, financeRows, inRange, isActiveConfirmedCheckout, isConfirmedCheckout, orderCategory, presetRange, reportSummary, scanSummary, stickRateTrend, upcomingDeliveries, usableAmount, validRange } from '../src/utils/order-reporting';
+import { checkout, cohortDate, dashboardProducts, dashboardProgress, financeRows, inRange, isActiveConfirmedCheckout, isConfirmedCheckout, orderCategory, parseSavedReportRange, presetRange, reportSummary, scanSummary, stickRateTrend, upcomingDeliveries, usableAmount, validRange } from '../src/utils/order-reporting';
 import type { OrderSource, OrderWorkspace } from '../src/types/orders';
 import { checkoutFailure, checkoutPools, compareCheckouts, randomCheckouts } from '../src/utils/checkout-analysis';
 import { approvedCardActivity, spendingCurrency, spendingReport } from '../src/utils/spending-report';
@@ -717,4 +717,16 @@ test('email to order links require an exact saved mailbox and message identity',
   const earlier={...linked,updatedAt:'2026-11-27T12:00:00Z'};
   const latest={...earlier,id:'canonical',status:'canceled' as const,updatedAt:'2026-11-27T12:05:00Z'};
   assert.deepEqual(linkedOrderIds([earlier,latest],'a1','m1'),['canonical'],'duplicate saved records resolve to their current canonical order');
+});
+
+test('saved dashboard date range restores relative presets freshly and keeps valid custom ranges', () => {
+  const dec5 = new Date('2026-12-05T15:00:00Z');
+  const restored7 = parseSavedReportRange(JSON.stringify({ preset: 'last7', from: '2026-11-28', to: '2026-12-04' }), 'last30', dec5);
+  assert.deepEqual(restored7, presetRange('last7', dec5));
+  const restoredCustom = parseSavedReportRange(JSON.stringify({ preset: 'custom', from: '2026-11-01', to: '2026-11-15' }), 'last30', dec5);
+  assert.deepEqual(restoredCustom, { preset: 'custom', from: '2026-11-01', to: '2026-11-15' });
+  const restoredInvalid = parseSavedReportRange('{"preset":"custom","from":"2026-12-10","to":"2026-12-01"}', 'last30', dec5);
+  assert.deepEqual(restoredInvalid, presetRange('last30', dec5));
+  const restoredCorrupt = parseSavedReportRange('not-json', 'last30', dec5);
+  assert.deepEqual(restoredCorrupt, presetRange('last30', dec5));
 });

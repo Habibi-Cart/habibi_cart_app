@@ -4,7 +4,7 @@ const { hosts } = require('./order-retailers.cjs');
 const normalize = value => String(value ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
 const productName = value => normalize(value).normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/trading card game/g, 'tcg').replace(/[^a-z0-9]+/g, ' ').trim();
 const productIdentity = (retailer, product) => createHash('sha256').update(JSON.stringify([normalize(retailer), product.sku ? 'sku:' + normalize(product.sku) : 'name:' + normalize(product.name)])).digest('hex');
-const imageHosts = ['scene7.com', 'targetimg1.com', 'walmartimages.com', 'pokemoncenter.com', 'pokemon.com', 'menards.com', 'menardc.com', 'bbystatic.com', 'costco.com', 'samsclub.com', 'lowes.com', 'gamestop.com', 'nike.com', 'nordstrommedia.com'];
+const imageHosts = ['scene7.com', 'targetimg1.com', 'walmartimages.com', 'pokemoncenter.com', 'pokemon.com', 'menards.com', 'menardc.com', 'bbystatic.com', 'costco.com', 'costco-static.com', 'samsclub.com', 'lowes.com', 'gamestop.com', 'nike.com', 'nordstrommedia.com'];
 const matchesHost = (hostname, list) => list.some(host => hostname === host || hostname.endsWith('.' + host));
 const catalogName = value => productName(value).replace(/\bcollection box$/, 'collection');
 const searchableProduct = product => typeof product.name === 'string' && product.name.length <= 250 &&
@@ -24,28 +24,47 @@ function productPage(retailer, product) {
   if (product.url) { try { return approvedUrl(product.url).href; } catch { return undefined; } }
   if (retailer === 'Target' && /^\d{7,10}$/.test(product.sku ?? '')) return 'https://www.target.com/p/-/A-' + product.sku;
 }
+function stripPromoHtml(raw, retailer) {
+  const html = String(raw ?? '');
+  if (retailer === 'Costco') {
+    const promo = html.search(/Members Also Like|You May Also Like/i);
+    if (promo > 0) return html.slice(0, promo);
+  }
+  return html;
+}
 function sourceProductLink(raw, retailer) {
-  const candidates = [...String(raw ?? '').slice(0, 150000).matchAll(/https:\/\/[^\s<>"')]+/gi)].map(match => match[0]);
+  const candidates = [...stripPromoHtml(raw, retailer).slice(0, 150000).matchAll(/https:\/\/[^\s<>"')]+/gi)].map(match => match[0]);
   for (const rawUrl of candidates) {
     try {
       const url = approvedUrl(decode(rawUrl));
       const brand = hosts.find(([host]) => matchesHost(url.hostname, [host]))?.[1];
-      if (brand !== retailer || !/\/(?:p|product|products|ip)\/|\/p-[^/]+\.htm/i.test(url.pathname)) continue;
+      if (brand !== retailer || !/\/(?:p|product|products|ip)\/|\/p-[^/]+\.htm|\.product\.\d+\.html?/i.test(url.pathname)) continue;
       url.search = '';
       return { url: url.href, ...(retailer === 'Target' && url.pathname.match(/\/A-(\d{7,10})/) && { sku: url.pathname.match(/\/A-(\d{7,10})/)[1] }) };
     } catch { /* Only supported public product pages become photo lookup candidates. */ }
   }
 }
+function isAvifBytes(bytes) {
+  if (bytes.length < 12 || bytes.toString('ascii', 4, 8) !== 'ftyp') return false;
+  const brand = bytes.toString('ascii', 8, 12);
+  if (brand === 'avif' || brand === 'avis') return true;
+  if (brand === 'mif1') {
+    const end = Math.min(bytes.length, 64);
+    return /(?:avif|avis)/.test(bytes.subarray(16, end).toString('ascii'));
+  }
+  return false;
+}
 function photoData(bytes) {
   if (bytes.length > 1_500_000) throw new Error('Choose a product photo smaller than 1.5 MB.');
   const mime = bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) ? 'image/png'
     : bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? 'image/jpeg'
-      : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp' : undefined;
+      : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp'
+        : isAvifBytes(bytes) ? 'image/avif' : undefined;
   if (!mime) throw new Error('Choose a PNG, JPG or WebP product photo.');
   return 'data:' + mime + ';base64,' + bytes.toString('base64');
 }
 function validatePhoto(data) {
-  if (typeof data !== 'string' || data.length > 2_100_000 || !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(data)) throw new Error('Choose a PNG, JPG or WebP product photo.');
+  if (typeof data !== 'string' || data.length > 2_100_000 || !/^data:image\/(?:png|jpeg|webp|avif);base64,[A-Za-z0-9+/]+={0,2}$/.test(data)) throw new Error('Choose a PNG, JPG or WebP product photo.');
   return photoData(Buffer.from(data.slice(data.indexOf(',') + 1), 'base64'));
 }
 async function readBounded(response, limit) {
@@ -61,7 +80,7 @@ async function readBounded(response, limit) {
 async function retrieve(raw, image, fetch, signal) {
   let url = approvedUrl(raw, image);
   for (let redirect = 0; redirect < 4; redirect++) {
-    const response = await fetch(url.href, { signal, redirect: 'manual', headers: { Accept: image ? 'image/png,image/jpeg,image/webp' : 'text/html', 'User-Agent': 'HabibiCart/1.0' } });
+    const response = await fetch(url.href, { signal, redirect: 'manual', headers: { Accept: image ? 'image/avif,image/webp,image/png,image/jpeg' : 'text/html', 'User-Agent': 'HabibiCart/1.0' } });
     if ([301,302,303,307,308].includes(response.status)) { await response.body?.cancel(); url = approvedUrl(new URL(response.headers.get('location'), url).href, image); continue; }
     return { bytes: await readBounded(response, image ? 1_500_000 : 2_000_000), url: url.href };
   }
@@ -70,7 +89,7 @@ async function retrieve(raw, image, fetch, signal) {
 const decode = text => String(text).replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&(?:nbsp|ndash|mdash);/g, ' ').replace(/&#(\d+);/g, (_m,n) => Number(n) <= 0x10ffff ? String.fromCodePoint(Number(n)) : '');
 const attributes = tag => Object.fromEntries([...tag.matchAll(/([\w:-]+)\s*=\s*(["'])([\s\S]*?)\2/g)].map(m => [m[1].toLowerCase(), decode(m[3])]));
 function sourcePhotoProduct(raw, retailer, product, singleProduct = false) {
-  const html = String(raw ?? '').slice(0, 1_500_000);
+  const html = stripPromoHtml(raw, retailer).slice(0, 1_500_000);
   for (const image of html.matchAll(/<img\b[^>]*>/gi)) {
     const attrs = attributes(image[0]), src = attrs.src || attrs['data-src'];
     if (!src || Number(attrs.width) <= 8 && Number(attrs.width) > 0 || Number(attrs.height) <= 8 && Number(attrs.height) > 0) continue;
@@ -130,7 +149,7 @@ async function findProductPhoto({ url, retailer, product, fetch = globalThis.fet
   if (!link) throw new Error('Paste this item’s retailer product link to find its photo.');
   const imageLink = approvedUrl(link, true);
   const onImageHost = matchesHost(imageLink.hostname, imageHosts) && !matchesHost(imageLink.hostname, hosts.map(([host]) => host));
-  if (onImageHost || /\.(?:png|jpe?g|webp)(?:\?|$)/i.test(link) || /\/is\/image\//i.test(imageLink.pathname)) {
+  if (onImageHost || /\.(?:png|jpe?g|webp|avif)$/i.test(imageLink.pathname) || /\/(?:is\/image|imagedelivery\/imageservice)\//i.test(imageLink.pathname)) {
     const image = await retrieve(link, true, fetch, signal);
     return { photo: photoData(image.bytes), source: image.url, title: product.name, exact: !url && !!product.imageUrl };
   }

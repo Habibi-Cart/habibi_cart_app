@@ -5,13 +5,17 @@ const textFromHtml = compile({ wordwrap: false, selectors: [
   { selector: 'a', options: { ignoreHref: true } }, { selector: 'img', format: 'skip' }
 ] });
 const digest = value => createHash('sha256').update(value).digest('hex');
-const PARSER_VERSION = 9;
+const PARSER_VERSION = 10;
 const email = value => String(value ?? '').match(/[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)?.[0]?.toLowerCase();
 const { hosts: retailers } = require('./order-retailers.cjs');
 const { sourceProductLink, sourcePhotoProduct } = require('./product-photos.cjs');
 function cleanBody(body, html = false) {
   const source = String(body ?? '').slice(0, 150_000);
-  return (html ? textFromHtml(source) : source).replace(/\r/g, '').replace(/\u00a0/g, ' ').slice(0, 24_000);
+  return (html ? textFromHtml(source) : source)
+    .replace(/\r/g, '')
+    .replace(/[\u00a0\u202f]/g, ' ')
+    .replace(/[\u00ad\u034f\u200b-\u200d\ufeff]/g, '')
+    .slice(0, 24_000);
 }
 function money(text, label, defaultDollarCurrency) {
   const match = text.match(new RegExp(`(?:^|\\n)\\s*(?:${label})\\s*[:\\-]?\\s*(USD|CAD|GBP|EUR|AUD|US\\$|CA\\$|\\$|£|€)?\\s*((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]{2})?)\\s*(USD|CAD|GBP|EUR|AUD)?(?:\\s|$)`, 'im'));
@@ -27,9 +31,12 @@ function receiptDate(value) {
   let date;
   if (/^\d{4}-\d{2}-\d{2}(?:$|[ T])/.test(raw)) date = raw.slice(0, 10);
   else {
-    const numeric = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s|$)/);
+    const numeric = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})(?:\s|$)/);
     const named = raw.match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2}),?\s+(\d{4})\b/i);
-    if (numeric) date = `${numeric[3]}-${numeric[1].padStart(2, '0')}-${numeric[2].padStart(2, '0')}`;
+    if (numeric) {
+      const year = numeric[3].length === 2 ? `20${numeric[3]}` : numeric[3];
+      date = `${year}-${numeric[1].padStart(2, '0')}-${numeric[2].padStart(2, '0')}`;
+    }
     if (named) date = `${named[3]}-${String(['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'].indexOf(named[1].slice(0, 3).toLowerCase()) + 1).padStart(2, '0')}-${named[2].padStart(2, '0')}`;
   }
   if (date && (!Number.isFinite(Date.parse(`${date}T12:00:00Z`)) || new Date(`${date}T12:00:00Z`).toISOString().slice(0, 10) !== date)) return undefined;
@@ -88,17 +95,37 @@ function productEvidence(events, issues) {
   }
   return [...products.values()];
 }
+function extractForwardedHeaders(text) {
+  const head = text.slice(0, 6000);
+  const markers = [...head.matchAll(/(?:^|\n)[ \t]*(?:-{2,}[ \t]*(?:forwarded|original) message[ \t]*-{0,}|begin forwarded message:?)/gi)];
+  const sections = markers.length
+    ? markers.map((match, idx) => head.slice(match.index + match[0].length, markers[idx + 1]?.index ?? head.length))
+    : [head];
+  let from, to, date;
+  for (const section of [...sections].reverse()) {
+    const rawWindow = section.slice(0, 1200);
+    // Mobile plain-text forwards (e.g. Samsung Mail) often collapse From/Date/To/Subject onto one line.
+    const window = markers.length
+      ? rawWindow.replace(/^(\s*[^\n]{0,800})/, line => line.replace(/[ \t]+(?=(?:From|Date|Sent|To|Cc|Subject):[ \t]*)/gi, '\n'))
+      : rawWindow;
+    from ??= email(window.match(/(?:^|\n)[ \t]*From:[ \t]*([^\n]+)/i)?.[1]);
+    to ??= email(window.match(/(?:^|\n)[ \t]*To:[ \t]*([^\n]+)/i)?.[1]);
+    date ??= window.match(/(?:^|\n)[ \t]*(?:Date|Sent):[ \t]*([^\n]+)/i)?.[1]?.trim();
+  }
+  return { from, to, date };
+}
 function parseOrderMessage(message) {
   const rawText = cleanBody(message.body, message.html);
   const text = rawText.replace(/<?https?:\/\/[^\s>]+>?/gi, '');
   const subject = String(message.subject ?? '').slice(0, 500);
   const forwarded = /(?:^|\n)\s*(?:-{2,}\s*(?:forwarded|original) message|begin forwarded message|from:)/i.test(text);
-  const forwardedFrom = forwarded ? email(text.match(/(?:^|\n)\s*From:\s*([^\n]+)/i)?.[1]) : undefined;
+  const forwardedHeaders = forwarded ? extractForwardedHeaders(text) : {};
+  const forwardedFrom = forwardedHeaders.from;
   const sender = forwardedFrom || email(message.from);
   const domain = sender?.split('@')[1] ?? '';
   const known = [['em.pokemon.com', 'Pokémon Center'], ...retailers].find(([host]) => domain === host || domain.endsWith(`.${host}`));
   const retailer = known?.[1] ?? (domain || 'Unknown retailer');
-  const target = retailer === 'Target', menards = retailer === 'Menards', pokemon = retailer === 'Pokémon Center';
+  const target = retailer === 'Target', menards = retailer === 'Menards', pokemon = retailer === 'Pokémon Center', costco = retailer === 'Costco';
   // A retailer newsletter or sign-in code alone must never become an order.
   const signal = `${subject}\n${text.slice(0, 3000)}`;
   const fulfillment = fulfillmentStatus(subject, text, !!known);
@@ -106,12 +133,16 @@ function parseOrderMessage(message) {
     : /\b(?:cancelled|canceled|cancellation)\b/i.test(subject) || (target && /\b(?:we had to cancel|we(?:'|’)ve cancel(?:ed|led))\b/i.test(subject)) ? 'canceled'
     : /\b(?:declined|payment failed|payment unsuccessful)\b/i.test(subject) ? 'declined'
     : fulfillment === 'delivered' ? 'delivered'
-    : fulfillment || /\bshipping confirmation\b/i.test(subject) ? 'shipped'
+    : fulfillment || /\bshipping confirmation\b/i.test(subject) || (costco && /\byour costco(?:\.com)? shipment is delayed\b/i.test(subject)) ? 'shipped'
     : /\b(?:order (?:confirmation|confirmed|received)|(?:we(?:'ve| have) )?received your order|thanks? (?:you )?for (?:your )?(?:order|purchase)|purchase confirmation)\b/i.test(subject)
       || (known && /\b(?:your (?:pok[eé]mon center|menards) order|thank you for shopping|order\s*#\s*[A-Z0-9-]{4,}\s+(?:confirmed|confirmation))\b/i.test(subject))
+      || (costco && /\byour costco(?:\.com)? order\s*#?\s*\d{6,16}\s+(?:is\s+)?confirmed\b/i.test(subject))
       || (target && /\bthanks for shopping with us[!.\s]+here(?:'|’)s your order\s*#/i.test(subject)) ? 'ordered' : null;
   if (!kind) return null;
   let orderNumber = `${subject}\n${text}`.match(/\border\s*(?:number|no\.?|id|#|:)\s*[:#]?\s*([A-Z0-9][A-Z0-9-]{3,59})\b/i)?.[1];
+  if (!orderNumber && costco) {
+    orderNumber = `${subject}\n${text}`.match(/\bcostco(?:\.com)?\s+order\s*#?\s*(\d{6,16})\b/i)?.[1];
+  }
   if (!orderNumber && menards) {
     const numbers = [...new Set([...text.matchAll(/\b(MCOM\d{5,20})\s*[-–—]\s*Track Your Order\b/gi)].map(m => m[1].toUpperCase()))];
     if (numbers.length === 1) orderNumber = numbers[0];
@@ -119,14 +150,14 @@ function parseOrderMessage(message) {
   if (!orderNumber || !/\d/.test(orderNumber)) return null;
   const headers = message.headers ?? [];
   const headerRecipient = ['x-original-to', 'delivered-to', 'envelope-to'].map(name => email(headers.find(h => String(h.name).toLowerCase() === name)?.value)).find(Boolean);
-  const forwardedRecipient = forwarded ? email(text.match(/(?:^|\n)\s*To:\s*([^\n]+)/i)?.[1]) : undefined;
+  const forwardedRecipient = forwardedHeaders.to;
   const recipients = [...new Set((message.to ?? []).map(email).filter(Boolean))];
   const originalRecipient = forwardedRecipient || headerRecipient || (recipients.length === 1 ? recipients[0] : undefined);
   const issues = [];
   if (!known) issues.push('Retailer needs confirmation');
   if (!originalRecipient) issues.push('Original recipient is uncertain');
   if (forwarded && !forwardedRecipient) issues.push('Forwarded message has no recoverable original recipient');
-  const amount = money(text, 'order total|grand total|total', target || menards ? 'USD' : undefined);
+  const amount = money(text, 'order total|grand total|total', target || menards || costco ? 'USD' : undefined);
   if (amount && !amount.currency) issues.push('Currency is not explicit');
   if (kind === 'ordered' && !amount) issues.push('Order total was not found');
   const partial = /\b(?:part(?:ial(?:ly)?)? of your order|some (?:of your )?items|partially (?:shipped|cancelled|canceled|refunded)|remaining items)\b/i.test(signal) ||
@@ -178,7 +209,11 @@ function parseOrderMessage(message) {
   let orderSummary = false;
   if (pokemon) {
     const summary = text.match(/(?:^|\n)\s*Order Summary\s*\n([\s\S]*?)(?:\n\s*(?:New Releases|Recommended|You may also|Customer service|Payment details|Billing address|Shipping address)\b|$)/i)?.[1];
-    const lines = (summary ?? '').split('\n').map(line => line.trim()).filter(Boolean);
+    const lines = [];
+    for (const line of (summary ?? '').split('\n').map(item => item.trim()).filter(Boolean)) {
+      if (line.startsWith(':') && lines.length) lines[lines.length - 1] = `${lines[lines.length - 1]} ${line}`;
+      else lines.push(line);
+    }
     lines.forEach((line, index) => {
       const item = line.match(/^(.*?)\s*SKU\s*#?\s*:\s*([A-Z0-9-]{3,40})$/i);
       const quantity = lines[index + 1]?.match(/^Qty\s*:\s*([1-9]\d{0,4})$/i);
@@ -188,25 +223,73 @@ function parseOrderMessage(message) {
       }
     });
   }
+  if (costco) {
+    const section = text.match(/(?:^|\n)[ \t]*(?:Your Order|Items Ordered)[ \t]*\n([\s\S]*?)(?:\n[ \t]*(?:ORDER PLACED|MEMBERSHIP NUMBER|Subtotal|MEMBERS ALSO LIKE|YOU MAY ALSO LIKE|Shipping Address|SHOP CONFIDENTLY|Please do not reply|-{10,})\b|$)/i)?.[1] ?? '';
+    const lines = section.split('\n').map(line => line.trim()).filter(Boolean);
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index];
+      const inline = line.match(/^(.+?)\s+Item\s+#?(\d{4,12})(?:\s+Price\s+(?:US\$|\$)\s*([\d,]+\.\d{2}))?\s+Quantity\s+([1-9]\d{0,4})$/i);
+      if (inline) {
+        const name = inline[1].trim();
+        const sku = inline[2];
+        const quantity = Number(inline[4]);
+        const unitPrice = inline[3] ? money(`Amount: $${inline[3]}`, 'amount', 'USD') : undefined;
+        if (name && name.length <= 250) {
+          products.push({ name, sku, quantity,
+            ...(unitPrice && { unitPrice, lineTotal: { ...unitPrice, cents: unitPrice.cents * quantity }, priceSource: 'email' }) });
+          orderSummary = true;
+        }
+        continue;
+      }
+      const itemMatch = line.match(/^Item\s+#?(\d{4,12})$/i);
+      if (!itemMatch) continue;
+      const name = lines[index - 1];
+      if (!name || name.length > 250 || /^(?:view order details|your order|items ordered|item\s+#?\d|price\b|quantity\b)/i.test(name)) continue;
+      let cursor = index + 1;
+      let unitPrice;
+      const priceMatch = lines[cursor]?.match(/^Price\s+(?:US\$|\$)\s*([\d,]+\.\d{2})$/i);
+      if (priceMatch) {
+        unitPrice = money(`Amount: $${priceMatch[1]}`, 'amount', 'USD');
+        cursor++;
+      }
+      const qtyMatch = lines[cursor]?.match(/^Quantity\s+([1-9]\d{0,4})$/i);
+      const quantity = qtyMatch ? Number(qtyMatch[1]) : undefined;
+      if (quantity) {
+        products.push({ name, sku: itemMatch[1], quantity,
+          ...(unitPrice && { unitPrice, lineTotal: { ...unitPrice, cents: unitPrice.cents * quantity }, priceSource: 'email' }) });
+        orderSummary = true;
+      }
+    }
+  }
   if (products.length === 1) { const link = sourceProductLink(message.body, retailer); if (link) Object.assign(products[0], { ...link, sku: products[0].sku || link.sku }); }
   for (const product of products) {
     const media = sourcePhotoProduct(message.mediaHtml || (message.html ? message.body : ''), retailer, product, products.length === 1);
     if (media) Object.assign(product, media);
   }
-  const tracking = [...text.matchAll(/\btracking\s*(?:number|no\.?|#|:)\s*[:#]?\s*(1Z[A-Z0-9]{16}|\d[ \d-]{10,45}\d)(?=\s|$)/gi)].map(m => m[1].replace(/[ -]/g, '')).filter(value => /^(?:1Z[A-Z0-9]{16}|\d{12,34})$/i.test(value));
+  const tracking = [
+    ...[...text.matchAll(/\btracking\s*(?:number|no\.?|#|:)\s*[:#]?\s*(1Z[A-Z0-9]{16}|\d[ \d-]{10,45}\d)(?=\s|$)/gi)].map(m => m[1]),
+    ...(costco ? [...text.matchAll(/(?:^|\n)[ \t]*(?:United Parcel Service|UPS|FedEx|USPS)\s*:\s*(1Z[A-Z0-9]{16}|\d[ \d-]{10,45}\d)(?=\s|$)/gi)].map(m => m[1]) : [])
+  ].map(value => value.replace(/[ -]/g, '')).filter(value => /^(?:1Z[A-Z0-9]{16}|\d{12,34})$/i.test(value));
   const carriers = ['UPS', 'USPS', 'FedEx'].filter(name => new RegExp(`\\b${name}\\b`, 'i').test(rawText));
   const carrierFor = number => /^1Z/i.test(number) ? 'UPS' : carriers.length === 1 ? carriers[0]
     : /^(?:\d{12}|\d{15})$/.test(number) ? 'FedEx' : /^9[2345]\d{18}(?:\d{2})?$/.test(number) ? 'USPS' : undefined;
   const field = label => text.match(new RegExp(`(?:^|\\n)\\s*(?:${label})\\s*:\\s*([^\\n]{1,250})`, 'im'))?.[1]?.trim();
-  const addressMatch = text.match(/(?:^|\n)[ \t]*(?:shipping address|ship to)[ \t]*:[ \t]*([^\n]*(?:\n[^\n]*){0,5})/i);
+  const addressMatch = text.match(/(?:^|\n)[ \t]*(?:shipping details[ \t]+)?(?:shipping address|ship to)[ \t]*:[ \t]*([^\n]*(?:\n[^\n]*){0,5})/i);
+  const costcoAddress = costco && !addressMatch
+    ? text.match(/(?:^|\n)[ \t]*Shipping Address[ \t]*\n([\s\S]*?)(?:\n[ \t]*(?:Order Contact Information|SHOP CONFIDENTLY|Costco Technical|-{5,})|$)/i)?.[1]
+        ?.split('\n').map(line => line.trim()).filter(Boolean).slice(0, 5).join('\n').slice(0, 500)
+    : undefined;
   const shippingAddress = addressMatch?.[1].trimStart().split('\n').map(line => line.trim()).filter((line, index, lines) =>
-    line && !lines.slice(0, index).some(previous => !previous || /^[\w ]{2,30}:/.test(previous)) && !/^[\w ]{2,30}:/.test(line)).join('\n').slice(0, 500) || undefined;
+    line && !lines.slice(0, index).some(previous => !previous || /^[\w ]{2,30}:/.test(previous)) && !/^[\w ]{2,30}:/.test(line)).join('\n').slice(0, 500) || costcoAddress || undefined;
   const targetDelivery = target ? field('delivers to') : undefined;
   const recipientName = targetDelivery?.split(',')[0]?.trim();
   const cancellationDetails = target && kind === 'canceled' ? text.match(/It(?:'|’)s possible[^\n]{0,180}following reasons:\s*([\s\S]*?)(?:Visit order details|$)/i)?.[1]?.trim().slice(0, 1500) : undefined;
+  const costcoCancelReason = costco && kind === 'canceled'
+    ? text.match(/Please review your Costco\.com details\s*\n\s*[•*-]\s*([^\n]{2,200})/i)?.[1]?.trim()
+    : undefined;
   const receivedAt = Number.isFinite(Date.parse(message.receivedAt)) ? new Date(message.receivedAt).toISOString() : undefined;
-  const originalDate = forwarded ? receiptDate(text.match(/(?:^|\n)\s*(?:Date|Sent):\s*([^\n]+)/i)?.[1]) : undefined;
-  const purchaseAt = kind === 'ordered' || orderSummary ? receiptDate(text.match(/(?:^|\n)[ \t]*(?:[•*-][ \t]*)?(?:order date|date ordered|purchased on)\s*:?\s*([^\n]+)/i)?.[1]) : undefined;
+  const originalDate = forwarded ? receiptDate(forwardedHeaders.date) : undefined;
+  const purchaseAt = kind === 'ordered' || orderSummary ? receiptDate(text.match(/(?:^|\n)[ \t]*(?:[•*-][ \t]*)?(?:order date|date ordered|order placed|purchased on)[ \t]*:?[ \t]*(?:\n+[ \t]*)?([^\n]+)/i)?.[1]) : undefined;
   const occurredAt = originalDate || receivedAt;
   if (!occurredAt) issues.push('Email date is unavailable');
   const key = [retailer.toLowerCase(), orderNumber.toUpperCase(), originalRecipient || `inbox:${message.accountId}`].join('|');
@@ -217,7 +300,7 @@ function parseOrderMessage(message) {
     cancellationAmount: kind === 'canceled' ? money(text, 'canceled amount|cancelled amount') : undefined,
     originalRecipient, purchaser: field('customer name|purchaser|ordered by'),
     shippingAddress: shippingAddress || targetDelivery, recipientName, cancellationDetails,
-    cancellationReason: ['canceled', 'declined'].includes(kind) ? field('cancellation reason|cancel reason|reason') : undefined,
+    cancellationReason: ['canceled', 'declined'].includes(kind) ? (field('cancellation reason|cancel reason|reason') || costcoCancelReason) : undefined,
     products, packages: [...new Set(tracking)].map(number => ({ carrier: carrierFor(number),
       tracking: number, expectedDelivery: field('expected delivery|estimated delivery|arriving') })),
     issues, occurredAt, purchaseAt, dateBasis: purchaseAt ? 'purchase' : originalDate ? 'original-message' : 'first-observed', source: {
@@ -233,7 +316,7 @@ function buildEmailOrder(events, previous = {}) {
   const first = sorted[0];
   // Forwarded copies from another receiving inbox retain their evidence but not another financial event.
   const unique = [...new Map(sorted.map(event => [event.source.type === 'discord' ? event.id : event.source.internetMessageId || digest(JSON.stringify([
-    event.kind, event.partial, event.source.subject.replace(/^(?:fw|fwd):\s*/i, ''), event.source.text.replace(/^[\s\S]*?(?:-{2,}\s*Forwarded message\s*-{2,}|Begin forwarded message:)\s*/i, '')
+    event.kind, event.partial, event.source.subject.replace(/^(?:(?:fw|fwd):\s*)+/i, ''), event.source.text.replace(/^[\s\S]*(?:-{2,}\s*(?:Forwarded|Original) message\s*-{2,}|Begin forwarded message:)\s*/i, '')
   ])), event])).values()];
   const issues = new Set(unique.flatMap(event => event.issues));
   const totals = unique.filter(e => e.kind === 'ordered' && e.amount);

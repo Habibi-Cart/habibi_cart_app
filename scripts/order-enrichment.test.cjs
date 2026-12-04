@@ -213,3 +213,20 @@ test('older Discord products recover the exact message media and keep proxy fiel
   assert.equal(match.photo, png); assert.equal(match.exact, true); assert.equal(reads, 1);
   h.api.closeOrders();
 });
+test('Costco AVIF product photos on gdx-assets.costco.com are extracted, validated, and ignore promo carousels', async () => {
+  const avifBytes = Buffer.from([0x00, 0x00, 0x00, 0x1c, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00, 0x00, 0x61, 0x76, 0x69, 0x66, 0x6d, 0x69, 0x66, 0x31]);
+  const avifUrl = 'https://gdx-assets.costco.com/adobe/assets/urn:aaid:aem:ed0fe44a-54b3-453c-862a-99ee696c5c76/as/4201053980-847__1.avif?width=300&height=300&fit=contain';
+  const product = { name: 'Pokémon TCG: 30th Celebration Elite Trainer Box and Booster Bundle, 2-pack', sku: '2007497' };
+  const html = `<img alt="${product.name}" src="${avifUrl.replace(/&/g, '&amp;')}"><div>Members Also Like</div><a href="https://www.costco.com/.product.4201061941.html">Promo</a>`;
+  const media = sourcePhotoProduct(html, 'Costco', product, true);
+  assert.equal(media.imageUrl, avifUrl);
+  assert.equal(sourceProductLink(html, 'Costco'), undefined);
+  assert.deepEqual(sourceProductLink('https://www.costco.com/example.product.2007497.html?utm=1', 'Costco'), { url: 'https://www.costco.com/example.product.2007497.html' });
+  const fetched = await findProductPhoto({ retailer: 'Costco', product: media, fetch: async url => {
+    assert.equal(url, avifUrl);
+    return new Response(avifBytes, { headers: { 'content-type': 'image/avif' } });
+  } });
+  assert.match(fetched.photo, /^data:image\/avif;base64,/);
+  assert.equal(fetched.exact, true);
+  assert.equal(validatePhoto(fetched.photo), fetched.photo);
+});

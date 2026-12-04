@@ -336,20 +336,31 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
         }
         progress.accountEmail = account.email;
         let cp = state.checkpoints[id] ?? {};
+        let bestWatermark = cp.imapWatermark;
         const window = scanWindow(cp, state.settings.days);
         let cursor = window.cursor;
         try {
           for (let page = 0; page < 20; page++) {
             signal.throwIfAborted();
-            const result = await scanPage({ id, since: window.since, until: window.until, cursor, signal });
+            const result = await scanPage({
+              id, since: window.since, until: window.until, cursor,
+              ...(bestWatermark && cursor == null ? { watermark: bestWatermark } : {}),
+              signal
+            });
             signal.throwIfAborted();
+            if (result.highestUid && (!bestWatermark || bestWatermark.validity !== result.highestUid.validity || result.highestUid.uid > bestWatermark.uid)) {
+              bestWatermark = result.highestUid;
+            }
             const parsed = result.messages.map(message => parseOrderMessage({ ...message, accountId: id, accountEmail: account.email })).filter(Boolean);
             await serialize(async () => {
               const latest = await read();
               if (!latest.settings.accountIds.includes(id)) throw new OrdersError('Scanning settings changed.');
               merge(latest, parsed);
               const next = result.nextCursor;
-              cp = next == null ? { lastScan: window.until, historySince: cp.historySince ?? window.since } : { ...cp, historySince: cp.historySince ?? window.since, window: { ...window, cursor: next }, error: undefined };
+              const watermarkField = bestWatermark ? { imapWatermark: bestWatermark } : {};
+              cp = next == null
+                ? { lastScan: window.until, historySince: cp.historySince ?? window.since, ...watermarkField }
+                : { ...cp, historySince: cp.historySince ?? window.since, ...watermarkField, window: { ...window, cursor: next }, error: undefined };
               cp.lastAttempt = new Date(now()).toISOString();
               latest.checkpoints[id] = cp;
               await save(latest, signal);
@@ -619,7 +630,7 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     try {
       const snapshot = await serialize(async () => {
         const value = await read();
-        if (value.photoLookupVersion !== 4) { value.photoLookupVersion = 4; value.photoAttempts = {}; value.photoFailures = {}; await save(value, controller.signal); }
+        if (value.photoLookupVersion !== 5) { value.photoLookupVersion = 5; value.photoAttempts = {}; value.photoFailures = {}; await save(value, controller.signal); }
         return value;
       }), candidates = new Map();
       for (const order of snapshot.orders) for (const product of order.products) {
@@ -651,6 +662,21 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     } finally { if (photoRun === controller) photoRun = null; }
   }
   return {
+    async enrollConnectedAccount(accountId) {
+      if (closed || typeof accountId !== 'string' || !accountId) return false;
+      const connected = new Set((await listAccounts()).filter(account => account.connected).map(account => account.id));
+      if (!connected.has(accountId)) return false;
+      return serialize(async () => {
+        if (closed) return false;
+        const value = await read();
+        if (!value.settings.accountIds.length) return false;
+        if (value.settings.accountIds.includes(accountId)) return false;
+        if (value.excludedAccountIds?.includes(accountId)) return false;
+        value.settings = { ...value.settings, accountIds: [...value.settings.accountIds, accountId] };
+        await save(value);
+        return true;
+      });
+    },
     async ordersInboxRefreshed(id) {
       const selected = await serialize(async () => (await read()).settings.accountIds.includes(id));
       if (!selected || closed) return false;
@@ -809,9 +835,15 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
         const value = await read();
         const selected = new Set(value.settings.accountIds);
         if (input.accountIds.some(id => !connected.has(id) && !selected.has(id))) throw new OrdersError('Only connected inboxes can be added to scanning.');
+        const nextIds = [...new Set(input.accountIds)];
+        const nextSet = new Set(nextIds);
+        const excluded = new Set(value.excludedAccountIds ?? []);
+        for (const id of nextIds) excluded.delete(id);
+        for (const id of connected) if (!nextSet.has(id)) excluded.add(id);
         if (input.days !== value.settings.days) for (const id of Object.keys(value.checkpoints)) if (!id.startsWith('discord:')) delete value.checkpoints[id];
-        if (input.rescan === true) for (const id of input.accountIds) delete value.checkpoints[id];
-        value.settings = { accountIds: [...new Set(input.accountIds)], days: input.days, automatic: input.automatic };
+        if (input.rescan === true) for (const id of nextIds) delete value.checkpoints[id];
+        value.settings = { accountIds: nextIds, days: input.days, automatic: input.automatic };
+        value.excludedAccountIds = [...excluded];
         await save(value);
         return publicView(value);
       });

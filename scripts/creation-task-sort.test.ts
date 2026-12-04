@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyBulkStatusWithCompletionOrder,
   applyTaskUpdateWithCompletionOrder,
+  condenseFailureMessage,
   isTerminalFailureCode,
   isTerminalTaskFailure,
   normalizeCreationTaskSortMode,
@@ -11,6 +12,7 @@ import {
   retryCooldownForFailure,
   shouldRotateProxyForFailure,
   sortCreationTasks,
+  withCooldownJitter,
   type SortableCreationTask
 } from '../src/utils/creationTaskSort';
 
@@ -27,14 +29,19 @@ const task = (
   addedAt,
   ...(completedAt !== undefined ? { completedAt } : {})
 });
-test('a rejected retry keeps the same proxy for captcha, otp and sms failures', () => {
-  assert.equal(shouldRotateProxyForFailure('captcha'), false);
-  assert.equal(shouldRotateProxyForFailure('otp'), false);
-  assert.equal(shouldRotateProxyForFailure('sms'), false);
-  assert.equal(shouldRotateProxyForFailure('timeout'), false);
+test('every retryable failure rotates the exit IP before the next attempt', () => {
+  // The browser is closed between attempts, so each retry is a new session; a fresh IP is the
+  // one variable we control. Terminal codes are handled separately below.
+  assert.equal(shouldRotateProxyForFailure('captcha'), true);
+  assert.equal(shouldRotateProxyForFailure('otp'), true);
+  assert.equal(shouldRotateProxyForFailure('sms'), true);
+  assert.equal(shouldRotateProxyForFailure('timeout'), true);
   assert.equal(shouldRotateProxyForFailure('proxy'), true);
+  assert.equal(shouldRotateProxyForFailure('auth_denied'), true);
   assert.equal(shouldRotateProxyForFailure(undefined), true);
   assert.equal(shouldRotateProxyForFailure('unexpected-value'), true);
+  assert.equal(shouldRotateProxyForFailure('exists'), false);
+  assert.equal(shouldRotateProxyForFailure('closed'), false);
 });
 
 test('existing-account and closed-browser failure codes stop the retry loop', () => {
@@ -44,6 +51,16 @@ test('existing-account and closed-browser failure codes stop the retry loop', ()
   assert.equal(isTerminalFailureCode(null), false);
 });
 
+test('a fraud-gateway denial is retried three times on rotated IPs, like any other failure', () => {
+  assert.equal(normalizeSignupFailureCode('AUTH_DENIED'), 'auth_denied');
+  assert.equal(normalizeSignupFailureCode(' auth_denied '), 'auth_denied');
+  assert.equal(isTerminalFailureCode('auth_denied'), false);
+  assert.equal(shouldRotateProxyForFailure('auth_denied'), true);
+  assert.equal(retryCooldownForFailure('auth_denied', 1), 60000);
+  assert.equal(retryCooldownForFailure('auth_denied', 2), 90000);
+  assert.equal(retryCooldownForFailure('auth_denied', 9), 90000);
+});
+
 test('captcha retries wait longer than generic failures and grow with the attempt number', () => {
   assert.equal(normalizeSignupFailureCode(' CAPTCHA '), 'captcha');
   assert.equal(normalizeSignupFailureCode(''), 'unknown');
@@ -51,8 +68,44 @@ test('captcha retries wait longer than generic failures and grow with the attemp
   assert.equal(retryCooldownForFailure('captcha', 2), 30000);
   assert.equal(retryCooldownForFailure('captcha', 9), 45000);
   assert.equal(retryCooldownForFailure('otp', 1), 8000);
-  assert.equal(retryCooldownForFailure('proxy', 1, 3000), 3000);
-  assert.equal(retryCooldownForFailure(undefined, 1, 3000), 3000);
+  assert.equal(retryCooldownForFailure('timeout', 1), 6000);
+});
+
+test('rate limits and soft blocks back off in minutes instead of retrying every 3 seconds', () => {
+  // A 429/soft block is the endpoint asking us to slow down; 3s/6s kept the limiter hot.
+  assert.equal(retryCooldownForFailure('proxy', 1, 3000), 45000);
+  assert.equal(retryCooldownForFailure('proxy', 2, 3000), 90000);
+  assert.equal(retryCooldownForFailure('proxy', 3, 3000), 90000);
+  assert.equal(retryCooldownForFailure('proxy', 9, 3000), 90000);
+  assert.equal(retryCooldownForFailure(undefined, 1, 3000), 30000);
+  assert.equal(retryCooldownForFailure(undefined, 2, 3000), 60000);
+});
+
+test('retry cooldowns get a bounded jitter so retries never form a fixed beat', () => {
+  assert.equal(withCooldownJitter(90000, 0.25, () => 0), 67500);
+  assert.equal(withCooldownJitter(90000, 0.25, () => 0.5), 90000);
+  assert.equal(withCooldownJitter(90000, 0.25, () => 1), 112500);
+  assert.equal(withCooldownJitter(100, 0.25, () => 0), 1000, 'never below one second');
+  assert.equal(withCooldownJitter(0, 0.25, () => 0.5), 0);
+  assert.equal(withCooldownJitter(Number.NaN, 0.25, () => 0.5), 0);
+});
+
+test('an echoed failure reason is collapsed and capped so the task log stays readable', () => {
+  const authDenied =
+    'RuntimeError: Target soft block (Step 4/8 (After Email Continue)): HTTP 401 ' +
+    'https://gsp.target.com/gsp/authentications/v1/username_validations: {   "errorCode": ' +
+    '"T83072242",   "errorKey": "_ERR_AUTH_DENIED",   "errorMessage": "Error Code T83072242.",   ' +
+    '"errorParameters": "",   "errorRefresh": "false" }';
+  const condensed = condenseFailureMessage(authDenied);
+  assert.ok(condensed.length <= 160, `expected <=160 chars, got ${condensed.length}`);
+  assert.ok(condensed.endsWith('…'));
+  assert.match(condensed, /_ERR_AUTH_DENIED|gsp\.target\.com/, 'the useful part survives');
+  assert.doesNotMatch(condensed, /\s{2,}/, 'runs of whitespace are collapsed');
+
+  assert.equal(condenseFailureMessage('Already exists'), 'Already exists');
+  assert.equal(condenseFailureMessage(''), 'Signup failed');
+  assert.equal(condenseFailureMessage(null), 'Signup failed');
+  assert.ok(condenseFailureMessage('x'.repeat(400), 40).length <= 41);
 });
 
 
@@ -164,6 +217,37 @@ test('pickNextRotatedProxy prefers a different /16 or /24 subnet before reusing 
     ),
     '198.51.100.20:8002:user:pass'
   );
+});
+
+test('pickNextRotatedProxy avoids recently used proxies across tasks so retries spread across the pool', () => {
+  const pool = [
+    '158.94.97.10:8001:user:pass',
+    '48.44.151.113:6898:user:pass',
+    '48.45.10.22:6899:user:pass',
+    '107.158.63.29:3120:user:pass'
+  ];
+
+  // Task 1 starts on 158.94, rotates to first different /16 -> 48.44
+  const task1Retry = pickNextRotatedProxy(pool, ['158.94.97.10:8001:user:pass'], '158.94.97.10:8001:user:pass', []);
+  assert.equal(task1Retry, '48.44.151.113:6898:user:pass');
+
+  // Task 2 starts on another 158.94 IP and passes Task 1's recently-used proxy -> picks 48.45 instead of hammering 48.44
+  const task2Retry = pickNextRotatedProxy(
+    pool,
+    ['158.94.97.10:8001:user:pass'],
+    '158.94.97.10:8001:user:pass',
+    ['158.94.97.10:8001:user:pass', task1Retry]
+  );
+  assert.equal(task2Retry, '48.45.10.22:6899:user:pass');
+
+  // Once all different-/16 proxies have been used recently, picks the least-recently-used one (48.44)
+  const task4Retry = pickNextRotatedProxy(
+    pool,
+    ['158.94.97.10:8001:user:pass'],
+    '158.94.97.10:8001:user:pass',
+    ['48.44.151.113:6898:user:pass', '48.45.10.22:6899:user:pass', '107.158.63.29:3120:user:pass']
+  );
+  assert.equal(task4Retry, '48.44.151.113:6898:user:pass');
 });
 
 test('isTerminalTaskFailure identifies non-retryable account/session errors', () => {

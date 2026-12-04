@@ -37,7 +37,7 @@ export function ScanSettingsDialog({ accounts, settings, onSave, onClose, busy, 
       <label className="ord-checkline"><input type="checkbox" checked={rescan} disabled={busy} onChange={e => setRescan(e.target.checked)}/>Rescan chosen history, keeping saved orders</label>
     </div>
     <details className="ord-form-help"><summary>How inbox scanning works</summary>
-      <p>Scanning reads connected Inbox folders. Messages are not sent, moved or marked read. It looks for confirmations, cancellations, refunds and shipping notices with recognizable order numbers. Uncertain details need review.</p>
+      <p>Scanning reads connected Inbox folders and only checks new mail since each inbox’s last scan unless you check “Rescan chosen history” above. Newly connected inboxes join automatically once scanning is set up. Messages are not sent, moved or marked read.</p>
       <p>Each scan handles up to 500 messages per inbox. Remaining history continues in later batches. Changing the history period starts a new pass and keeps saved orders.</p>
     </details>
   </Modal>;

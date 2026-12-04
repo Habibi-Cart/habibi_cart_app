@@ -155,11 +155,16 @@ function runTargetSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onSt
           const stage = parts[0] || 'info';
           const message = parts.slice(1).join(' ') || stage;
           lastStage = stage;
-          if (stage === 'failed' || stage === 'error' || stage === 'proxy_blocked') {
+          if (stage === 'failed' || stage === 'error' || stage === 'proxy_blocked' || stage === 'auth_denied') {
             lastFailureMessage = message;
           }
           if (stage === 'completed' || stage === 'account_created') {
             isCompleted = true;
+          }
+          if (stage === 'failed') {
+            // The promise rejection below reports this failure once with its error code; forwarding
+            // the worker's own 'failed' line logged the identical message twice in the task log.
+            continue;
           }
           emitStatus(stage, message);
         }

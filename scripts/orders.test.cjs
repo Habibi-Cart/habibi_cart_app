@@ -667,3 +667,212 @@ test('retry failed sources skips healthy inboxes and clears a recovered error wi
   assert.deepEqual(visited, ['b']); assert.equal(h.stored.checkpoints.a.lastScan, firstSuccess); assert.equal(h.stored.checkpoints.b.error, undefined);
   await assert.rejects(async () => h.api.ordersScan({ failedOnly: 'yes' }), /valid scan/); h.api.closeOrders();
 });
+
+test('Costco double-forwarded confirmations, logistics updates, deliveries, and cancellations parse cleanly without promo leaks', () => {
+  const productTitle = 'Pokémon TCG: 30th Celebration Elite Trainer Box and Booster Bundle, 2-pack';
+  const productImg = 'https://gdx-assets.costco.com/adobe/assets/urn:aaid:aem:ed0fe44a-54b3-453c-862a-99ee696c5c76/as/4201053980-847__1.avif?width=300&height=300&fit=contain';
+  const confirmedHtml = `
+    <p>---------- Forwarded message ---------<br>
+    From: forwarder &lt;forwarder@example.test&gt;<br>
+    Date: Wed, Dec 2, 2026 at 5:10\u202fPM<br>
+    Subject: FW: Your Costco.com order 1338729285 is confirmed!<br>
+    To: &lt;collector@example.test&gt;</p>
+    <p>-------- Original message --------<br>
+    From: Costco Orders &lt;Costco@orders.costco.com&gt;<br>
+    Date: 12/2/26 4:56 PM (GMT-05:00)<br>
+    To: buyer@example.test<br>
+    Subject: Your Costco.com order 1338729285 is confirmed!</p>
+    <p>THANK YOU FOR ORDERING!</p>
+    <p>Order Placed</p><p>12/2/2026</p>
+    <p>Your Order</p>
+    <img alt="${productTitle}" src="${productImg.replace(/&/g, '&amp;')}">
+    <p>${productTitle}</p>
+    <p>Item \u00ad2007497\u00ad</p>
+    <p>Price \u00ad$125.99\u00ad</p>
+    <p>Quantity 1</p>
+    <p>Subtotal</p><p>$125.99</p>
+    <p>Shipping &amp; Handling</p><p>$0.00</p>
+    <p>Estimated Tax</p><p>$8.35</p>
+    <p>Total</p><p>$134.34</p>
+    <p>MEMBERS ALSO LIKE</p>
+    <a href="https://www.costco.com/.product.4201061941.html">Other Promo Item</a>
+    <img alt="Other Promo Item" src="https://gdx-assets.costco.com/adobe/assets/urn:aaid:aem:other/as/other.avif">
+  `;
+  const confirmed = parseOrderMessage({
+    id: 'costco-confirm', accountId: 'a', accountEmail: 'inbox@example.test',
+    from: 'collector@example.test', to: ['inbox@example.test'], receivedAt: '2026-12-04T17:21:53Z',
+    subject: 'Fwd: FW: Your Costco.com order 1338729285 is confirmed!', body: confirmedHtml, html: true
+  });
+  assert.equal(confirmed.retailer, 'Costco');
+  assert.equal(confirmed.orderNumber, '1338729285');
+  assert.equal(confirmed.kind, 'ordered');
+  assert.equal(confirmed.originalRecipient, 'buyer@example.test');
+  assert.equal(confirmed.occurredAt, '2026-12-02');
+  assert.equal(confirmed.purchaseAt, '2026-12-02');
+  assert.deepEqual(confirmed.amount, { cents: 13434, currency: 'USD' });
+  assert.equal(confirmed.products.length, 1);
+  assert.equal(confirmed.products[0].sku, '2007497');
+  assert.equal(confirmed.products[0].quantity, 1);
+  assert.deepEqual(confirmed.products[0].unitPrice, { cents: 12599, currency: 'USD' });
+  assert.equal(confirmed.products[0].imageUrl, productImg);
+  assert.equal(confirmed.products[0].url, undefined, 'Members Also Like product URLs must not attach to the purchased item');
+  assert.deepEqual(confirmed.issues, []);
+
+  const logistics = parseOrderMessage({
+    id: 'costco-way', accountId: 'a', accountEmail: 'inbox@example.test',
+    from: 'collector@example.test', to: ['inbox@example.test'], receivedAt: '2026-12-04T17:29:12Z',
+    subject: 'Fwd: FW: Your Costco shipment is on its way',
+    body: `-------- Original message --------\nFrom: Costco <deliverystatus@logistics.costco.com>\nDate: 11/16/26 6:17 AM (GMT-05:00)\nTo: buyer@example.test\nSubject: Your Costco shipment is on its way\nOrder Number\n1338729285\nOrder Placed\nDecember 2, 2026\nTracking Number\n1ZR0Y0650377262444\nItems Ordered\n${productTitle}\nItem #2007497\nQuantity 1\nShipping Address\nJane Doe\n1 Sample Way\nWayne, NJ 07470\nOrder Contact Information\n5551234567`
+  });
+  assert.equal(logistics.retailer, 'Costco');
+  assert.equal(logistics.kind, 'shipped');
+  assert.deepEqual(logistics.packages, [{ carrier: 'UPS', tracking: '1ZR0Y0650377262444', expectedDelivery: undefined }]);
+  assert.match(logistics.shippingAddress, /1 Sample Way/);
+
+  const delivered = parseOrderMessage({
+    id: 'costco-deliv', accountId: 'a', accountEmail: 'inbox@example.test',
+    from: 'Costco@orders.costco.com', to: ['buyer@example.test'], receivedAt: '2026-12-06T18:00:00Z',
+    subject: 'Your Costco.com order 1338729285 was delivered!',
+    body: `Your order was delivered!\nUnited Parcel Service: 1ZR0Y0650377262444\nYour Order\n${productTitle}\nItem 2007497\nPrice $125.99\nQuantity 1`
+  });
+  const merged = buildOrder([confirmed, logistics, delivered]);
+  assert.equal(merged.retailer, 'Costco');
+  assert.equal(merged.status, 'delivered');
+  assert.equal(merged.amount.cents, 13434);
+  assert.equal(merged.packages[0].tracking, '1ZR0Y0650377262444');
+  assert.deepEqual(merged.issues, []);
+
+  const canceled = parseOrderMessage({
+    id: 'costco-cancel', accountId: 'a', accountEmail: 'inbox@example.test',
+    from: 'Costco@orders.costco.com', to: ['buyer@example.test'], receivedAt: '2026-11-13T21:00:00Z',
+    subject: 'Your Costco.com order 1330396996 was cancelled.',
+    body: 'Your order was cancelled.\nPlease review your Costco.com details\n• Quantity limits on item exceeded\nYour Order\nCARD #2 Item 2007495 Price $86.99 Quantity 1\nTotal\n$92.75'
+  });
+  assert.equal(canceled.retailer, 'Costco');
+  assert.equal(canceled.kind, 'canceled');
+  assert.equal(canceled.cancellationReason, 'Quantity limits on item exceeded');
+  assert.equal(canceled.products[0].sku, '2007495');
+  assert.equal(canceled.products[0].unitPrice.cents, 8699);
+});
+
+test('newly connected inboxes auto-enroll once Orders scanning is configured, while unchecked inboxes stay excluded', async () => {
+  const accounts = [
+    { id: 'a', email: 'alpha@outlook.com', connected: true },
+    { id: 'b', email: 'beta@outlook.com', connected: true },
+    { id: 'c', email: 'gamma@outlook.com', connected: true }
+  ];
+  const h = harness({ accounts });
+  // Before scanning is configured, auto-enroll does not opt the user in.
+  assert.equal(await h.api.enrollConnectedAccount('c'), false);
+  assert.deepEqual((await h.api.ordersList()).settings.accountIds, []);
+
+  // Configure with 'a' only (explicitly leaving 'b' unchecked while 'b' is already connected).
+  await configure(h.api, ['a']);
+  assert.equal(await h.api.enrollConnectedAccount('b'), false, 'Explicitly unchecked inbox stays excluded');
+
+  // A newly connected account 'd' joins automatically.
+  accounts.push({ id: 'd', email: 'delta@outlook.com', connected: true });
+  assert.equal(await h.api.enrollConnectedAccount('d'), true);
+  assert.deepEqual((await h.api.ordersList()).settings.accountIds, ['a', 'd']);
+  h.api.closeOrders();
+});
+
+test('IMAP scanning skips already-scanned UIDs via watermark and truncates oversized emails instead of failing the inbox', async () => {
+  const fetchedUids = [];
+  const hugeHtml = '<html><body>' + 'x'.repeat(160_000) + '</body></html>';
+  const pkcBody = `-------- Original message --------\nFrom: Pokémon Center <info@em.pokemon.com>\nDate: 12/4/26 4:32 PM (GMT-05:00)\nTo: buyer@example.test\nSubject: Your Pokémon Center order is on its way!\nTracking Number: 777700001111\nOrder Number: P0099990001\nDate Ordered: December 2, 2026\nShipping Details Shipping Address:\nJane Doe\n1 Sample Way\nWayne, NJ 07470\nOrder Summary\nPokémon TCG: Sample Collection Bundle SKU # : BUNDLE999\nQty : 1`;
+  const rowsByUid = {
+    10: { uid: 10, internalDate: new Date('2026-12-04T17:00:00Z'), envelope: { subject: 'Huge newsletter', from: [{ address: 'news@example.test' }], to: [{ address: 'inbox@example.test' }] }, bodyStructure: { type: 'text/html', part: '1' }, payload: hugeHtml },
+    11: { uid: 11, internalDate: new Date('2026-12-04T21:39:00Z'), envelope: { subject: 'FW: Your Pokémon Center order is on its way!', from: [{ address: 'forwarder@example.test' }], to: [{ address: 'inbox@example.test' }] }, bodyStructure: { type: 'text/plain', part: '1' }, payload: pkcBody }
+  };
+  let availableUids = [10];
+  class FakeImap {
+    mailbox = { uidValidity: 77 };
+    on() {} close() {} async connect() {} async mailboxOpen() {}
+    async search() { return [...availableUids]; }
+    async fetchAll(uids) { fetchedUids.push(...uids); return uids.map(u => rowsByUid[u]); }
+    async download(uid) { return { content: [Buffer.from(rowsByUid[uid].payload)] }; }
+  }
+  const account = { email: 'inbox@example.test', password: 'synthetic', server: { host: 'imap.example.test', port: 993, security: 'tls' } };
+  const signal = new AbortController().signal;
+
+  // 1pm scan: UID 10 is >150KB, must truncate cleanly without throwing and return highestUid=10.
+  const pass1 = await scanImapOrders(account, { since: '2026-12-04T00:00:00Z', until: '2026-12-04T18:00:00Z', cursor: null, signal }, FakeImap);
+  assert.equal(pass1.messages.length, 1);
+  assert.equal(Buffer.byteLength(pass1.messages[0].body), 150_000);
+  assert.deepEqual(pass1.highestUid, { validity: '77', uid: 10 });
+
+  // 5pm scan: IMAP day-only search still returns [10, 11], but watermark skips UID 10 and only fetches UID 11!
+  availableUids = [10, 11];
+  fetchedUids.length = 0;
+  const pass2 = await scanImapOrders(account, { since: '2026-12-04T17:55:00Z', until: '2026-12-04T22:00:00Z', cursor: null, watermark: pass1.highestUid, signal }, FakeImap);
+  assert.deepEqual(fetchedUids, [11]);
+  assert.equal(pass2.messages.length, 1);
+  const parsed = parseOrderMessage({ ...pass2.messages[0], accountId: 'a', accountEmail: account.email });
+  assert.equal(parsed.retailer, 'Pokémon Center');
+  assert.equal(parsed.orderNumber, 'P0099990001');
+  assert.equal(parsed.products[0].sku, 'BUNDLE999');
+  assert.match(parsed.shippingAddress, /1 Sample Way/);
+});
+
+test('inline mobile forwards and split-line Pokémon Center shipping summaries confirm checkout', () => {
+  const { orderSummary } = require('../desktop/order-summary.cjs');
+  const body = `Sent from my phone
+
+-------- Original message --------From: Pokémon Center <info@em.pokemon.com> Date: 12/4/26 4:32 PM (GMT-05:00) To: buyer@example.test Subject: Your Pokémon Center order is on its way!
+
+Tracking Number:
+777700001112
+
+Order Details
+Order Subtotal:
+$199.98
+Order Number:
+P0099990002
+Date Ordered:
+December 2, 2026
+
+Shipping Details
+Shipping Address:
+Jane Doe
+1 Sample Way
+Wayne, NJ 07470
+US
+
+Order Summary
+Pokémon TCG: Sample Collector Bundle
+SKU #
+: BUNDLE777
+Qty
+: 2
+
+New Releases`;
+  const event = parseOrderMessage({
+    id: 'pkc-inline-fwd', accountId: 'acc', accountEmail: 'inbox@example.test',
+    subject: 'FW: Your Pokémon Center order is on its way!',
+    from: 'forwarder@example.test', to: ['inbox@example.test'],
+    receivedAt: '2026-12-04T21:39:00Z', body
+  });
+  assert.equal(event.retailer, 'Pokémon Center');
+  assert.equal(event.orderNumber, 'P0099990002');
+  assert.equal(event.originalRecipient, 'buyer@example.test');
+  assert.equal(event.occurredAt, '2026-12-04');
+  assert.equal(event.purchaseAt, '2026-12-02');
+  assert.deepEqual(event.issues, []);
+  assert.deepEqual(event.products, [{ name: 'Pokémon TCG: Sample Collector Bundle', sku: 'BUNDLE777', quantity: 2 }]);
+  assert.deepEqual(event.packages, [{ carrier: 'FedEx', tracking: '777700001112', expectedDelivery: undefined }]);
+
+  const summary = orderSummary(buildOrder([event]));
+  assert.equal(summary.checkoutOutcome, 'succeeded');
+  assert.equal(summary.checkoutEvidence, 'email');
+  assert.equal(summary.checkoutAt, '2026-12-02');
+  assert.equal(summary.checkoutDateBasis, 'purchase');
+  assert.equal(summary.status, 'shipped');
+
+  // Cancellation-only and partial-shipment-only orders remain unconfirmed.
+  const canceledOnly = parse({ id: 'cancel-only', subject: 'Order #123-456 canceled', body: 'Order #123-456 was canceled.' });
+  assert.equal(orderSummary(buildOrder([canceledOnly])).checkoutOutcome, 'unknown');
+  const partialShip = parse({ id: 'part-ship', subject: 'An item from order #123-456 shipped', body: 'Order #123-456\nYour package shipped.' });
+  assert.equal(partialShip.partial, true);
+  assert.equal(orderSummary(buildOrder([partialShip])).checkoutOutcome, 'unknown');
+});

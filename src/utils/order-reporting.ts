@@ -16,6 +16,47 @@ export function currentReportRange(range: ReportRange, now = new Date()): Report
   const next = presetRange(range.preset, now);
   return next.from === range.from && next.to === range.to ? range : next;
 }
+const VALID_DATE_PRESETS = new Set<DatePreset>(['all', 'today', 'yesterday', 'day', 'last7', 'last14', 'last30', 'month', 'custom']);
+
+export function parseSavedReportRange(raw: string | null | undefined, fallback: DatePreset = 'last30', now = new Date()): ReportRange {
+  if (!raw) return presetRange(fallback, now);
+  try {
+    const parsed = JSON.parse(raw) as Partial<ReportRange> | null;
+    if (!parsed || typeof parsed.preset !== 'string' || !VALID_DATE_PRESETS.has(parsed.preset as DatePreset)) {
+      return presetRange(fallback, now);
+    }
+    const preset = parsed.preset as DatePreset;
+    if (preset === 'day' || preset === 'custom') {
+      const candidate: ReportRange = {
+        preset,
+        from: typeof parsed.from === 'string' ? parsed.from : '',
+        to: typeof parsed.to === 'string' ? parsed.to : ''
+      };
+      return validRange(candidate) ? candidate : presetRange(fallback, now);
+    }
+    return presetRange(preset, now);
+  } catch {
+    return presetRange(fallback, now);
+  }
+}
+
+export function readSavedReportRange(storageKey: string, fallback: DatePreset = 'last30', now = new Date()): ReportRange {
+  try {
+    return parseSavedReportRange(localStorage.getItem(storageKey), fallback, now);
+  } catch {
+    return presetRange(fallback, now);
+  }
+}
+
+export function saveReportRange(storageKey: string, range: ReportRange): void {
+  if (!validRange(range)) return;
+  try {
+    localStorage.setItem(storageKey, JSON.stringify({ preset: range.preset, from: range.from, to: range.to }));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function validRange(range: ReportRange) {
   const validDay = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && localDay(new Date(`${s}T12:00:00`)) === s;
   return range.preset === 'all' || validDay(range.from) && validDay(range.to) && range.from <= range.to;

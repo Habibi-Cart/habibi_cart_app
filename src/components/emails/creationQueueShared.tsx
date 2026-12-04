@@ -190,7 +190,8 @@ export async function loadProxyPoolForGroup(
 export async function resolveRotatedProxy(
   task: { proxy?: string; proxyGroupId?: string },
   tried: string[],
-  currentProxies?: ProxySettings
+  currentProxies?: ProxySettings,
+  recentlyUsed: readonly string[] = []
 ): Promise<{
   nextProxy?: string;
   resolvedGroupId?: string;
@@ -225,7 +226,7 @@ export async function resolveRotatedProxy(
     return { nextProxy: task.proxy, resolvedGroupId: groupId, rotated: false };
   }
 
-  const nextProxy = pickNextRotatedProxy(pool, tried, task.proxy);
+  const nextProxy = pickNextRotatedProxy(pool, tried, task.proxy, recentlyUsed);
 
   const rotated = Boolean(nextProxy && (!task.proxy || nextProxy.trim() !== task.proxy.trim()));
   return { nextProxy, resolvedGroupId: groupId, rotated };
@@ -631,6 +632,213 @@ export function SharedTaskLogsDialog({
           <button type="button" className="email-control" onClick={onClose}>Close</button>
         </div>
       </div>
+    </EmailDialog>
+  );
+}
+
+export function moveTasksBetweenGroups<
+  TGroup extends { id: string; name: string; tasks: Array<{ id: string; email: string }> }
+>({
+  groups,
+  sourceGroupId,
+  taskIds,
+  target,
+  createNewGroup
+}: {
+  groups: readonly TGroup[];
+  sourceGroupId: string;
+  taskIds: ReadonlySet<string>;
+  target: { existingGroupId?: string; newGroupName?: string };
+  createNewGroup: (name: string, tasks: TGroup['tasks']) => TGroup;
+}): {
+  groups: TGroup[];
+  destinationGroupId: string;
+  destinationGroupName: string;
+  movedCount: number;
+  skippedDuplicateCount: number;
+} | null {
+  type TTask = TGroup['tasks'][number];
+  const sourceGroup = groups.find(g => g.id === sourceGroupId);
+  if (!sourceGroup) return null;
+
+  const candidates = sourceGroup.tasks.filter(t => taskIds.has(t.id)) as TGroup['tasks'];
+  if (candidates.length === 0) return null;
+
+  if (target.existingGroupId) {
+    const destGroup = groups.find(g => g.id === target.existingGroupId);
+    if (!destGroup || destGroup.id === sourceGroupId) return null;
+
+    const existingEmails = new Set(destGroup.tasks.map(t => t.email.toLowerCase()));
+    const toMove: TTask[] = [];
+    const movedIds = new Set<string>();
+    let skippedDuplicateCount = 0;
+
+    for (const item of candidates) {
+      const key = item.email.toLowerCase();
+      if (existingEmails.has(key)) {
+        skippedDuplicateCount += 1;
+        continue;
+      }
+      existingEmails.add(key);
+      toMove.push(item);
+      movedIds.add(item.id);
+    }
+
+    const nextGroups = groups.map(g => {
+      if (g.id === sourceGroupId) {
+        return { ...g, tasks: g.tasks.filter(t => !movedIds.has(t.id)) };
+      }
+      if (g.id === destGroup.id) {
+        return { ...g, tasks: [...toMove, ...g.tasks] };
+      }
+      return g;
+    });
+
+    return {
+      groups: nextGroups,
+      destinationGroupId: destGroup.id,
+      destinationGroupName: destGroup.name,
+      movedCount: toMove.length,
+      skippedDuplicateCount
+    };
+  }
+
+  const cleanName = target.newGroupName?.trim() ?? '';
+  if (!cleanName) return null;
+
+  const movedIds = new Set(candidates.map(t => t.id));
+  const created = createNewGroup(cleanName, candidates);
+  const nextGroups = [
+    created,
+    ...groups.map(g => (g.id === sourceGroupId ? { ...g, tasks: g.tasks.filter(t => !movedIds.has(t.id)) } : g))
+  ];
+
+  return {
+    groups: nextGroups,
+    destinationGroupId: created.id,
+    destinationGroupName: created.name,
+    movedCount: candidates.length,
+    skippedDuplicateCount: 0
+  };
+}
+
+export function MoveTasksToGroupDialog({
+  selectedCount,
+  scopeLabel,
+  sourceGroupName,
+  otherGroups,
+  existingGroupNames,
+  onMove,
+  onClose
+}: {
+  selectedCount: number;
+  scopeLabel: string;
+  sourceGroupName: string;
+  otherGroups: Array<{ id: string; name: string; taskCount: number }>;
+  existingGroupNames: string[];
+  onMove: (target: { existingGroupId?: string; newGroupName?: string }) => void;
+  onClose: () => void;
+}) {
+  const [mode, setMode] = useState<'existing' | 'new'>(otherGroups.length > 0 ? 'existing' : 'new');
+  const [targetGroupId, setTargetGroupId] = useState(otherGroups[0]?.id ?? '');
+  const [newGroupName, setNewGroupName] = useState('');
+  const [error, setError] = useState('');
+
+  function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (mode === 'existing') {
+      if (!targetGroupId) {
+        setError('Select a destination group or create a new one.');
+        return;
+      }
+      onMove({ existingGroupId: targetGroupId });
+      return;
+    }
+    const clean = newGroupName.trim();
+    if (!clean) {
+      setError('Enter a name for the new group.');
+      return;
+    }
+    if (existingGroupNames.some(name => name.toLowerCase() === clean.toLowerCase())) {
+      setError(`A ${scopeLabel} group named "${clean}" already exists.`);
+      return;
+    }
+    onMove({ newGroupName: clean });
+  }
+
+  const taskWord = selectedCount === 1 ? 'task' : 'tasks';
+
+  return (
+    <EmailDialog
+      title={`Move ${selectedCount} ${taskWord} to group`}
+      onClose={onClose}
+      className="w-[min(32rem,calc(100%-2rem))]"
+    >
+      <form className="space-y-4" onSubmit={handleSubmit}>
+        <p className="text-xs email-muted">
+          Moving <strong>{selectedCount}</strong> {taskWord} out of <strong>{sourceGroupName}</strong>.
+        </p>
+
+        <div className="email-task-modes" role="group" aria-label="Destination group mode">
+          <button
+            type="button"
+            className="email-control"
+            aria-pressed={mode === 'existing'}
+            disabled={otherGroups.length === 0}
+            onClick={() => { setMode('existing'); setError(''); }}
+          >
+            Existing group
+          </button>
+          <button
+            type="button"
+            className="email-control"
+            aria-pressed={mode === 'new'}
+            onClick={() => { setMode('new'); setError(''); }}
+          >
+            Create new group
+          </button>
+        </div>
+
+        {mode === 'existing' ? (
+          <label className="email-form-field">
+            Destination {scopeLabel} group
+            <select
+              className="email-field"
+              value={targetGroupId}
+              onChange={e => { setTargetGroupId(e.target.value); setError(''); }}
+            >
+              {otherGroups.map(g => (
+                <option key={g.id} value={g.id}>
+                  {g.name} ({g.taskCount} {g.taskCount === 1 ? 'task' : 'tasks'})
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          <label className="email-form-field">
+            New {scopeLabel} group name
+            <input
+              className="email-field"
+              type="text"
+              value={newGroupName}
+              onChange={e => { setNewGroupName(e.target.value); setError(''); }}
+              placeholder="e.g. Batch 2"
+              maxLength={60}
+              required
+              autoFocus
+            />
+          </label>
+        )}
+
+        {error && <p role="alert" className="email-error">{error}</p>}
+
+        <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-700">
+          <button type="button" className="email-control" onClick={onClose}>Cancel</button>
+          <button type="submit" className="email-control email-primary">
+            {mode === 'new' ? `Create group & move ${selectedCount}` : `Move ${selectedCount} ${taskWord}`}
+          </button>
+        </div>
+      </form>
     </EmailDialog>
   );
 }

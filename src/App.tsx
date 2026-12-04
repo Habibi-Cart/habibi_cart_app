@@ -18,7 +18,7 @@ import { ProfileCompletionDialog } from './components/profiles/ProfileCompletion
 import { MoveProfilesModal } from './components/profiles/MoveProfilesModal';
 import { GroupEditorModal } from './components/groups/GroupEditorModal';
 import { orderEmailVisit, type OrderEmailVisit } from './utils/order-email';
-import { currentReportRange, presetRange } from './utils/order-reporting';
+import { currentReportRange, readSavedReportRange, saveReportRange } from './utils/order-reporting';
 import type { OrderRecord } from './types/orders';
 import { installAppLayoutBasis } from './utils/appLayout';
 
@@ -40,7 +40,10 @@ export default function App() {
   const emailWorkspaceActive = activeTab === 'email-accounts' || activeTab === 'email-connected' || activeTab === 'email-account-manager';
   const [emailAccountsOpened, setEmailAccountsOpened] = useState(emailWorkspaceActive);
   const [emailVisit, setEmailVisit] = useState<OrderEmailVisit>();
-  const [orderRange, setOrderRange] = useState(() => presetRange('last30'));
+  const [orderRange, setOrderRange] = useState(() => readSavedReportRange('habibi-dashboard-report-range', 'last30'));
+  useEffect(() => {
+    saveReportRange('habibi-dashboard-report-range', orderRange);
+  }, [orderRange]);
   const [orderVisit, setOrderVisit] = useState<{ id?: string; scope?: { ids: string[]; label: string; initialFilter?: 'confirmed' }; section?: 'shipping'; tracker?: boolean; includeAllDates?: boolean; returnTo?: 'dashboard' | 'finance' | 'checkout-analyzer' }>();
   const reportReturn = activeTab === 'orders' ? orderVisit?.returnTo : undefined;
   useEffect(() => { if (activeTab !== 'orders') setOrderVisit(undefined); }, [activeTab]);

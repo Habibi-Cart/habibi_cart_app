@@ -38,10 +38,12 @@ import {
   type CreationTaskSortMode
 } from '../../utils/creationTaskSort';
 import {
+  MoveTasksToGroupDialog,
   RetailerBrandIcon,
   assignProxyGroupToTasks,
   detectAppPlatformLabel,
   downloadTaskLogsFile,
+  moveTasksBetweenGroups,
   resolveRotatedProxy as resolveSharedRotatedProxy
 } from './creationQueueShared';
 
@@ -1786,6 +1788,7 @@ export function EmailCreationQueue({
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
   const [bulkImapOpen, setBulkImapOpen] = useState(false);
   const [saveToLibraryTasks, setSaveToLibraryTasks] = useState<Task[] | null>(null);
+  const [movingTasks, setMovingTasks] = useState<Task[] | null>(null);
   const [assigningTasks, setAssigningTasks] = useState<Task[] | null>(null);
   const [runningTaskId, setRunningTaskId] = useState<string>('');
   const showToast = useProfileStore(s => s.showToast);
@@ -1957,17 +1960,28 @@ export function EmailCreationQueue({
     return nextLogs;
   }
 
+  const recentRotatedProxiesRef = useRef<string[]>([]);
+
+  function rememberRotatedProxy(proxy?: string) {
+    const clean = proxy?.trim();
+    if (!clean) return;
+    recentRotatedProxiesRef.current = [...recentRotatedProxiesRef.current.filter(p => p !== clean), clean].slice(-200);
+  }
+
   async function resolveRotatedProxy(task: Task, tried: string[]): Promise<{
     nextProxy?: string;
     resolvedGroupId?: string;
     rotated: boolean;
   }> {
-    return resolveSharedRotatedProxy(task, tried, proxiesRef.current);
+    if (task.proxy) rememberRotatedProxy(task.proxy);
+    const result = await resolveSharedRotatedProxy(task, tried, proxiesRef.current, recentRotatedProxiesRef.current);
+    if (result.nextProxy) rememberRotatedProxy(result.nextProxy);
+    return result;
   }
 
   async function handleRotateTaskProxy(task: Task) {
     const tried = task.proxy ? [task.proxy] : [];
-    const { nextProxy, resolvedGroupId, rotated } = await resolveSharedRotatedProxy(task, tried, proxiesRef.current);
+    const { nextProxy, resolvedGroupId, rotated } = await resolveRotatedProxy(task, tried);
     if (!rotated || !nextProxy) {
       showToast('No other proxy available in this proxy group to rotate to.');
       return;
@@ -3181,6 +3195,13 @@ export function EmailCreationQueue({
                     const assignedRetailerEntries = retailerEntriesFor(task);
                     const completedRetailerEntries = assignedRetailerEntries.filter(entry => entry.accountTask.status === 'completed');
 
+                    const moveTargets = selectedTaskIds.has(task.id) && selectedTaskIds.size > 1 && group
+                      ? group.tasks.filter(t => selectedTaskIds.has(t.id))
+                      : [task];
+                    const hasActiveMoveTarget = moveTargets.some(
+                      t => runningTaskId === t.id || retryingTaskId === t.id || nextQueuedTaskId === t.id || queuedTaskIds.includes(t.id)
+                    );
+
                     const openRowMenu = (event: MouseEvent) => menu.open(event, [
                       ...(task.status === 'completed'
                         ? isConnectedAccount && matchedAccount
@@ -3212,8 +3233,18 @@ export function EmailCreationQueue({
                               : [])
                           ]),
                       ...(onAssignToAccount
-                        ? [{ label: 'Add to Create Accounts...', onSelect: () => setAssigningTasks([task]) }]
+                        ? [{
+                            label: moveTargets.length > 1
+                              ? `Add ${moveTargets.length} selected to Create Accounts...`
+                              : 'Add to Create Accounts...',
+                            onSelect: () => setAssigningTasks(moveTargets)
+                          }]
                         : []),
+                      {
+                        label: moveTargets.length > 1 ? `Move ${moveTargets.length} selected to group...` : 'Move to group...',
+                        disabled: hasActiveMoveTarget,
+                        onSelect: () => setMovingTasks(moveTargets)
+                      },
                       ...assignedRetailerEntries.flatMap(({ group: rGroup, accountTask: rTask, label }) => [
                         ...(rTask.status !== 'completed' && onRunAccountTask
                           ? [{ label: `Run ${label} Account`, onSelect: () => onRunAccountTask(rTask.id) }]
@@ -3233,7 +3264,12 @@ export function EmailCreationQueue({
                         { label: 'Copy password', onSelect: () => { void navigator.clipboard?.writeText(task.password!); showToast('Copied password to clipboard.'); } },
                         { label: 'Copy email:password', onSelect: () => { void navigator.clipboard?.writeText(`${task.email}:${task.password}`); showToast('Copied email:password to clipboard.'); } }
                       ] : []),
-                      { label: 'Add to Saved Emails', onSelect: () => setSaveToLibraryTasks([task]) },
+                      {
+                        label: moveTargets.length > 1
+                          ? `Add ${moveTargets.length} selected to Saved Emails`
+                          : 'Add to Saved Emails',
+                        onSelect: () => setSaveToLibraryTasks(moveTargets)
+                      },
                       ...(task.status !== 'completed' ? [{ label: 'Mark as Completed', onSelect: () => changeStatus(task.id, 'completed') }] : []),
                       ...(task.status !== 'pending' ? [{ label: 'Mark as Pending', onSelect: () => changeStatus(task.id, 'pending') }] : []),
                       ...(task.status !== 'failed' ? [{ label: 'Mark as Failed', onSelect: () => changeStatus(task.id, 'failed') }] : []),
@@ -3629,6 +3665,45 @@ export function EmailCreationQueue({
             setSaveToLibraryTasks(null);
             setSelectedTaskIds(new Set());
           }}
+        />
+      )}
+
+      {movingTasks && movingTasks.length > 0 && group && (
+        <MoveTasksToGroupDialog
+          selectedCount={movingTasks.length}
+          scopeLabel="email"
+          sourceGroupName={group.name}
+          otherGroups={queue.groups
+            .filter(g => g.id !== group.id)
+            .map(g => ({ id: g.id, name: g.name, taskCount: g.tasks.length }))}
+          existingGroupNames={queue.groups.map(g => g.name)}
+          onMove={target => {
+            const result = moveTasksBetweenGroups({
+              groups: queue.groups,
+              sourceGroupId: group.id,
+              taskIds: new Set(movingTasks.map(t => t.id)),
+              target,
+              createNewGroup: (name, tasks) => ({
+                id: crypto.randomUUID(),
+                name,
+                tasks
+              })
+            });
+            if (!result) return;
+            if (save(result.groups)) {
+              setMovingTasks(null);
+              setSelectedTaskIds(new Set());
+              if (result.movedCount === 0 && result.skippedDuplicateCount > 0) {
+                showToast(`All selected emails already exist in "${result.destinationGroupName}".`);
+              } else {
+                const skipNote = result.skippedDuplicateCount > 0
+                  ? ` (${result.skippedDuplicateCount} duplicate skipped)`
+                  : '';
+                showToast(`Moved ${result.movedCount} ${result.movedCount === 1 ? 'email' : 'emails'} to "${result.destinationGroupName}"${skipNote}.`);
+              }
+            }
+          }}
+          onClose={() => setMovingTasks(null)}
         />
       )}
 

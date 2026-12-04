@@ -9,6 +9,7 @@ import {
   Eye,
   FileText,
   Folder,
+  Hourglass,
   ListChecks,
   Loader2,
   Pause,
@@ -32,6 +33,7 @@ import {
 import {
   CREATION_TASK_SORT_OPTIONS,
   applyTaskUpdateWithCompletionOrder,
+  condenseFailureMessage,
   isTerminalFailureCode,
   isTerminalTaskFailure,
   readInitialCreationTaskSort,
@@ -39,8 +41,21 @@ import {
   saveCreationTaskSort,
   shouldRotateProxyForFailure,
   sortCreationTasks,
+  withCooldownJitter,
   type CreationTaskSortMode
 } from '../../utils/creationTaskSort';
+import {
+  queuePauseMsForFailure,
+  queuePauseSecondsRemaining,
+  shouldPauseQueueForFailure
+} from '../../utils/queueRateLimit';
+import {
+  clearEmailFailure,
+  emailFailureCount,
+  isEmailParkedForBatches,
+  maxEmailFailuresBeforeParking,
+  recordEmailFailure
+} from '../../utils/emailFailureHistory';
 import {
   RETAILERS,
   createPlaceholderAccountGroup,
@@ -54,12 +69,14 @@ import {
 } from '../../utils/accountCreationStorage';
 import type { CreationQueue, Task as EmailCreationTask } from './EmailCreationQueue';
 import {
+  MoveTasksToGroupDialog,
   RetailerBrandIcon,
   assignProxyGroupToTasks,
   hideBrowserStorageKey,
   loadProxyPoolForGroup,
   maxStoredTaskLogs,
   maxTaskAttempts,
+  moveTasksBetweenGroups,
   proxyGroupDisplay,
   readInitialHideBrowser,
   readInitialStaggerSeconds,
@@ -466,6 +483,7 @@ export function AccountCreationQueue({
   proxies,
   accounts,
   focusGroupId,
+  onClearFocusGroup,
   externalRunRequest,
   onClearExternalRun,
   onActiveStateChange
@@ -478,6 +496,7 @@ export function AccountCreationQueue({
   proxies?: ProxySettings;
   accounts?: EmailAccount[];
   focusGroupId?: string;
+  onClearFocusGroup?: () => void;
   externalRunRequest?: { taskId: string; nonce: number } | null;
   onClearExternalRun?: () => void;
   onActiveStateChange?: (state: { runningCount: number; queuedCount: number }) => void;
@@ -508,6 +527,7 @@ export function AccountCreationQueue({
   const [editingTask, setEditingTask] = useState<AccountTask | null>(null);
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
   const [saveToLibraryTasks, setSaveToLibraryTasks] = useState<AccountTask[] | null>(null);
+  const [movingTasks, setMovingTasks] = useState<AccountTask[] | null>(null);
   const [runningTaskId, setRunningTaskId] = useState('');
   const [retryingTaskId, setRetryingTaskId] = useState('');
   const [queuedTaskIds, setQueuedTaskIds] = useState<string[]>([]);
@@ -516,6 +536,8 @@ export function AccountCreationQueue({
   const [hideBrowser, setHideBrowser] = useState<boolean>(readInitialHideBrowser);
   const [staggerCountdown, setStaggerCountdown] = useState(0);
   const [nextQueuedTaskId, setNextQueuedTaskId] = useState('');
+  const [queuePauseCountdown, setQueuePauseCountdown] = useState(0);
+  const [queuePauseReason, setQueuePauseReason] = useState('');
   const [taskStatusMessages, setTaskStatusMessages] = useState<Record<string, string>>({});
   const [taskStatusStages, setTaskStatusStages] = useState<Record<string, string>>({});
   const [taskLogs, setTaskLogs] = useState<Record<string, AccountTaskLogEntry[]>>({});
@@ -525,6 +547,18 @@ export function AccountCreationQueue({
   const menu = useContextMenu();
   const onActiveStateChangeRef = useRef(onActiveStateChange);
   onActiveStateChangeRef.current = onActiveStateChange;
+  const onClearFocusGroupRef = useRef(onClearFocusGroup);
+  onClearFocusGroupRef.current = onClearFocusGroup;
+  const recentRotatedProxiesRef = useRef<string[]>([]);
+  const queuePauseUntilRef = useRef(0);
+  const queuePauseTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const queuePauseReasonRef = useRef('');
+
+  function rememberRotatedProxy(proxy?: string) {
+    const clean = proxy?.trim();
+    if (!clean) return;
+    recentRotatedProxiesRef.current = [...recentRotatedProxiesRef.current.filter(p => p !== clean), clean].slice(-200);
+  }
 
   useEffect(() => {
     const runningCount = runningTaskId || retryingTaskId ? 1 : 0;
@@ -614,6 +648,7 @@ export function AccountCreationQueue({
       setSelectedId(focused.id);
       setSelectedStatus('all');
       setSelectedTaskIds(new Set());
+      onClearFocusGroupRef.current?.();
     }
   }, [focusGroupId, queue.groups]);
 
@@ -647,10 +682,59 @@ export function AccountCreationQueue({
     retryingTaskIdRef.current = '';
   }
 
+  function clearQueuePause() {
+    if (queuePauseTimerRef.current !== null) {
+      clearInterval(queuePauseTimerRef.current);
+      queuePauseTimerRef.current = null;
+    }
+    queuePauseUntilRef.current = 0;
+    setQueuePauseCountdown(0);
+    setQueuePauseReason('');
+  }
+
+  /**
+   * Holds the whole queue still after a rate-limit/soft-block failure. Every queue advance goes
+   * through scheduleNextInQueue(), so arming the timer here covers stagger, retries and the
+   * normal "next task" path with one guard.
+   */
+  function armQueuePause(remainingMs: number): boolean {
+    if (remainingMs <= 0) return false;
+    queuePauseUntilRef.current = Date.now() + remainingMs;
+    setQueuePauseCountdown(queuePauseSecondsRemaining(queuePauseUntilRef.current));
+    setQueuePauseReason(queuePauseReasonRef.current);
+    if (queuePauseTimerRef.current !== null) return true;
+    queuePauseTimerRef.current = setInterval(() => {
+      const remaining = queuePauseSecondsRemaining(queuePauseUntilRef.current);
+      if (remaining <= 0) {
+        clearQueuePause();
+        if (
+          isQueueActiveRef.current &&
+          !stopRequestedRef.current &&
+          !runningTaskIdRef.current &&
+          !retryingTaskIdRef.current
+        ) {
+          scheduleNextInQueueRef.current();
+        }
+        return;
+      }
+      setQueuePauseCountdown(remaining);
+    }, 1000);
+    return true;
+  }
+
+  function pauseQueueForRateLimit(failureCode: string | undefined, attempt: number, reason: string) {
+    if (!shouldPauseQueueForFailure(failureCode)) return;
+    const pauseMs = queuePauseMsForFailure(failureCode, attempt);
+    if (pauseMs <= 0) return;
+    queuePauseReasonRef.current = reason || 'Target rate limit';
+    armQueuePause(pauseMs);
+  }
+
   useEffect(() => {
     return () => {
       if (staggerIntervalRef.current !== null) clearInterval(staggerIntervalRef.current);
       if (retryTimeoutRef.current !== null) clearTimeout(retryTimeoutRef.current);
+      if (queuePauseTimerRef.current !== null) clearInterval(queuePauseTimerRef.current);
     };
   }, []);
 
@@ -681,9 +765,28 @@ export function AccountCreationQueue({
     return nextLogs;
   }
 
-  async function launchSingleTask(targetTask: AccountTask, options?: { isRetry?: boolean; attempt?: number }) {
+  async function launchSingleTask(
+    targetTask: AccountTask,
+    options?: { isRetry?: boolean; attempt?: number; force?: boolean }
+  ) {
     if (runningTaskIdRef.current) {
       setError('Another automation task is already running. Only one task can run at a time.');
+      return;
+    }
+
+    // An address that has failed maxEmailFailuresBeforeParking times across runs is skipped by
+    // automatic batches; an explicit row retry (`force`) still runs it and clears the record.
+    if (!options?.force && !options?.isRetry && isEmailParkedForBatches(targetTask.email)) {
+      const failures = emailFailureCount(targetTask.email);
+      appendTaskLog(targetTask.id, {
+        timestamp: new Date().toISOString(),
+        stage: 'parked',
+        message: `Skipped: ${targetTask.email} has ${failures} failed runs. Use the row's play button to try it again.`
+      });
+      setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: `Skipped — parked after ${failures} failed runs` }));
+      if (queueRef.current && isQueueActiveRef.current && !stopRequestedRef.current) {
+        scheduleNextInQueue();
+      }
       return;
     }
 
@@ -697,6 +800,7 @@ export function AccountCreationQueue({
     }
 
     stopRequestedRef.current = false;
+    clearQueuePause();
     runningTaskIdRef.current = targetTask.id;
     setRunningTaskId(targetTask.id);
     const taskRetailer = targetTask.retailer || selectedRetailer;
@@ -731,7 +835,14 @@ export function AccountCreationQueue({
 
     try {
       const res = await window.desktopApp.outlook.startSignupTask({
-        task: { ...targetTask, retailer: taskRetailer, headless: hideBrowserRef.current }
+        task: {
+          ...targetTask,
+          retailer: taskRetailer,
+          headless: hideBrowserRef.current,
+          // Reported so the stress log shows the real attempt number, not a launch counter.
+          attempt,
+          maxAttempts: maxTaskAttempts
+        }
       });
       if (res.error) {
         const failLogs = appendTaskLog(targetTask.id, {
@@ -771,12 +882,26 @@ export function AccountCreationQueue({
 
   function scheduleNextInQueue() {
     clearStaggerTimer();
-    if (!isQueueActiveRef.current || stopRequestedRef.current) return;
+    if (
+      !isQueueActiveRef.current ||
+      stopRequestedRef.current ||
+      runningTaskIdRef.current ||
+      retryingTaskIdRef.current
+    ) {
+      return;
+    }
+
+    // Rate-limit pause: hold every queue advance, not just retries.
+    const pauseRemaining = queuePauseUntilRef.current - Date.now();
+    if (pauseRemaining > 0) {
+      armQueuePause(pauseRemaining);
+      return;
+    }
 
     const existingTasksById = new Map(queueRef.current.groups.flatMap(g => g.tasks).map(t => [t.id, t]));
     const remainingIds = queuedTaskIdsRef.current.filter(id => {
       const t = existingTasksById.get(id);
-      return Boolean(t && t.status !== 'completed');
+      return Boolean(t && t.status !== 'completed' && !isEmailParkedForBatches(t.email));
     });
 
     if (remainingIds.length === 0) {
@@ -844,9 +969,16 @@ export function AccountCreationQueue({
   }
 
   function startBatchQueue(tasksToRun: AccountTask[]) {
-    const runnable = tasksToRun.filter(t => t.status !== 'completed');
+    const parked = tasksToRun.filter(t => t.status !== 'completed' && isEmailParkedForBatches(t.email));
+    const runnable = tasksToRun.filter(t => t.status !== 'completed' && !isEmailParkedForBatches(t.email));
+    if (parked.length > 0) {
+      showToast(
+        `Skipped ${parked.length} parked ${parked.length === 1 ? 'account' : 'accounts'} with repeated failures — press play on a row to try it again.`
+      );
+    }
     if (!runnable.length) return;
 
+    clearQueuePause();
     stopRequestedRef.current = false;
     isQueueActiveRef.current = true;
     setIsQueueActive(true);
@@ -890,15 +1022,17 @@ export function AccountCreationQueue({
       attemptCountRef.current[taskId] = nextAttempt;
       retryingTaskIdRef.current = taskId;
       setRetryingTaskId(taskId);
-      const cooldownMs = retryCooldownForFailure(failureCode, currentAttempt, retryCooldownMs);
+      const cooldownMs = withCooldownJitter(retryCooldownForFailure(failureCode, currentAttempt, retryCooldownMs));
       // CAPTCHA / OTP / SMS failures are not network problems, so retry the same proxy
       // instead of discarding a good exit IP on a challenge that was already solvable.
       const rotateProxy = shouldRotateProxyForFailure(failureCode);
 
       const tried = triedProxiesRef.current[taskId] ?? (task.proxy ? [task.proxy] : []);
+      if (task.proxy) rememberRotatedProxy(task.proxy);
       const { nextProxy, resolvedGroupId, rotated } = rotateProxy
-        ? await resolveRotatedProxy(task, tried, proxiesRef.current)
+        ? await resolveRotatedProxy(task, tried, proxiesRef.current, recentRotatedProxiesRef.current)
         : { nextProxy: undefined as string | undefined, resolvedGroupId: '', rotated: false };
+      if (nextProxy) rememberRotatedProxy(nextProxy);
 
       if (stopRequestedRef.current) {
         clearRetryTimer();
@@ -962,24 +1096,45 @@ export function AccountCreationQueue({
     delete triedProxiesRef.current[taskId];
     clearRetryTimer();
 
+    // Track the address across runs: a dead email otherwise costs three attempts every batch.
+    // `exists` means the address is fine (it already has an account) and `closed` is a user action,
+    // so neither counts towards parking.
+    const failedEmail = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === taskId)?.email;
+    const countsTowardParking = failureCode !== 'exists' && failureCode !== 'closed';
+    const failuresSoFar = countsTowardParking
+      ? recordEmailFailure(failedEmail, failureCode)
+      : emailFailureCount(failedEmail);
+    const justParked = countsTowardParking && failuresSoFar >= maxEmailFailuresBeforeParking;
+
     const finalLogs = appendTaskLog(taskId, {
       timestamp: new Date().toISOString(),
       stage: 'failed',
       message: terminal
-        ? `Stopped without retrying: ${reason || 'Signup failed'}`
-        : `All ${maxTaskAttempts} attempts failed. Last error: ${reason || 'Signup failed'}`
+        ? `Stopped without retrying: ${condenseFailureMessage(reason)}`
+        : `All ${maxTaskAttempts} attempts failed. Last error: ${condenseFailureMessage(reason)}`
     });
+    const logsWithParking = justParked
+      ? appendTaskLog(taskId, {
+          timestamp: new Date().toISOString(),
+          stage: 'parked',
+          message: `Parked: ${failedEmail} has now failed ${failuresSoFar} runs across batches — automatic batches will skip it until you press play on this row.`
+        })
+      : finalLogs;
 
     if (runningTaskIdRef.current === taskId) runningTaskIdRef.current = '';
     setRunningTaskId(curr => (curr === taskId ? '' : curr));
     updateTaskInQueue(taskId, t => ({
       ...t,
       status: 'failed',
-      lastStatusMessage: terminal
-        ? (reason || 'Signup failed')
-        : `Failed after ${maxTaskAttempts} tries: ${reason || 'Signup failed'}`,
-      lastLogs: finalLogs
+      lastStatusMessage: justParked
+        ? `Parked after ${failuresSoFar} failed runs — press play to try again`
+        : terminal
+          ? (reason || 'Signup failed')
+          : `Failed after ${maxTaskAttempts} tries: ${reason || 'Signup failed'}`,
+      lastLogs: logsWithParking
     }));
+    // Even when a task gives up, the next task must not walk straight into the same limiter.
+    pauseQueueForRateLimit(failureCode, currentAttempt, reason);
     if (isQueueActiveRef.current && !stopRequestedRef.current) {
       scheduleNextInQueueRef.current();
     }
@@ -996,6 +1151,7 @@ export function AccountCreationQueue({
     setQueuedTaskIds([]);
     clearStaggerTimer();
     clearRetryTimer();
+    clearQueuePause();
 
     const activeId = runningTaskIdRef.current;
     if (activeId) {
@@ -1045,10 +1201,12 @@ export function AccountCreationQueue({
     const targetTask = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === externalRunRequest.taskId);
     onClearExternalRun?.();
     if (!targetTask) return;
+    // An explicit "Run now" from Create Emails must not be blocked by parking.
+    clearEmailFailure(targetTask.email);
     if (runningTaskIdRef.current || nextQueuedTaskIdRef.current) {
       startBatchQueue([targetTask]);
     } else {
-      void launchSingleTask(targetTask);
+      void launchSingleTask(targetTask, { force: true });
     }
   }, [externalRunRequest]);
 
@@ -1085,6 +1243,8 @@ export function AccountCreationQueue({
         delete attemptCountRef.current[progress.taskId];
         delete triedProxiesRef.current[progress.taskId];
         clearRetryTimer();
+        // A success proves the address is fine again, so drop any parked failure history.
+        clearEmailFailure(queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === progress.taskId)?.email);
         if (runningTaskIdRef.current === progress.taskId) runningTaskIdRef.current = '';
         setRunningTaskId(curr => (curr === progress.taskId ? '' : curr));
         updateTaskInQueue(progress.taskId, t => ({
@@ -1402,7 +1562,9 @@ export function AccountCreationQueue({
       setQueuedTaskIds(nextQueue);
       return;
     }
-    await launchSingleTask(targetTask);
+    // Pressing play on a row is an explicit request: clear any parking and run it regardless.
+    clearEmailFailure(targetTask.email);
+    await launchSingleTask(targetTask, { force: true });
   }
 
   function toggleSelectTask(id: string) {
@@ -1453,7 +1615,9 @@ export function AccountCreationQueue({
 
   async function handleRotateTaskProxy(task: AccountTask) {
     const tried = task.proxy ? [task.proxy] : [];
-    const { nextProxy, resolvedGroupId, rotated } = await resolveRotatedProxy(task, tried, proxiesRef.current);
+    if (task.proxy) rememberRotatedProxy(task.proxy);
+    const { nextProxy, resolvedGroupId, rotated } = await resolveRotatedProxy(task, tried, proxiesRef.current, recentRotatedProxiesRef.current);
+    if (nextProxy) rememberRotatedProxy(nextProxy);
     if (!rotated || !nextProxy) {
       showToast('No other proxy available in this proxy group to rotate to.');
       return;
@@ -1492,6 +1656,12 @@ export function AccountCreationQueue({
     const isNextInQueue = nextQueuedTaskId === task.id && staggerCountdown > 0;
     const isQueued = queuedTaskIds.includes(task.id);
     const taskRetailerLabel = retailerDisplayName(task.retailer);
+    const moveTargets = selectedTaskIds.has(task.id) && selectedTaskIds.size > 1 && group
+      ? group.tasks.filter(t => selectedTaskIds.has(t.id))
+      : [task];
+    const hasActiveMoveTarget = moveTargets.some(
+      t => runningTaskId === t.id || retryingTaskId === t.id || nextQueuedTaskId === t.id || queuedTaskIds.includes(t.id)
+    );
     menu.open(event, [
       ...(task.status !== 'completed'
         ? [
@@ -1529,7 +1699,17 @@ export function AccountCreationQueue({
       ...(task.phone
         ? [{ label: 'Copy phone', onSelect: () => { void navigator.clipboard?.writeText(task.phone!); showToast('Copied phone number to clipboard.'); } }]
         : []),
-      { label: 'Add to Saved Emails', onSelect: () => setSaveToLibraryTasks([task]) },
+      {
+        label: moveTargets.length > 1
+          ? `Add ${moveTargets.length} selected to Saved Emails`
+          : 'Add to Saved Emails',
+        onSelect: () => setSaveToLibraryTasks(moveTargets)
+      },
+      {
+        label: moveTargets.length > 1 ? `Move ${moveTargets.length} selected to group...` : 'Move to group...',
+        disabled: hasActiveMoveTarget,
+        onSelect: () => setMovingTasks(moveTargets)
+      },
       ...(task.status !== 'completed' ? [{ label: 'Mark as Completed', onSelect: () => changeStatus(task.id, 'completed') }] : []),
       ...(task.status !== 'pending' ? [{ label: 'Mark as Pending', onSelect: () => changeStatus(task.id, 'pending') }] : []),
       ...(task.status !== 'failed' ? [{ label: 'Mark as Failed', onSelect: () => changeStatus(task.id, 'failed') }] : []),
@@ -2001,14 +2181,23 @@ export function AccountCreationQueue({
             </div>
           )}
 
-          {(isQueueActive || runningTaskId || staggerCountdown > 0) && (
+          {(isQueueActive || runningTaskId || staggerCountdown > 0 || queuePauseCountdown > 0) && (
             <div
               className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 mx-3 mt-3 mb-1 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/30 text-xs"
               role="status"
               aria-live="polite"
             >
               <div className="flex items-center gap-2 min-w-0">
-                {staggerCountdown > 0 ? (
+                {queuePauseCountdown > 0 ? (
+                  <>
+                    <Hourglass size={14} className="text-amber-600 dark:text-amber-400 flex-none" aria-hidden="true" />
+                    <span className="text-amber-900 dark:text-amber-200 truncate">
+                      Rate limited by {retailerName}: pausing the queue for <strong>{queuePauseCountdown}s</strong>
+                      {queuePauseReason ? ` · ${queuePauseReason}` : ''}
+                      {queuedTaskIds.length > 0 ? ` · ${queuedTaskIds.length} waiting` : ''}
+                    </span>
+                  </>
+                ) : staggerCountdown > 0 ? (
                   <>
                     <Clock size={14} className="text-amber-600 dark:text-amber-400 flex-none" aria-hidden="true" />
                     <span className="text-amber-900 dark:text-amber-200 truncate">
@@ -2042,6 +2231,26 @@ export function AccountCreationQueue({
                   >
                     <Eye size={12} aria-hidden="true" />
                     <span>Show Browser</span>
+                  </button>
+                )}
+                {queuePauseCountdown > 0 && (
+                  <button
+                    type="button"
+                    className="email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1"
+                    onClick={() => {
+                      clearQueuePause();
+                      if (
+                        isQueueActiveRef.current &&
+                        !stopRequestedRef.current &&
+                        !runningTaskIdRef.current &&
+                        !retryingTaskIdRef.current
+                      ) {
+                        scheduleNextInQueue();
+                      }
+                    }}
+                  >
+                    <SkipForward size={12} aria-hidden="true" />
+                    <span>Resume now</span>
                   </button>
                 )}
                 {staggerCountdown > 0 && (
@@ -2363,6 +2572,46 @@ export function AccountCreationQueue({
             setSaveToLibraryTasks(null);
             setSelectedTaskIds(new Set());
           }}
+        />
+      )}
+
+      {movingTasks && movingTasks.length > 0 && group && (
+        <MoveTasksToGroupDialog
+          selectedCount={movingTasks.length}
+          scopeLabel={retailerName}
+          sourceGroupName={group.name}
+          otherGroups={retailerGroups
+            .filter(g => g.id !== group.id)
+            .map(g => ({ id: g.id, name: g.name, taskCount: g.tasks.length }))}
+          existingGroupNames={retailerGroups.map(g => g.name)}
+          onMove={target => {
+            const result = moveTasksBetweenGroups({
+              groups: queue.groups,
+              sourceGroupId: group.id,
+              taskIds: new Set(movingTasks.map(t => t.id)),
+              target,
+              createNewGroup: (name, tasks) => ({
+                id: crypto.randomUUID(),
+                retailer: selectedRetailer,
+                name,
+                tasks
+              })
+            });
+            if (!result) return;
+            if (save(result.groups)) {
+              setMovingTasks(null);
+              setSelectedTaskIds(new Set());
+              if (result.movedCount === 0 && result.skippedDuplicateCount > 0) {
+                showToast(`All selected accounts already exist in "${result.destinationGroupName}".`);
+              } else {
+                const skipNote = result.skippedDuplicateCount > 0
+                  ? ` (${result.skippedDuplicateCount} duplicate skipped)`
+                  : '';
+                showToast(`Moved ${result.movedCount} ${result.movedCount === 1 ? 'account' : 'accounts'} to "${result.destinationGroupName}"${skipNote}.`);
+              }
+            }
+          }}
+          onClose={() => setMovingTasks(null)}
         />
       )}
 
