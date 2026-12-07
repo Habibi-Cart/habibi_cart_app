@@ -430,11 +430,15 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
     return proxyView();
   }
 
-  function takeNextProxy(entries, avoidId) {
-    let index = (nextProxyIndex ?? randomInt(entries.length)) % entries.length;
-    if (entries.length > 1 && entries[index].id === avoidId) index = (index + 1) % entries.length;
-    nextProxyIndex = index + 1;
-    return entries[index];
+  function takeNextProxy(entries, avoidIds = new Set()) {
+    const start = (nextProxyIndex ?? randomInt(entries.length)) % entries.length;
+    for (let offset = 0; offset < entries.length; offset++) {
+      const index = (start + offset) % entries.length;
+      if (avoidIds.has(entries[index].id)) continue;
+      nextProxyIndex = index + 1;
+      return entries[index];
+    }
+    return undefined;
   }
 
   function redactProxyEndpoint(entry) {
@@ -469,8 +473,15 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
     if (!available.length) return undefined;
     const nowMs = Date.now();
     const healthy = available.filter(entry => (proxyCooldowns.get(entry.id) ?? 0) <= nowMs);
-    const pool = healthy.length > 0 ? healthy : available;
-    return takeNextProxy(pool);
+    const excluded = new Set(avoidIds);
+    // Keep the cursor aligned with the full group order. Rotating over a shortened
+    // array can otherwise select the same proxy that another account just reserved.
+    if (healthy.length > 0) {
+      for (const entry of available) {
+        if ((proxyCooldowns.get(entry.id) ?? 0) > nowMs) excluded.add(entry.id);
+      }
+    }
+    return takeNextProxy(candidates, excluded);
   }
 
   function formatProxyFailureMessage(failures) {
