@@ -314,6 +314,40 @@ export function isTerminalFailureCode(code?: string | null): boolean {
   return TERMINAL_FAILURE_CODES.has(normalizeSignupFailureCode(code));
 }
 
+/**
+ * Failures where the browser never reached the retailer at all: the proxy refused the tunnel, the
+ * humanised launcher could not resolve its egress, or the worker process itself could not start.
+ *
+ * These are infrastructure, not the address. The queue refunds them — the same try number runs
+ * again on a fresh proxy — otherwise the one dead endpoint in a pool burns an address that never
+ * had a chance to succeed. Matched on the failure text because `classify_failure` reports a 429
+ * soft block and a refused tunnel under the same `proxy` code, and only the latter is refundable.
+ */
+const INFRASTRUCTURE_FAILURE_RE = new RegExp(
+  [
+    'proxy launch failed',
+    'could not discover the egress ip',
+    'refused to open the tunnel',
+    'geo\\s?timezone\\s?error',
+    'err_tunnel_connection_failed',
+    'err_proxy_connection_failed',
+    'ns_error_proxy_forbidden',
+    'failed to launch target worker'
+  ].join('|'),
+  'i'
+);
+
+export function isInfrastructureFailure(reason?: string | null): boolean {
+  return INFRASTRUCTURE_FAILURE_RE.test(String(reason || ''));
+}
+
+/**
+ * How many times one task may have a try refunded before the failure is finally counted. Keeps a
+ * pool made entirely of dead endpoints from looping forever while still never burning a good
+ * address for bad infrastructure.
+ */
+export const maxInfrastructureRefunds = 2;
+
 // Retry pacing per failure code. A gateway denial gets its own (shorter) table because the next
 // attempt runs on a rotated IP, so it is a genuinely new session rather than a repeat.
 const PROXY_BACKOFF_MS = [45_000, 90_000, 90_000] as const;

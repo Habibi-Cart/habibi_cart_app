@@ -463,15 +463,17 @@ test('show, retry, reset, rotate and removed proxies are isolated by account', {
   const assigned = (await service.listProxies()).proxies.find(item => item.server === rotated.attempt.proxy);
   await service.removeProxy(assigned.id);
   assert.equal(rotated.attempt.session.closed, true);
-  await assert.rejects(service.connect({ id: 'b' }), /assigned proxy was removed/);
-  await service.rotateProxy('b');
+  // Removing the previously assigned proxy automatically rotates to a remaining proxy in the group.
+  const recovered = await open('b', 'after-remove');
+  assert.notEqual(recovered.attempt.proxy, rotated.attempt.proxy);
+  await end(recovered);
   service.closeLoginTasks();
   assert.equal(independent.attempt.session.closed, true);
   const restarted = makeService();
   t.after(() => restarted.closeLoginTasks());
   const reopened = await open('b', 'reopened', restarted);
-  assert.equal(reopened.attempt.proxy, first.attempt.proxy);
-  assert.notEqual(reopened.attempt.session, first.attempt.session);
+  assert.equal(reopened.attempt.proxy, recovered.attempt.proxy);
+  assert.notEqual(reopened.attempt.session, recovered.attempt.session);
   await end(reopened);
 });
 

@@ -11,7 +11,7 @@ const { graphInboxPage, graphInboxMessage } = require('./email-inbox.cjs');
 const { readGraph, GraphReadError } = require('./graph-read.cjs');
 const { createOrders } = require('./orders.cjs');
 const { scanGraphOrders } = require('./order-mail.cjs');
-const { importProxies, publicProxySettings, browserProxy, migrateProxyGroups } = require('./proxy-settings.cjs');
+const { parseProxy, importProxies, publicProxySettings, browserProxy, migrateProxyGroups } = require('./proxy-settings.cjs');
 const { createImapBridge } = require('./imap-bridge.cjs');
 const { runSignupTask } = require('./signup-task.cjs');
 const { runTargetSignupTask } = require('./target-signup-task.cjs');
@@ -36,6 +36,8 @@ const TEST_UNKNOWN = 'Microsoft’s acceptance is unknown. The test email will n
 const OWNER_WAIT_MS = 5 * 60_000;
 const RETAINED_SESSION_MS = 2 * 60_000;
 const MAX_RETAINED_SESSIONS = 4;
+const PROXY_FAILURE_COOLDOWN_MS = 5 * 60_000;
+const MAX_LOGIN_PROXY_ATTEMPTS = 3;
 
 class OutlookError extends Error {}
 class ReconnectError extends OutlookError {}
@@ -211,6 +213,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
   let nextProxyIndex;
   let proxySettingsCache = { entries: [], groups: [] };
   const retainedSessions = new Map();
+  const proxyCooldowns = new Map();
   let closing = false;
   let bridgeAccountsChanged = () => {};
   const graphSessions = new Map();
@@ -366,7 +369,11 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         if (choice.mode !== 'group') throw new OutlookError('Choose a proxy group before using the next proxy.');
         const others = candidates.filter(entry => entry.id !== assignments[account.id]);
         if (!others.length) throw new OutlookError(candidates.length ? 'Add another proxy to this group to use the next proxy.' : 'This proxy group is empty. Add or move proxies into it.');
-        assignments[account.id] = takeNextProxy(candidates, assignments[account.id]).id;
+        assignments[account.id] = pickGroupProxy(candidates, new Set(assignments[account.id] ? [assignments[account.id]] : [])).id;
+      } else if (choice.mode === 'group' && typeof input.preferredProxy === 'string') {
+        const preferred = findMatchingGroupProxy(candidates, input.preferredProxy);
+        if (preferred) assignments[account.id] = preferred.id;
+        else if (!candidates.some(entry => entry.id === assignments[account.id])) delete assignments[account.id];
       } else if (choice.mode === 'direct' || !candidates.some(entry => entry.id === assignments[account.id])) {
         delete assignments[account.id];
       }
@@ -428,6 +435,50 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
     if (entries.length > 1 && entries[index].id === avoidId) index = (index + 1) % entries.length;
     nextProxyIndex = index + 1;
     return entries[index];
+  }
+
+  function redactProxyEndpoint(entry) {
+    return String(entry?.server || '').replace(/^[a-z0-9]+:\/\//i, '') || 'proxy';
+  }
+
+  function isProxyConnectionError(error) {
+    return Boolean(error && (
+      error.code === 'PROXY_CONNECTION_FAILED' ||
+      /The proxy picked for this task|ERR_(?:PROXY_|TUNNEL_|INVALID_AUTH_CREDENTIALS|NO_SUPPORTED_PROXIES|SOCKS_|TIMED_OUT|CONNECTION_)|ECONN(?:REFUSED|RESET|ABORTED)|NS_ERROR_PROXY/i.test(error.message || '')
+    ));
+  }
+
+  function extractProxyFailureReason(error) {
+    return error?.proxyErrorCode ||
+      String(error?.message || '').match(/\b(ERR_[A-Z0-9_]+|NS_ERROR_[A-Z0-9_]+|ECONN[A-Z0-9_]+)\b/)?.[1] ||
+      'connection failed';
+  }
+
+  function findMatchingGroupProxy(candidates, rawProxyLine) {
+    if (typeof rawProxyLine !== 'string' || !rawProxyLine.trim()) return undefined;
+    const parsed = parseProxy(rawProxyLine.trim());
+    if (!parsed) return undefined;
+    return candidates.find(entry => entry.server === parsed.server && (!parsed.username || entry.username === parsed.username))
+      || candidates.find(entry => entry.server === parsed.server);
+  }
+
+  // Prefer entries that have not recently failed, while never locking out the sole/last entry
+  // in a group (e.g. a single rotating residential gateway endpoint).
+  function pickGroupProxy(candidates, avoidIds = new Set()) {
+    const available = candidates.filter(entry => !avoidIds.has(entry.id));
+    if (!available.length) return undefined;
+    const nowMs = Date.now();
+    const healthy = available.filter(entry => (proxyCooldowns.get(entry.id) ?? 0) <= nowMs);
+    const pool = healthy.length > 0 ? healthy : available;
+    return takeNextProxy(pool);
+  }
+
+  function formatProxyFailureMessage(failures) {
+    const details = failures.map(item => `${item.label}: ${item.reason}`).join('; ');
+    const prefix = failures.length > 1
+      ? `The assigned proxy connection failed after ${failures.length} attempts (${details}).`
+      : `The assigned proxy connection failed (${details}).`;
+    return `${prefix} Check the proxy or proxy group. Direct connection was not used.`;
   }
 
   function takeSession(id) {
@@ -509,7 +560,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       throw new MissingLoginPasswordError('No login password is saved for this Outlook account. Add it under Edit Account, then enable deletion again.');
     }
     const { signal } = controller;
-    const { records, proxy } = await serialize(async () => {
+    const { records, choice } = await serialize(async () => {
       const records = await readAccounts();
       const current = accountById(records, account.id);
       if (current.email !== account.email || current.graphId !== account.graphId || current.outlookPassword !== account.outlookPassword) {
@@ -518,20 +569,11 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       const settings = await readProxies();
       signal.throwIfAborted();
       const choice = validateConnection(accountConnection(current), settings);
-      let entry;
       if (choice.mode === 'group') {
         const candidates = settings.entries.filter(item => item.groupId === choice.groupId);
-        const assigned = settings.assignments?.[account.id];
-        entry = candidates.find(item => item.id === assigned);
-        if (!entry && assigned) throw new OutlookError('The assigned proxy is unavailable. Choose the next proxy in its group before enabling deletion.');
-        if (!entry) {
-          if (!candidates.length) throw new OutlookError('This proxy group is empty. Add proxies before enabling deletion.');
-          entry = takeNextProxy(candidates);
-          await saveProxies({ ...settings, assignments: { ...settings.assignments, [account.id]: entry.id } });
-        }
+        if (!candidates.length) throw new OutlookError('This proxy group is empty. Add proxies before enabling deletion.');
       }
-      controller.assignedProxyId = entry?.id;
-      return { records, proxy: entry ? browserProxy(entry) : undefined };
+      return { records, choice };
     });
     const backup = records.find(item => item.id === account.backupAccountId && !isOutlook(item));
     const backupEmail = account.backupEmail || backup?.email;
@@ -545,24 +587,104 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
     try {
       signal.throwIfAborted();
       return await authorize(async (url, browserSignal, waitForOwner) => {
-        try {
-          await openLoginTask({ url, signal: browserSignal,
-            login: { email: account.email, password: account.outlookPassword, backupEmail, sharedBackup, proxy,
-              showWindow: false, automaticConsent: completeOutlookSetup ? 'setup' : 'deletion',
-              backup: backup && { email: backup.email, password: backup.password, server: backup.server } },
-            onSession: value => {
-              session = value;
-              if (signal.aborted || !awaitingCallback || closing) value.close();
-            },
-            onStatus: ({ wait, manual }) => {
-              if (mailboxConsent !== controller || signal.aborted || !awaitingCallback) return;
-              if (manual) waitForOwner();
-              controller.approval = { ...controller.approval, ...(wait && { wait }), manual: !!manual };
-            }
-          });
-        } catch (error) {
-          throw new OutlookError(`Deletion sign-in stopped: ${error.message}`);
+        if (choice.mode !== 'group') {
+          try {
+            await openLoginTask({ url, signal: browserSignal,
+              login: { email: account.email, password: account.outlookPassword, backupEmail, sharedBackup, proxy: undefined,
+                showWindow: false, automaticConsent: completeOutlookSetup ? 'setup' : 'deletion',
+                backup: backup && { email: backup.email, password: backup.password, server: backup.server } },
+              onSession: value => {
+                session = value;
+                if (signal.aborted || !awaitingCallback || closing) value.close();
+              },
+              onStatus: ({ wait, manual }) => {
+                if (mailboxConsent !== controller || signal.aborted || !awaitingCallback) return;
+                if (manual) waitForOwner();
+                controller.approval = { ...controller.approval, ...(wait && { wait }), manual: !!manual };
+              }
+            });
+            return;
+          } catch (error) {
+            throw new OutlookError(`Deletion sign-in stopped: ${error.message}`);
+          }
         }
+        const triedIds = new Set();
+        const failures = [];
+        for (let attemptIndex = 0; attemptIndex < MAX_LOGIN_PROXY_ATTEMPTS; attemptIndex++) {
+          const picked = await serialize(async () => {
+            const settings = await readProxies();
+            signal.throwIfAborted();
+            browserSignal.throwIfAborted();
+            const candidates = settings.entries.filter(item => item.groupId === choice.groupId);
+            if (!candidates.length) throw new OutlookError('This proxy group is empty. Add proxies before enabling deletion.');
+            let entry;
+            if (attemptIndex === 0) {
+              const assigned = settings.assignments?.[account.id];
+              const existing = candidates.find(item => item.id === assigned);
+              if (existing && ((proxyCooldowns.get(existing.id) ?? 0) <= Date.now() ||
+                  !candidates.some(item => item.id !== existing.id && (proxyCooldowns.get(item.id) ?? 0) <= Date.now()))) {
+                entry = existing;
+              }
+            }
+            if (!entry) entry = pickGroupProxy(candidates, triedIds);
+            if (!entry) return null;
+            triedIds.add(entry.id);
+            controller.assignedProxyId = entry.id;
+            return { entry, proxy: browserProxy(entry) };
+          });
+          if (!picked) break;
+          try {
+            await openLoginTask({ url, signal: browserSignal,
+              login: { email: account.email, password: account.outlookPassword, backupEmail, sharedBackup, proxy: picked.proxy,
+                showWindow: false, automaticConsent: completeOutlookSetup ? 'setup' : 'deletion',
+                backup: backup && { email: backup.email, password: backup.password, server: backup.server } },
+              onSession: value => {
+                session = value;
+                if (signal.aborted || !awaitingCallback || closing) value.close();
+              },
+              onStatus: ({ wait, manual }) => {
+                if (mailboxConsent !== controller || signal.aborted || !awaitingCallback) return;
+                if (manual) waitForOwner();
+                controller.approval = { ...controller.approval, ...(wait && { wait }), manual: !!manual };
+              }
+            });
+            proxyCooldowns.delete(picked.entry.id);
+            await serialize(async () => {
+              const latest = await readProxies();
+              if (latest.entries.some(item => item.id === picked.entry.id) && latest.assignments?.[account.id] !== picked.entry.id) {
+                await saveProxies({ ...latest, assignments: { ...latest.assignments, [account.id]: picked.entry.id } });
+              }
+            });
+            return;
+          } catch (error) {
+            if (signal.aborted || browserSignal.aborted) throw error;
+            if (!isProxyConnectionError(error)) {
+              proxyCooldowns.delete(picked.entry.id);
+              await serialize(async () => {
+                const latest = await readProxies();
+                if (latest.entries.some(item => item.id === picked.entry.id) && latest.assignments?.[account.id] !== picked.entry.id) {
+                  await saveProxies({ ...latest, assignments: { ...latest.assignments, [account.id]: picked.entry.id } });
+                }
+              });
+              throw new OutlookError(`Deletion sign-in stopped: ${error.message}`);
+            }
+            session?.close();
+            session = undefined;
+            proxyCooldowns.set(picked.entry.id, Date.now() + PROXY_FAILURE_COOLDOWN_MS);
+            failures.push({ id: picked.entry.id, label: redactProxyEndpoint(picked.entry), reason: extractProxyFailureReason(error) });
+          }
+        }
+        controller.assignedProxyId = undefined;
+        await serialize(async () => {
+          const latest = await readProxies();
+          const currentAssigned = latest.assignments?.[account.id];
+          if (currentAssigned && (triedIds.has(currentAssigned) || !latest.entries.some(item => item.id === currentAssigned && item.groupId === choice.groupId))) {
+            const nextAssignments = { ...latest.assignments };
+            delete nextAssignments[account.id];
+            await saveProxies({ ...latest, assignments: nextAssignments });
+          }
+        });
+        throw new OutlookError(`Deletion sign-in stopped: ${formatProxyFailureMessage(failures)}`);
       }, account.email, signal, lifetime.signal, { scope, timeoutMs: loginTaskTimeoutMs, ownerWaitMs });
     } finally {
       awaitingCallback = false;
@@ -1619,12 +1741,30 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       if (valid.some(row => row.backupIssue || row.proxyIssue)) {
         return { accounts: accounts.map(publicAccount), added: 0, rows: rows.map(publicImportRow) };
       }
-      const added = valid.map(({ email, provider, backupEmail, backupAccountId, server, password, outlookPassword, proxyConnection }) => ({
-        id: randomUUID(), email, provider, backupEmail, backupAccountId, server, password, outlookPassword, proxyConnection
+      const preferredProxies = input?.preferredProxies ?? {};
+      const added = valid.map(({ line, email, provider, backupEmail, backupAccountId, server, password, outlookPassword, proxyConnection }) => ({
+        account: { id: randomUUID(), email, provider, backupEmail, backupAccountId, server, password, outlookPassword, proxyConnection },
+        preferredProxy: typeof preferredProxies[line] === 'string' ? preferredProxies[line] : undefined
       }));
-      const updated = [...accounts, ...added];
-      if (added.length) await saveAccounts(updated);
-      return { accounts: updated.map(publicAccount), added: added.length, rows: rows.map(publicImportRow) };
+      const addedAccounts = added.map(item => item.account);
+      const updated = [...accounts, ...addedAccounts];
+      if (addedAccounts.length) {
+        await saveAccounts(updated);
+        const latestProxies = await readProxies();
+        let assignmentsChanged = false;
+        const nextAssignments = { ...latestProxies.assignments };
+        for (const { account: item, preferredProxy } of added) {
+          if (!preferredProxy || item.proxyConnection?.mode !== 'group') continue;
+          const candidates = latestProxies.entries.filter(entry => entry.groupId === item.proxyConnection.groupId);
+          const matched = findMatchingGroupProxy(candidates, preferredProxy);
+          if (matched) {
+            nextAssignments[item.id] = matched.id;
+            assignmentsChanged = true;
+          }
+        }
+        if (assignmentsChanged) await saveProxies({ ...latestProxies, assignments: nextAssignments });
+      }
+      return { accounts: updated.map(publicAccount), added: addedAccounts.length, rows: rows.map(publicImportRow) };
     }),
     saveLoginPassword: input => serialize(async () => {
       if (!openLoginTask) throw new OutlookError('The Login Task is available in the desktop app.');
@@ -1730,63 +1870,155 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         if (!useTask && expected && accountConnection(expected).mode === 'group') {
           throw new OutlookError('A regular browser cannot enforce this proxy group. Use the Outlook Login Task or explicitly choose Direct connection first.');
         }
-        let proxy;
+        let choice;
         if (useTask) {
-          proxy = await serialize(async () => {
+          choice = await serialize(async () => {
             const settings = await readProxies();
-            const { entries, assignments = {} } = settings;
             signal.throwIfAborted();
-            const choice = validateConnection(accountConnection(expected), settings);
-            let entry;
-            if (choice.mode === 'group') {
-              const candidates = entries.filter(item => item.groupId === choice.groupId);
-              const assigned = assignments[id];
-              entry = candidates.find(item => item.id === assigned);
-              if (!entry && assigned) throw new OutlookError('This account’s assigned proxy was removed or moved. Use next proxy in group or change its connection choice.');
-              if (!entry) {
-                if (!candidates.length) throw new OutlookError('This proxy group is empty. Add or move proxies into it before signing in.');
-                entry = takeNextProxy(candidates);
-                await saveProxies({ ...settings, assignments: { ...assignments, [id]: entry.id } });
-              }
+            const validated = validateConnection(accountConnection(expected), settings);
+            if (validated.mode === 'group') {
+              const candidates = settings.entries.filter(item => item.groupId === validated.groupId);
+              if (!candidates.length) throw new OutlookError('This proxy group is empty. Add or move proxies into it before signing in.');
+            } else {
+              attempt.proxyId = undefined;
+              const retained = takeSession(id);
+              if (retained && retained.proxyId === undefined && !retained.session.closed) attempt.session = retained.session;
+              else retained?.session.close();
             }
-            attempt.proxyId = entry?.id;
-            const retained = takeSession(id);
-            if (retained && retained.proxyId === entry?.id && !retained.session.closed) attempt.session = retained.session;
-            else retained?.session.close();
-            return entry ? browserProxy(entry) : undefined;
+            return validated;
           });
         }
-        updateProgress({ wait: useTask ? (proxy ? 'Starting the Outlook Login Task through the assigned proxy…' : 'Starting the Outlook Login Task with Direct connection — this computer’s network…') : 'Follow any prompts in your browser.' });
+        updateProgress({ wait: useTask ? (choice?.mode === 'group' ? 'Starting the Outlook Login Task through the proxy group…' : 'Starting the Outlook Login Task with Direct connection — this computer’s network…') : 'Follow any prompts in your browser.' });
         const backup = initialAccounts.find(account => account.id === expected?.backupAccountId && !isOutlook(account));
         const backupEmail = expected?.backupEmail || backup?.email;
         const sharedBackup = !!backupEmail && initialAccounts.some(account => account.id !== id && isOutlook(account) &&
           emailKey(account.backupEmail || (account.backupAccountId === backup?.id ? backup?.email : '') || '') === emailKey(backupEmail));
         const openBrowser = useTask ? async (url, browserSignal, waitForOwner) => {
-          try {
-            await openLoginTask({
-              url, signal: browserSignal, session: attempt.session,
-              onSession: session => {
-                if (browserSignal.aborted || closing) { session.close(); return; }
-                attempt.session = session;
-                if (attempt.showWindow) session.show();
-              },
-              login: {
-                email: expected.email, password: expected.outlookPassword, backupEmail, sharedBackup, proxy,
-                showWindow: attempt.showWindow,
-                automaticConsent: completeOutlookSetup ? 'setup' : 'read',
-                backup: backup && { email: backup.email, password: backup.password, server: backup.server }
-              },
-              onStatus: ({ wait, lastCompleted, manual }) => {
-                if (connecting !== attempt || !attempt.awaitingCallback || signal.aborted) return;
-                if (manual) waitForOwner();
-                updateProgress({ ...(wait && { wait }), ...(lastCompleted && { lastCompleted }),
-                  ...(manual && { manual: true }) });
-              }
-            });
-          } catch (error) {
-            throw new OutlookError(proxy && /proxy|tunnel|ERR_CONNECTION|ECONN/i.test(error.message)
-              ? 'The assigned proxy connection failed. Check the proxy or use next proxy in group. Direct connection was not used.' : error.message);
+          if (choice?.mode !== 'group') {
+            try {
+              await openLoginTask({
+                url, signal: browserSignal, session: attempt.session,
+                onSession: session => {
+                  if (browserSignal.aborted || closing) { session.close(); return; }
+                  attempt.session = session;
+                  if (attempt.showWindow) session.show();
+                },
+                login: {
+                  email: expected.email, password: expected.outlookPassword, backupEmail, sharedBackup, proxy: undefined,
+                  showWindow: attempt.showWindow,
+                  automaticConsent: completeOutlookSetup ? 'setup' : 'read',
+                  backup: backup && { email: backup.email, password: backup.password, server: backup.server }
+                },
+                onStatus: ({ wait, lastCompleted, manual }) => {
+                  if (connecting !== attempt || !attempt.awaitingCallback || signal.aborted) return;
+                  if (manual) waitForOwner();
+                  updateProgress({ ...(wait && { wait }), ...(lastCompleted && { lastCompleted }),
+                    ...(manual && { manual: true }) });
+                }
+              });
+            } catch (error) {
+              throw error instanceof OutlookError ? error : new OutlookError(error.message);
+            }
+            return;
           }
+
+          const triedIds = new Set();
+          const failures = [];
+          for (let attemptIndex = 0; attemptIndex < MAX_LOGIN_PROXY_ATTEMPTS; attemptIndex++) {
+            const picked = await serialize(async () => {
+              const settings = await readProxies();
+              signal.throwIfAborted();
+              browserSignal.throwIfAborted();
+              const candidates = settings.entries.filter(item => item.groupId === choice.groupId);
+              if (!candidates.length) throw new OutlookError('This proxy group is empty. Add or move proxies into it before signing in.');
+              let entry;
+              if (attemptIndex === 0) {
+                const assigned = settings.assignments?.[id];
+                const existing = candidates.find(item => item.id === assigned);
+                if (existing && ((proxyCooldowns.get(existing.id) ?? 0) <= Date.now() ||
+                    !candidates.some(item => item.id !== existing.id && (proxyCooldowns.get(item.id) ?? 0) <= Date.now()))) {
+                  entry = existing;
+                }
+              }
+              if (!entry) entry = pickGroupProxy(candidates, triedIds);
+              if (!entry) return null;
+              triedIds.add(entry.id);
+              attempt.proxyId = entry.id;
+              const retained = takeSession(id);
+              if (attemptIndex === 0 && retained && retained.proxyId === entry.id && !retained.session.closed) {
+                attempt.session = retained.session;
+              } else {
+                retained?.session.close();
+                attempt.session?.close();
+                attempt.session = undefined;
+              }
+              return { entry, proxy: browserProxy(entry), totalCandidates: candidates.length };
+            });
+            if (!picked) break;
+            const endpointLabel = redactProxyEndpoint(picked.entry);
+            updateProgress({
+              wait: attemptIndex === 0
+                ? `Starting the Outlook Login Task through proxy ${endpointLabel}…`
+                : `Proxy ${failures.at(-1).label} failed — retrying with proxy ${endpointLabel} (attempt ${attemptIndex + 1}/${Math.min(MAX_LOGIN_PROXY_ATTEMPTS, picked.totalCandidates)})…`
+            });
+            try {
+              await openLoginTask({
+                url, signal: browserSignal, session: attempt.session,
+                onSession: session => {
+                  if (browserSignal.aborted || closing) { session.close(); return; }
+                  attempt.session = session;
+                  if (attempt.showWindow) session.show();
+                },
+                login: {
+                  email: expected.email, password: expected.outlookPassword, backupEmail, sharedBackup, proxy: picked.proxy,
+                  showWindow: attempt.showWindow,
+                  automaticConsent: completeOutlookSetup ? 'setup' : 'read',
+                  backup: backup && { email: backup.email, password: backup.password, server: backup.server }
+                },
+                onStatus: ({ wait, lastCompleted, manual }) => {
+                  if (connecting !== attempt || !attempt.awaitingCallback || signal.aborted) return;
+                  if (manual) waitForOwner();
+                  updateProgress({ ...(wait && { wait }), ...(lastCompleted && { lastCompleted }),
+                    ...(manual && { manual: true }) });
+                }
+              });
+              proxyCooldowns.delete(picked.entry.id);
+              await serialize(async () => {
+                const latest = await readProxies();
+                if (latest.entries.some(item => item.id === picked.entry.id) && latest.assignments?.[id] !== picked.entry.id) {
+                  await saveProxies({ ...latest, assignments: { ...latest.assignments, [id]: picked.entry.id } });
+                }
+              });
+              return;
+            } catch (error) {
+              if (signal.aborted || browserSignal.aborted) throw error;
+              if (!isProxyConnectionError(error)) {
+                proxyCooldowns.delete(picked.entry.id);
+                await serialize(async () => {
+                  const latest = await readProxies();
+                  if (latest.entries.some(item => item.id === picked.entry.id) && latest.assignments?.[id] !== picked.entry.id) {
+                    await saveProxies({ ...latest, assignments: { ...latest.assignments, [id]: picked.entry.id } });
+                  }
+                });
+                throw error instanceof OutlookError ? error : new OutlookError(error.message);
+              }
+              attempt.session?.close();
+              attempt.session = undefined;
+              proxyCooldowns.set(picked.entry.id, Date.now() + PROXY_FAILURE_COOLDOWN_MS);
+              failures.push({ id: picked.entry.id, label: endpointLabel, reason: extractProxyFailureReason(error) });
+            }
+          }
+          attempt.proxyId = undefined;
+          await serialize(async () => {
+            const latest = await readProxies();
+            const currentAssigned = latest.assignments?.[id];
+            if (currentAssigned && (triedIds.has(currentAssigned) || !latest.entries.some(item => item.id === currentAssigned && item.groupId === choice.groupId))) {
+              const nextAssignments = { ...latest.assignments };
+              delete nextAssignments[id];
+              await saveProxies({ ...latest, assignments: nextAssignments });
+            }
+          });
+          throw new OutlookError(formatProxyFailureMessage(failures));
         } : openExternal;
         // Leave time for Microsoft's prompts and callback around the five-minute inbox check.
         const grant = await authorize(openBrowser, expected?.email, signal, browserLifetime.signal, {

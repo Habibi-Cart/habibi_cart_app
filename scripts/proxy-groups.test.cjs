@@ -87,18 +87,19 @@ test('group names, imports, selected moves and group-only removal preserve stick
   await assert.rejects(service.createProxyGroup(' pilot '), /already exists/);
   await assert.rejects(service.renameProxyGroup({ id: pilot, name: 'TB Deleted' }), /already exists/);
   const imported = await service.importProxies({ groupId: pilot,
-    text: 'pilot.example.test:8080:fixture:password\nnot a proxy\nproxy-0.example.test:8080:fixture-user-0:other' });
-  assert.equal(imported.added, 1);
-  assert.deepEqual(imported.issues.map(issue => issue.line), [2, 3]);
+    text: 'pilot.example.test:8080:fixture:password\nnot a proxy\nproxy-0.example.test:8080:fixture-user-0:other\npilot.example.test:8080:fixture:duplicate' });
+  // Same proxy is allowed in a different group (line 3), while duplicates inside the same group (line 4) are skipped.
+  assert.equal(imported.added, 2);
+  assert.deepEqual(imported.issues.map(issue => issue.line), [2, 4]);
   assert.doesNotMatch(JSON.stringify(imported), /password|fixture-user/);
   await assert.rejects(service.importProxies({ text: 'safe.example.test:8080', groupId: 'removed-group' }), /saved proxy group/);
   const moved = await service.moveProxies({ ids: ['proxy-0', 'proxy-1'], groupId: pilot });
-  assert.equal(moved.groups.find(group => group.id === pilot).count, 3);
+  assert.equal(moved.groups.find(group => group.id === pilot).count, 4);
   assert.equal((await saved()).assignments.b, 'proxy-0');
   assert.equal((await make().list()).find(account => account.id === 'b').proxyConnection.groupId, pilot);
   const deleted = await service.deleteProxyGroup({ id: pilot, moveTo: oldGroup, revision: moved.revision });
   assert.equal(deleted.groups.length, 1);
-  assert.equal(deleted.proxies.length, 4);
+  assert.equal(deleted.proxies.length, 5);
   assert.equal((await saved()).assignments.b, 'proxy-0');
   assert.equal((await service.list()).find(account => account.id === 'b').proxyConnection.groupId, oldGroup);
 });
@@ -177,14 +178,91 @@ test('empty groups, missing proxies, deleted groups and proxy failures never fal
   const current = await service.listProxies();
   const assigned = current.proxies.find(proxy => proxy.accounts.some(account => account.id === 'b'));
   await service.removeProxies({ ids: [assigned.id], revision: current.revision });
-  await assert.rejects(service.connect({ id: 'b' }), /assigned proxy was removed/);
-  await service.rotateProxy('b');
-  const failing = make({ openLoginTask: async () => { throw new Error('net::ERR_PROXY_CONNECTION_FAILED'); } });
-  await assert.rejects(failing.connect({ id: 'b' }), /assigned proxy connection failed.*Direct connection was not used/);
+  // Auto-recovers to a remaining proxy in the group instead of forcing manual rotation.
+  const recovered = await stopped(service, fixture);
+  assert.notEqual(recovered.proxy, assigned.server);
+  const triedServers = [];
+  const failing = make({ openLoginTask: async ({ login }) => {
+    triedServers.push(login.proxy?.server);
+    throw new Error('net::ERR_PROXY_CONNECTION_FAILED');
+  } });
+  await assert.rejects(failing.connect({ id: 'b' }), /assigned proxy connection failed after 2 attempts.*ERR_PROXY_CONNECTION_FAILED.*Direct connection was not used/);
+  assert.equal(triedServers.length, 2, 'Should try both remaining distinct proxies in the group and never go Direct');
+  assert.ok(triedServers.every(Boolean));
   const group = initial.groups[0].id;
   await service.deleteProxyGroup({ id: group, removeProxies: true });
   assert.equal((await make().listProxies()).groups.some(item => item.id === group), false);
   await assert.rejects(service.connect({ id: 'b' }), /group is unavailable/);
+});
+
+test('Inbox Connect rotates up to 3 proxies on tunnel failure, rolls back dead assignments, preserves preferred creation IP, and never locks out a single gateway', async t => {
+  const { make, saved } = await setup(t, legacyProxies(4));
+  const baseService = make();
+  const groupId = (await baseService.listProxies()).groups[0].id;
+
+  // 1. Create -> Connect IP continuity via preferredProxies
+  const imported = await baseService.importAccounts({
+    provider: 'outlook',
+    single: { email: 'created@outlook.com', password: 'pw', backupEmail: 'b@example.test' },
+    proxyConnections: { 1: { mode: 'group', groupId } },
+    preferredProxies: { 1: 'proxy-2.example.test:8080:fixture-user-2:fixture-secret-2' }
+  });
+  const createdAcc = imported.accounts.find(a => a.email === 'created@outlook.com');
+  assert.equal((await saved()).assignments[createdAcc.id], 'proxy-2');
+
+  // 2. 3-attempt failover: proxy-2 and proxy-3 fail with tunnel error -> 3rd attempt succeeds and updates sticky assignment!
+  const attempted = [];
+  const failoverService = make({
+    openLoginTask: async ({ login }) => {
+      attempted.push(login.proxy?.server);
+      if (attempted.length < 3) {
+        const err = new Error('The proxy picked for this task could not reach Microsoft (ERR_TUNNEL_CONNECTION_FAILED).');
+        err.code = 'PROXY_CONNECTION_FAILED';
+        err.proxyErrorCode = 'ERR_TUNNEL_CONNECTION_FAILED';
+        throw err;
+      }
+      throw new Error('Synthetic Microsoft prompt after proxy succeeded');
+    }
+  });
+  await assert.rejects(failoverService.connect({ id: createdAcc.id }), /Synthetic Microsoft prompt/);
+  assert.equal(attempted.length, 3);
+  assert.equal(attempted[0], 'http://proxy-2.example.test:8080', 'Starts with preferred creation proxy');
+  assert.equal(new Set(attempted).size, 3, 'Each retry rotates to a distinct proxy');
+  const workingServer = attempted[2];
+  const workingId = (await baseService.listProxies()).proxies.find(p => p.server === workingServer).id;
+  assert.equal((await saved()).assignments[createdAcc.id], workingId, 'Persists the working 3rd proxy, not the dead 1st proxy');
+
+  // 3. Total failure across all 3 attempts rolls back assignment so the account is not stuck on a dead proxy.
+  const allDeadAttempts = [];
+  const allDeadService = make({
+    openLoginTask: async ({ login }) => {
+      allDeadAttempts.push(login.proxy?.server);
+      throw new Error('net::ERR_TUNNEL_CONNECTION_FAILED');
+    }
+  });
+  await assert.rejects(
+    allDeadService.connect({ id: createdAcc.id }),
+    /assigned proxy connection failed after 3 attempts.*ERR_TUNNEL_CONNECTION_FAILED.*Direct connection was not used/
+  );
+  assert.equal(allDeadAttempts.length, 3);
+  assert.equal((await saved()).assignments[createdAcc.id], undefined, 'Dead assignment is rolled back');
+
+  // 4. Single-entry rotating residential gateway group is never locked out after a transient failure.
+  const resiGroup = (await baseService.createProxyGroup('Resi Gateway')).groups.find(g => g.name === 'Resi Gateway').id;
+  await baseService.importProxies({ groupId: resiGroup, text: 'gateway.example.test:5555:resiuser:resipass' });
+  await baseService.setProxyConnection({ ids: [createdAcc.id], connection: { mode: 'group', groupId: resiGroup } });
+  let gatewayCalls = 0;
+  const gatewayService = make({
+    openLoginTask: async ({ login }) => {
+      gatewayCalls++;
+      assert.equal(login.proxy?.server, 'http://gateway.example.test:5555');
+      if (gatewayCalls === 1) throw new Error('net::ERR_PROXY_CONNECTION_FAILED');
+      throw new Error('Gateway recovered on next connect');
+    }
+  });
+  await assert.rejects(gatewayService.connect({ id: createdAcc.id }), /gateway\.example\.test:5555: ERR_PROXY_CONNECTION_FAILED/);
+  await assert.rejects(gatewayService.connect({ id: createdAcc.id }), /Gateway recovered on next connect/);
+  assert.equal(gatewayCalls, 2);
 });
 
 test('running tasks reject proxy changes and removal while another account remains editable; cancellation cannot save', async t => {

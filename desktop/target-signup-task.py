@@ -108,6 +108,59 @@ BROWSER_EXTRA_PREFS = {
 }
 
 
+# ── Per-try escalation ("the ladder") ───────────────────────────────────────────
+# Every try is already a different person: a fresh exit IP, a fresh browser profile and a fresh
+# fingerprint. What used to be identical between tries was the browser *configuration* — and that
+# is exactly what a fraud gateway scores, which is why try 2 and 3 used to reproduce try 1.
+# Each try now escalates one setting, so a retry is a different experiment rather than a repeat
+# of the answer that already failed.
+#
+#   Try 1: today's profile, unchanged.
+#   Try 2: + third-party cookies fully allowed. The stealth launcher forces
+#          `network.cookie.cookieBehavior = 5` (Firefox Total Cookie Protection), which partitions
+#          gsp.target.com's session cookies and the PerimeterX device cookie — both of which show
+#          up as "_ERR_AUTH_DENIED" on the auth endpoints.
+#   Try 3: + browse a search result and add it to the cart BEFORE signing in, so the scored auth
+#          call is not the session's very first request.
+#
+# The window stays hidden on every rung; only the user's "Show Browser" reveals it.
+PERMISSIVE_COOKIE_PREFS = {
+    "network.cookie.cookieBehavior": 0,
+    "network.cookie.lifetimePolicy": 0,
+    "dom.storage.enabled": True,
+    "privacy.trackingprotection.enabled": False,
+    "privacy.trackingprotection.pbmode.enabled": False,
+    "privacy.partition.network_state": False,
+    "privacy.storagePrincipal.enabled": False,
+}
+RUNG_PREF_NOTE = "cookieBehavior=0, tracking protection off, no storage partitioning"
+
+
+def rung_for_attempt(attempt) -> dict:
+    """Map a 1-based try number onto the escalation rung it runs."""
+    try:
+        number = max(1, int(attempt))
+    except (TypeError, ValueError):
+        number = 1
+    if number <= 1:
+        return {"rung": 1, "label": "standard profile (unchanged)", "prefs": {}, "warm_browse": False, "note": ""}
+    if number == 2:
+        return {
+            "rung": 2,
+            "label": "cookies fully allowed",
+            "prefs": dict(PERMISSIVE_COOKIE_PREFS),
+            "warm_browse": False,
+            "note": RUNG_PREF_NOTE,
+        }
+    return {
+        "rung": 3,
+        "label": "cookies fully allowed + browse before sign-in",
+        "prefs": dict(PERMISSIVE_COOKIE_PREFS),
+        "warm_browse": True,
+        "note": RUNG_PREF_NOTE + ", warm-up browsing",
+    }
+
+
 def report_status(stage: str, message: str):
     print(f"STATUS: {stage} {message}", flush=True)
 
@@ -319,12 +372,17 @@ def _detect_local_iana_timezone() -> str:
         return "America/New_York"
 
 
-def _enter_invisible(proxy_config, pw_headless):
+def _enter_invisible(proxy_config, pw_headless, extra_prefs=None):
+    # The launcher applies an extra_prefs overlay last, so a rung's cookie/privacy overrides beat
+    # the profile defaults it derived from the fingerprint seed.
+    prefs = dict(BROWSER_EXTRA_PREFS)
+    if extra_prefs:
+        prefs.update(extra_prefs)
     kwargs = {
         "proxy": proxy_config,
         "headless": pw_headless,
         "locale": "en-US",
-        "extra_prefs": BROWSER_EXTRA_PREFS,
+        "extra_prefs": prefs,
     }
     ctx_mgr = InvisiblePlaywright(**kwargs)
     try:
@@ -1149,6 +1207,62 @@ def px_cookie_fingerprint(page) -> str:
     return "_px3:absent"
 
 
+PX_SENSOR_HOSTS = ("px-cloud.net", "px-cdn.net")
+COOKIE_NAME_PREFIXES = ("_px", "auth", "visitor", "tealeaf", "sapphire", "sap", "3ycz", "ciam")
+
+
+def px_evidence(page, px_net=None) -> str:
+    """
+    One-line, comparable evidence for a fraud-gateway denial.
+
+    A `_px3` value alone proves nothing: the login application's sensor can be blocked while a
+    token minted by a different PerimeterX application (or by an earlier page load) still sits in
+    the jar. What matters is whether the sensor actually loaded for THIS page, whether the auth
+    cookies survived, and whether the browser looks automated or parked off-screen.
+    """
+    px_net = px_net or {}
+    parts = []
+    try:
+        parts.append(px_cookie_fingerprint(page))
+    except Exception:
+        parts.append("_px3:unavailable")
+    try:
+        names = sorted({str(cookie.get("name")) for cookie in page.context.cookies() if cookie.get("name")})
+        kept = [name for name in names if name.lower().startswith(COOKIE_NAME_PREFIXES)]
+        parts.append("cookies=" + (",".join(kept) if kept else "none"))
+    except Exception:
+        parts.append("cookies=unavailable")
+    requests = int(px_net.get("requests") or 0)
+    last_status = px_net.get("last_status")
+    parts.append(f"px_requests={requests}" + (f"(last {last_status})" if requests and last_status else "(none seen)"))
+    try:
+        state = page.evaluate(
+            """() => {
+                let storage = false;
+                try {
+                    localStorage.setItem('__hb_probe', '1');
+                    localStorage.removeItem('__hb_probe');
+                    storage = true;
+                } catch (e) { storage = false; }
+                return {
+                    webdriver: navigator.webdriver === true,
+                    screenX: window.screenX,
+                    screenY: window.screenY,
+                    focus: document.hasFocus() === true,
+                    cookieEnabled: navigator.cookieEnabled === true,
+                    storage
+                };
+            }"""
+        ) or {}
+        parts.append(
+            f"webdriver={state.get('webdriver')} screen=({state.get('screenX')},{state.get('screenY')}) "
+            f"focus={state.get('focus')} cookieEnabled={state.get('cookieEnabled')} storage={state.get('storage')}"
+        )
+    except Exception:
+        pass
+    return " | ".join(parts)
+
+
 def is_useless_console_text(text: str) -> bool:
     """True for console entries that carry no information (Firefox renders some objects as 'object')."""
     lowered = (text or "").strip().lower()
@@ -1625,6 +1739,69 @@ def dismiss_target_overlays(page) -> bool:
     return dismissed
 
 
+def warm_browse_before_signin(page, window_ctrl=None) -> None:
+    """
+    Rung 3: give the session some real history before the scored auth call.
+
+    Best-effort by design — a slow proxy or a changed layout must never fail the try, so every step
+    is optional and the flow is returned to the homepage afterwards. Safe while the window is
+    hidden: the launch prefs disable occlusion/background-throttling so the page keeps painting.
+    """
+    started = time.monotonic()
+    steps = []
+    try:
+        if is_target_captcha_present(page):
+            handle_target_captcha_if_present(page, window_ctrl=window_ctrl, stage_label="Step 1/8 (Warm-up)")
+        dismiss_target_overlays(page)
+        human_scroll(page, 0.15, 0.35)
+
+        search_term = random.choice(WARMUP_SEARCH_TERMS)
+        search_input = page.locator('[data-test="@web/Search/SearchInput"], input[type="search"]').filter(visible=True).first
+        search_input.wait_for(state="visible", timeout=15000)
+        type_and_verify(page, search_input, search_term, "Target search")
+        time.sleep(random.uniform(0.4, 0.9))
+        page.keyboard.press("Enter")
+        page.wait_for_load_state("domcontentloaded", timeout=25000)
+        time.sleep(random.uniform(1.8, 3.2))
+        human_scroll(page, 0.2, 0.45)
+        steps.append(f"searched '{search_term}'")
+
+        product_links = page.locator('a[href*="/p/"], a[href*="/-/A-"]').filter(visible=True)
+        if product_links.count() > 0:
+            pick = random.randint(0, min(product_links.count() - 1, 4))
+            human_move_and_click(page, product_links.nth(pick))
+            page.wait_for_load_state("domcontentloaded", timeout=25000)
+            time.sleep(random.uniform(1.8, 3.0))
+            human_scroll(page, 0.15, 0.4)
+            steps.append("opened a product")
+
+        add_btn = page.locator(
+            '[data-test="shippingButton"], [data-test="addToCartButton"], '
+            'button:has-text("Add to cart"), button:has-text("Add for shipping")'
+        ).filter(visible=True)
+        if add_btn.count() > 0:
+            human_move_and_click(page, add_btn.first)
+            time.sleep(random.uniform(1.6, 2.6))
+            steps.append("added it to the cart")
+        dismiss_target_overlays(page)
+
+        # Back to the homepage so the signup flow starts from the same place on every rung.
+        page.goto("https://www.target.com/", wait_until="domcontentloaded", timeout=35000)
+        time.sleep(random.uniform(1.4, 2.6))
+        dismiss_target_overlays(page)
+        human_scroll(page, 0.1, 0.25, return_to_top=True)
+        report_status(
+            "warm_browse",
+            f"Warm-up before sign-in: {', '.join(steps) or 'browsed the homepage'} "
+            f"({time.monotonic() - started:.0f}s).",
+        )
+    except Exception as exc:
+        report_status(
+            "warm_browse_skipped",
+            f"Warm-up before sign-in skipped ({type(exc).__name__}: {exc}); continuing to sign in.",
+        )
+
+
 def perform_post_signup_warmup(page):
     search_term = random.choice(WARMUP_SEARCH_TERMS)
     report_status("warmup", f"Step 8/8: Running post-signup warmup (searching '{search_term}')...")
@@ -1823,6 +2000,9 @@ def run_target_signup(config: dict):
     warmup_enabled = config.get("warmupEnabled", True)
     hide_browser = config.get("headless", True)
     show_signal_path = config.get("showBrowserSignalPath")
+    attempt = config.get("attempt", 1)
+    max_attempts = config.get("maxAttempts", 3)
+    rung = rung_for_attempt(attempt)
 
     if not email or not password:
         raise ValueError("Target account creation requires both email and password.")
@@ -1840,17 +2020,35 @@ def run_target_signup(config: dict):
         "starting",
         f"Starting Target signup for {email} | Proxy: {proxy_label} | Hidden: {hide_browser}",
     )
+    report_status(
+        "rung",
+        f"Try {attempt}/{max_attempts} — {rung['label']}"
+        + (f" | {rung['note']}" if rung["note"] else ""),
+    )
 
     # Created outside execute_flow so the failure handlers can report what the auth host returned
     # and screenshot the flow's own tab even when the flow fails before/while opening it.
     auth_watch = TargetAuthWatch()
-    diagnostics = {"csp_blocks": [], "csp_header": ""}
+    diagnostics = {
+        "csp_blocks": [],
+        "csp_header": "",
+        # PerimeterX sensor traffic for this run: how many requests and how the last one answered.
+        # Zero requests means the sensor never ran, which makes any _px3 in the jar untrustworthy.
+        "px_net": {"requests": 0, "last_status": 0},
+    }
     active_page = {"page": None}
 
     def failure_note() -> str:
         note = f"last auth: {auth_watch.summary()} | auth statuses: {auth_watch.counts()}"
         if diagnostics["csp_blocks"]:
             note += f" | CSP blocked: {', '.join(diagnostics['csp_blocks'][:3])}"
+        page = active_page.get("page")
+        if page is not None:
+            try:
+                if not page.is_closed():
+                    note += f" | px evidence: {px_evidence(page, diagnostics['px_net'])}"
+            except Exception:
+                pass
         return note
 
     def execute_flow(browser_context):
@@ -1876,9 +2074,16 @@ def run_target_signup(config: dict):
         def on_api_response(response):
             try:
                 url = response.url or ""
+                try:
+                    status = response.status
+                except Exception:
+                    status = 0
+                # The sensor's own traffic is the one signal that proves it ran on THIS page load.
+                if any(host in url.lower() for host in PX_SENSOR_HOSTS):
+                    diagnostics["px_net"]["requests"] += 1
+                    diagnostics["px_net"]["last_status"] = status
                 if not TargetAuthWatch.should_track(url):
                     return
-                status = response.status
                 method = ""
                 try:
                     method = response.request.method or ""
@@ -1992,6 +2197,10 @@ def run_target_signup(config: dict):
         dismiss_target_overlays(page)
         human_scroll(page, 0.1, 0.25, return_to_top=True)
         dismiss_target_overlays(page)
+
+        # Rung 3: a little real history before the scored auth call (best-effort; never fails a try).
+        if rung["warm_browse"]:
+            warm_browse_before_signin(page, window_ctrl=window_ctrl)
 
         # Step 3: Navigate to Sign in / Create account
         report_status("account_nav", "Step 3/8: Opening Account menu -> Sign in or create account...")
@@ -2119,6 +2328,7 @@ def run_target_signup(config: dict):
 
         # Step 4: Email step (patiently wait on slow resi proxies while watching for late challenges / soft blocks)
         report_status("px_state", f"PerimeterX token at login: {px_cookie_fingerprint(page)}")
+        report_status("px_evidence", px_evidence(page, diagnostics["px_net"]))
         report_status("email", f"Step 4/8: Waiting for Target email prompt ({email})...")
         username_ready = wait_for_target_transition(
             page,
@@ -2472,7 +2682,7 @@ def run_target_signup(config: dict):
             raise RuntimeError("Neither invisible-playwright nor playwright is installed in this Python environment.")
         report_status("browser_launch", "Launching Firefox browser for Target signup...")
         with sync_playwright() as p:
-            launch_args = {"firefox_user_prefs": BROWSER_EXTRA_PREFS}
+            launch_args = {"firefox_user_prefs": {**BROWSER_EXTRA_PREFS, **(rung["prefs"] or {})}}
             if proxy_config:
                 launch_args["proxy"] = proxy_config
             browser = p.firefox.launch(headless=bool(hide_browser), **launch_args)
@@ -2501,7 +2711,7 @@ def run_target_signup(config: dict):
             ctx_mgr = None
             browser = None
             try:
-                ctx_mgr, browser = _enter_invisible(proxy_config, pw_headless)
+                ctx_mgr, browser = _enter_invisible(proxy_config, pw_headless, rung["prefs"])
                 report_session_egress(ctx_mgr)
             except Exception as launch_err:
                 detail = f"{type(launch_err).__name__}: {launch_err}"

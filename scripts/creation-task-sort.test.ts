@@ -4,8 +4,10 @@ import {
   applyBulkStatusWithCompletionOrder,
   applyTaskUpdateWithCompletionOrder,
   condenseFailureMessage,
+  isInfrastructureFailure,
   isTerminalFailureCode,
   isTerminalTaskFailure,
+  maxInfrastructureRefunds,
   normalizeCreationTaskSortMode,
   normalizeSignupFailureCode,
   pickNextRotatedProxy,
@@ -190,64 +192,58 @@ test('normalizeCreationTaskSortMode falls back safely to completed-first', () =>
 
 test('pickNextRotatedProxy prefers a different /16 or /24 subnet before reusing the same subnet', () => {
   const pool = [
-    '198.51.100.10:8001:user:pass',
-    '198.51.100.20:8002:user:pass',
-    '198.51.101.30:8003:user:pass',
-    '203.0.113.5:8004:user:pass'
+    '10.10.10.10:8001:user:pass',
+    '10.10.10.11:8002:user:pass',
+    '10.10.11.12:8003:user:pass',
+    '10.11.12.13:8004:user:pass'
   ];
 
   // Prefers different /16 first
   assert.equal(
-    pickNextRotatedProxy(pool, ['198.51.100.10:8001:user:pass'], '198.51.100.10:8001:user:pass'),
-    '203.0.113.5:8004:user:pass'
+    pickNextRotatedProxy(pool, ['10.10.10.10:8001:user:pass'], '10.10.10.10:8001:user:pass'),
+    '10.11.12.13:8004:user:pass'
   );
 
   // Once 203.0 is also tried, prefers different /24 within 198.51
   assert.equal(
-    pickNextRotatedProxy(pool, ['198.51.100.10:8001:user:pass', '203.0.113.5:8004:user:pass'], '203.0.113.5:8004:user:pass'),
-    '198.51.101.30:8003:user:pass'
+    pickNextRotatedProxy(pool, ['10.10.10.10:8001:user:pass', '10.11.12.13:8004:user:pass'], '10.11.12.13:8004:user:pass'),
+    '10.10.11.12:8003:user:pass'
   );
 
   // Finally uses remaining untried proxy
   assert.equal(
     pickNextRotatedProxy(
       pool,
-      ['198.51.100.10:8001:user:pass', '203.0.113.5:8004:user:pass', '198.51.101.30:8003:user:pass'],
-      '198.51.101.30:8003:user:pass'
+      ['10.10.10.10:8001:user:pass', '10.11.12.13:8004:user:pass', '10.10.11.12:8003:user:pass'],
+      '10.10.11.12:8003:user:pass'
     ),
-    '198.51.100.20:8002:user:pass'
+    '10.10.10.11:8002:user:pass'
   );
 });
 
 test('pickNextRotatedProxy avoids recently used proxies across tasks so retries spread across the pool', () => {
   const pool = [
-    '158.94.97.10:8001:user:pass',
-    '48.44.151.113:6898:user:pass',
-    '48.45.10.22:6899:user:pass',
-    '107.158.63.29:3120:user:pass'
-  ];
-
-  // Task 1 starts on 158.94, rotates to first different /16 -> 48.44
-  const task1Retry = pickNextRotatedProxy(pool, ['158.94.97.10:8001:user:pass'], '158.94.97.10:8001:user:pass', []);
-  assert.equal(task1Retry, '48.44.151.113:6898:user:pass');
-
-  // Task 2 starts on another 158.94 IP and passes Task 1's recently-used proxy -> picks 48.45 instead of hammering 48.44
+    '10.12.13.14:8001:user:pass',
+    '10.13.14.15:6898:user:pass',
+    '10.14.15.16:6899:user:pass',
+    '10.15.16.17:3120:user:pass'
+  ];  // Task 1 starts on one synthetic subnet and rotates to the first different /16.
+  const task1Retry = pickNextRotatedProxy(pool, ['10.12.13.14:8001:user:pass'], '10.12.13.14:8001:user:pass', []);
+  assert.equal(task1Retry, '10.13.14.15:6898:user:pass');  // Task 2 starts on another synthetic IP and avoids the recently used proxy.
   const task2Retry = pickNextRotatedProxy(
     pool,
-    ['158.94.97.10:8001:user:pass'],
-    '158.94.97.10:8001:user:pass',
-    ['158.94.97.10:8001:user:pass', task1Retry]
+    ['10.12.13.14:8001:user:pass'],
+    '10.12.13.14:8001:user:pass',
+    ['10.12.13.14:8001:user:pass', task1Retry]
   );
-  assert.equal(task2Retry, '48.45.10.22:6899:user:pass');
-
-  // Once all different-/16 proxies have been used recently, picks the least-recently-used one (48.44)
+  assert.equal(task2Retry, '10.14.15.16:6899:user:pass');  // Once all different-/16 proxies were used, choose the least-recently-used synthetic proxy.
   const task4Retry = pickNextRotatedProxy(
     pool,
-    ['158.94.97.10:8001:user:pass'],
-    '158.94.97.10:8001:user:pass',
-    ['48.44.151.113:6898:user:pass', '48.45.10.22:6899:user:pass', '107.158.63.29:3120:user:pass']
+    ['10.12.13.14:8001:user:pass'],
+    '10.12.13.14:8001:user:pass',
+    ['10.13.14.15:6898:user:pass', '10.14.15.16:6899:user:pass', '10.15.16.17:3120:user:pass']
   );
-  assert.equal(task4Retry, '48.44.151.113:6898:user:pass');
+  assert.equal(task4Retry, '10.13.14.15:6898:user:pass');
 });
 
 test('isTerminalTaskFailure identifies non-retryable account/session errors', () => {
@@ -255,4 +251,34 @@ test('isTerminalTaskFailure identifies non-retryable account/session errors', ()
   assert.equal(isTerminalTaskFailure('Browser window was closed.'), true);
   assert.equal(isTerminalTaskFailure('Task was stopped by user.'), true);
   assert.equal(isTerminalTaskFailure('Target soft block: Something went wrong on our end.'), false);
+});
+
+test('a proxy that never opened a tunnel is infrastructure, not the address', () => {
+  // These are the shapes the Target worker actually emits when the exit refuses the CONNECT.
+  assert.equal(
+    isInfrastructureFailure(
+      'RuntimeError: Target proxy launch failed for http://10.10.10.18:8022: GeoTimezoneError: ' +
+        'could not discover the egress IP through the proxy: the proxy answered but refused to open the tunnel'
+    ),
+    true
+  );
+  assert.equal(isInfrastructureFailure('RuntimeError: Target proxy launch failed for http://10.16.17.19:80: timeout'), true);
+  assert.equal(isInfrastructureFailure('Page.goto: NS_ERROR_PROXY_FORBIDDEN'), true);
+  assert.equal(isInfrastructureFailure('net::ERR_TUNNEL_CONNECTION_FAILED'), true);
+});
+
+test('a retailer refusal stays the address\'s problem so it can still be burned', () => {
+  // A soft block and an auth denial both reached Target, so they must NOT be refunded.
+  assert.equal(isInfrastructureFailure('Target soft block: 429 Too Many Requests'), false);
+  assert.equal(
+    isInfrastructureFailure(
+      'Target soft block (Step 4/8 (After Email Continue)): HTTP 401 ' +
+        'https://gsp.target.com/gsp/authentications/v1/username_validations: ' +
+        '{"errorCode":"T83072242","errorKey":"_ERR_AUTH_DENIED"}'
+    ),
+    false
+  );
+  assert.equal(isInfrastructureFailure(''), false);
+  assert.equal(isInfrastructureFailure(undefined), false);
+  assert.equal(maxInfrastructureRefunds, 2);
 });

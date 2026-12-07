@@ -129,7 +129,7 @@ function createSession(script, { aycdDirectory, login, pythonExe }) {
       const attempt = attempts.get(id);
       if (!attempt) return;
       attempts.delete(id);
-      const { signal, stop, timer, resolve, reject, latestStage, lastPage, lastCompleted } = attempt;
+      const { signal, stop, timer, resolve, reject, latestStage, lastPage, lastCompleted, proxyErrorCode } = attempt;
       clearTimeout(timer);
       signal.removeEventListener('abort', stop);
       if (signal.aborted) { resolve(); return; }
@@ -138,7 +138,7 @@ function createSession(script, { aycdDirectory, login, pythonExe }) {
         2: 'Could not load the AYCD Login Task. Check the AYCD desktop folder, Python, and Playwright.',
         3: 'Could not start Playwright Chromium. Check the Chromium installation used by AYCD.',
         4: 'The AYCD browser lost the Microsoft sign-in page. Use Choose Microsoft account to finish in your regular browser.',
-        5: 'The proxy picked for this task could not reach Microsoft.',
+        5: `The proxy picked for this task could not reach Microsoft${proxyErrorCode ? ` (${proxyErrorCode})` : ''}.`,
         6: `The unattended Login Task stopped at ${lastPage ?? 'a Microsoft prompt'}${lastCompleted ? ` after ${lastCompleted}` : ''}.`,
         7: 'Microsoft is asking the account owner to approve Habibi Cart’s access.',
         8: 'The task could not read the linked backup inbox or verify its message freshness. Try Open backup inbox to check the connection.',
@@ -162,9 +162,14 @@ function createSession(script, { aycdDirectory, login, pythonExe }) {
         27: 'The managed approval window was closed. The request ended; you can try again.'
       };
       const afterCode = ['code_auto', 'code_explicit', 'submitted', 'returned'].includes(latestStage);
-      reject(new Error(failures[code] ?? (afterCode
+      const err = new Error(failures[code] ?? (afterCode
         ? 'The AYCD browser closed after code submission, before Habibi Cart received Microsoft’s callback.'
-        : 'The AYCD sign-in window closed before Microsoft connected the mailbox.')));
+        : 'The AYCD sign-in window closed before Microsoft connected the mailbox.'));
+      if (code === 5) {
+        err.code = 'PROXY_CONNECTION_FAILED';
+        if (proxyErrorCode) err.proxyErrorCode = proxyErrorCode;
+      }
+      reject(err);
   };
   const close = () => {
     if (closed) return;
@@ -191,6 +196,8 @@ function createSession(script, { aycdDirectory, login, pythonExe }) {
         if (!attempt.signal.aborted) attempt.onStatus({
           wait: messages[stage], lastCompleted: completedSteps[stage], manual: stage === 'owner' || stage === 'consent_owner'
         });
+      } else if (stage.startsWith('proxy_error:')) {
+        attempt.proxyErrorCode = stage.slice(12);
       } else if (stage.startsWith('page:')) {
         const page = stage.slice(5);
         attempt.lastPage = Object.hasOwn(pageLabels, page) ? pageLabels[page] : undefined;
@@ -225,7 +232,7 @@ function createSession(script, { aycdDirectory, login, pythonExe }) {
         } };
         attempts.set(id, attempt);
         signal.addEventListener('abort', attempt.stop, { once: true });
-        send({ command: 'run', id, url, ...details, showWindow: showNext || details.showWindow });
+        send({ command: 'run', id, url, ...details, hasProxy: Boolean(proxy), showWindow: showNext || details.showWindow });
         showNext = false;
       });
     }

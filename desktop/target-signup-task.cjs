@@ -62,6 +62,10 @@ function runTargetSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onSt
       otpEndpoint: otpEndpoint || null,
       warmupEnabled: task.warmupEnabled !== false,
       headless: task.headless !== undefined ? Boolean(task.headless) : true,
+      // Which try this is. The worker escalates its browser settings per try (see rung_for_attempt):
+      // try 2 allows third-party cookies, try 3 also browses before signing in.
+      attempt: Number.isFinite(Number(task.attempt)) ? Math.max(1, Number(task.attempt)) : 1,
+      maxAttempts: Number.isFinite(Number(task.maxAttempts)) ? Math.max(1, Number(task.maxAttempts)) : 3,
       showBrowserSignalPath
     };
 

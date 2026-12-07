@@ -737,6 +737,9 @@ def run(page, request, stop, show, stage, blocked):
         if response and response.status == 429:
             return 22
     except BrowserTimeout:
+        if request.get("hasProxy"):
+            stage("proxy_error:ERR_TIMED_OUT")
+            return 5
         return 4
     ready_until = time.monotonic() + READY_SECONDS
 
@@ -1110,6 +1113,9 @@ def main(lines):
                     elif blocked.is_set():
                         result = 25
                     elif boot.get("proxy") and re.search(r"ERR_(?:PROXY_|TUNNEL_|INVALID_AUTH_CREDENTIALS|NO_SUPPORTED_PROXIES|SOCKS_|TIMED_OUT|CONNECTION_)", str(error)):
+                        err_match = re.search(r"\b(ERR_[A-Z0-9_]+)\b", str(error))
+                        if err_match:
+                            stage(f"proxy_error:{err_match.group(1)[:64]}")
                         result = 5
                     else:
                         result = 4

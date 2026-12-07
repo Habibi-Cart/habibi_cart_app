@@ -89,6 +89,7 @@ export type EmailImport = {
   requireOutlookCredentials?: boolean;
   backupLinks?: Record<number, string>;
   proxyConnections?: Record<number, OutlookConnection>;
+  preferredProxies?: Record<number, string>;
 } & ({ text: string; single?: never } | { text?: never; single: { email: string; password: string; backupEmail?: string } });
 
 export interface EmailImportRow {
@@ -224,7 +225,7 @@ declare global {
         deleteProxyGroup: (input: { id: string; moveTo?: string; removeProxies?: boolean; revision?: string }) => Promise<EmailResult<ProxySettings>>;
         moveProxies: (input: { ids: string[]; groupId: string }) => Promise<EmailResult<ProxySettings>>;
         removeProxies: (input: { ids: string[]; revision?: string }) => Promise<EmailResult<ProxySettings>>;
-        setProxyConnection: (input: { ids: string[]; connection: OutlookConnection }) => Promise<EmailResult<EmailAccount[]>>;
+        setProxyConnection: (input: { ids: string[]; connection: OutlookConnection; preferredProxy?: string }) => Promise<EmailResult<EmailAccount[]>>;
         rotateProxies: (input: { ids: string[] }) => Promise<EmailResult<EmailAccount[]>>;
         removeProxy: (id: string) => Promise<EmailResult<ProxySettings>>;
         rotateProxy: (id: string) => Promise<EmailResult<boolean>>;

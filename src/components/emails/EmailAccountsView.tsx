@@ -930,10 +930,32 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
         ? backupAccount.id
         : undefined;
 
-      const validProxyGroupId = task.proxyGroupId &&
-        proxies?.groups.some(g => g.id === task.proxyGroupId && g.count > 0)
-        ? task.proxyGroupId
+      const nonEmptyGroups = (proxies?.groups ?? []).filter(g => g.count > 0);
+      const extractHostPort = (raw?: string) => {
+        if (!raw) return '';
+        const trimmed = raw.trim();
+        if (trimmed.includes('://')) {
+          try {
+            const parsed = new URL(trimmed);
+            return parsed.hostname && parsed.port ? `${parsed.hostname.toLowerCase()}:${parsed.port}` : '';
+          } catch {
+            return '';
+          }
+        }
+        const parts = trimmed.split(':');
+        return parts.length >= 2 ? `${parts[0].toLowerCase()}:${parts[1]}` : '';
+      };
+      const taskHostPort = extractHostPort(task.proxy);
+      const matchedSavedProxy = taskHostPort
+        ? proxies?.proxies.find(p => p.server.toLowerCase().endsWith(`//${taskHostPort}`) && nonEmptyGroups.some(g => g.id === p.groupId))
         : undefined;
+      const validProxyGroupId = task.proxyGroupId && nonEmptyGroups.some(g => g.id === task.proxyGroupId)
+        ? task.proxyGroupId
+        : matchedSavedProxy?.groupId
+          ? matchedSavedProxy.groupId
+          : (task.proxyGroupId || task.proxy) && nonEmptyGroups.length === 1
+            ? nonEmptyGroups[0].id
+            : undefined;
 
       if (!existing) {
         const importResult = await api.importAccounts({
@@ -949,7 +971,8 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
             1: validProxyGroupId
               ? { mode: 'group', groupId: validProxyGroupId }
               : { mode: 'direct' }
-          }
+          },
+          ...(task.proxy ? { preferredProxies: { 1: task.proxy } } : {})
         }).catch(() => ({ error: `Could not import ${emailLower}.` } as const));
 
         if (importResult.error !== undefined || !importResult.value) {
@@ -987,6 +1010,23 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
             latestAccounts = latestAccounts.map(acc => acc.id === existing!.id ? existing! : acc);
             accountsSnapshot.current = latestAccounts;
             setAccounts(latestAccounts);
+          }
+        }
+        if (!existing.connected && validProxyGroupId) {
+          const existingGroupValid = existing.proxyConnection?.mode === 'group' &&
+            nonEmptyGroups.some(g => g.id === existing!.proxyConnection?.groupId);
+          if (!existingGroupValid || existing.proxyConnection?.groupId !== validProxyGroupId || task.proxy) {
+            const connRes = await api.setProxyConnection({
+              ids: [existing.id],
+              connection: { mode: 'group', groupId: validProxyGroupId },
+              ...(task.proxy ? { preferredProxy: task.proxy } : {})
+            }).catch(() => undefined);
+            if (connRes?.value?.[0]) {
+              existing = connRes.value[0];
+              latestAccounts = latestAccounts.map(acc => acc.id === existing!.id ? existing! : acc);
+              accountsSnapshot.current = latestAccounts;
+              setAccounts(latestAccounts);
+            }
           }
         }
       }

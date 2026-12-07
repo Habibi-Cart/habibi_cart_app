@@ -34,8 +34,10 @@ import {
   CREATION_TASK_SORT_OPTIONS,
   applyTaskUpdateWithCompletionOrder,
   condenseFailureMessage,
+  isInfrastructureFailure,
   isTerminalFailureCode,
   isTerminalTaskFailure,
+  maxInfrastructureRefunds,
   readInitialCreationTaskSort,
   retryCooldownForFailure,
   saveCreationTaskSort,
@@ -56,6 +58,11 @@ import {
   maxEmailFailuresBeforeParking,
   recordEmailFailure
 } from '../../utils/emailFailureHistory';
+import {
+  isProxyDeniedToday,
+  recordProxyDenial,
+  recentlyDeniedProxies
+} from '../../utils/proxyReputation';
 import {
   RETAILERS,
   createPlaceholderAccountGroup,
@@ -604,6 +611,8 @@ export function AccountCreationQueue({
   const retryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const attemptCountRef = useRef<Record<string, number>>({});
   const triedProxiesRef = useRef<Record<string, string[]>>({});
+  // How many infrastructure refunds a task has already used (see isInfrastructureFailure).
+  const infraRefundCountRef = useRef<Record<string, number>>({});
   const stopRequestedRef = useRef(false);
 
   const retailerName = retailerDisplayName(selectedRetailer);
@@ -795,6 +804,8 @@ export function AccountCreationQueue({
     if (!isRetry) {
       attemptCountRef.current[targetTask.id] = 1;
       triedProxiesRef.current[targetTask.id] = targetTask.proxy ? [targetTask.proxy] : [];
+      // A fresh batch starts with a full set of infrastructure refunds.
+      infraRefundCountRef.current[targetTask.id] = 0;
     } else {
       attemptCountRef.current[targetTask.id] = attempt;
     }
@@ -820,6 +831,15 @@ export function AccountCreationQueue({
     }
     setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: startEntry.message }));
     setError('');
+
+    // Surface a known-bad exit before the run instead of after three identical refusals.
+    if (targetTask.proxy && isProxyDeniedToday(targetTask.proxy)) {
+      appendTaskLog(targetTask.id, {
+        timestamp: new Date().toISOString(),
+        stage: 'proxy_reputation',
+        message: `${redactProxyForLogs(targetTask.proxy)} already refused an account today — it will be rotated away if this try fails.`
+      });
+    }
 
     if (!window.desktopApp?.outlook?.startSignupTask) {
       setTimeout(() => {
@@ -1017,20 +1037,34 @@ export function AccountCreationQueue({
     const task = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === taskId);
     const terminal = isTerminalTaskFailure(reason) || isTerminalFailureCode(failureCode);
 
-    if (task && !terminal && currentAttempt < maxTaskAttempts) {
-      const nextAttempt = currentAttempt + 1;
+    // A run the retailer never saw says nothing about the address. Refund it: the same try number
+    // runs again on a different exit, up to maxInfrastructureRefunds times, so one dead endpoint in
+    // the pool can neither burn the account nor eat one of its three tries.
+    const infraFailure = isInfrastructureFailure(reason);
+    const refundsUsed = infraRefundCountRef.current[taskId] ?? 0;
+    const refund = infraFailure && refundsUsed < maxInfrastructureRefunds;
+    const nextAttempt = refund ? currentAttempt : currentAttempt + 1;
+    const triesLeft = refund || currentAttempt < maxTaskAttempts;
+
+    // Remember the exit that failed so later tasks rotate away from it before it comes round again.
+    if (task?.proxy && (infraFailure || failureCode === 'auth_denied')) recordProxyDenial(task.proxy);
+
+    if (task && !terminal && triesLeft) {
+      if (refund) infraRefundCountRef.current[taskId] = refundsUsed + 1;
       attemptCountRef.current[taskId] = nextAttempt;
       retryingTaskIdRef.current = taskId;
       setRetryingTaskId(taskId);
       const cooldownMs = withCooldownJitter(retryCooldownForFailure(failureCode, currentAttempt, retryCooldownMs));
       // CAPTCHA / OTP / SMS failures are not network problems, so retry the same proxy
       // instead of discarding a good exit IP on a challenge that was already solvable.
-      const rotateProxy = shouldRotateProxyForFailure(failureCode);
+      const rotateProxy = shouldRotateProxyForFailure(failureCode) || infraFailure;
 
       const tried = triedProxiesRef.current[taskId] ?? (task.proxy ? [task.proxy] : []);
       if (task.proxy) rememberRotatedProxy(task.proxy);
+      // Exits that already refused an account today go to the back of the rotation queue.
+      const recentlyUsed = [...recentRotatedProxiesRef.current, ...recentlyDeniedProxies()];
       const { nextProxy, resolvedGroupId, rotated } = rotateProxy
-        ? await resolveRotatedProxy(task, tried, proxiesRef.current, recentRotatedProxiesRef.current)
+        ? await resolveRotatedProxy(task, tried, proxiesRef.current, recentlyUsed)
         : { nextProxy: undefined as string | undefined, resolvedGroupId: '', rotated: false };
       if (nextProxy) rememberRotatedProxy(nextProxy);
 
@@ -1064,16 +1098,21 @@ export function AccountCreationQueue({
           : nextProxy
             ? ' & reconnecting proxy'
             : '';
+      const attemptLabel = refund
+        ? `Try ${currentAttempt}/${maxTaskAttempts} repeated — infrastructure failure, try refunded`
+        : `Attempt ${currentAttempt}/${maxTaskAttempts} failed`;
       appendTaskLog(taskId, {
         timestamp: new Date().toISOString(),
         stage: 'retry',
-        message: `Attempt ${currentAttempt}/${maxTaskAttempts} failed (${reason || 'Error'}). Closed browser${proxyNote}. Retrying in ${Math.round(cooldownMs / 1000)}s (Attempt ${nextAttempt}/${maxTaskAttempts})...`
+        message: `${attemptLabel} (${condenseFailureMessage(reason)}). Closed browser${proxyNote}. Retrying in ${Math.round(cooldownMs / 1000)}s as Try ${nextAttempt}/${maxTaskAttempts}...`
       });
       setTaskStatusMessages(prev => ({
         ...prev,
-        [taskId]: rotateProxy
-          ? `Attempt ${currentAttempt}/${maxTaskAttempts} failed — rotating proxy & retrying (${nextAttempt}/${maxTaskAttempts})...`
-          : `Attempt ${currentAttempt}/${maxTaskAttempts} failed — retrying on the same proxy (${nextAttempt}/${maxTaskAttempts})...`
+        [taskId]: refund
+          ? `Try ${currentAttempt}/${maxTaskAttempts} refunded — the proxy never reached Target, retrying on a new proxy...`
+          : rotateProxy
+            ? `Attempt ${currentAttempt}/${maxTaskAttempts} failed — rotating proxy & retrying (${nextAttempt}/${maxTaskAttempts})...`
+            : `Attempt ${currentAttempt}/${maxTaskAttempts} failed — retrying on the same proxy (${nextAttempt}/${maxTaskAttempts})...`
       }));
 
       retryTimeoutRef.current = setTimeout(() => {
@@ -1094,13 +1133,15 @@ export function AccountCreationQueue({
 
     delete attemptCountRef.current[taskId];
     delete triedProxiesRef.current[taskId];
+    delete infraRefundCountRef.current[taskId];
     clearRetryTimer();
 
     // Track the address across runs: a dead email otherwise costs three attempts every batch.
     // `exists` means the address is fine (it already has an account) and `closed` is a user action,
-    // so neither counts towards parking.
+    // so neither counts towards parking. Infrastructure failures never count either — the retailer
+    // never saw that address, so burning it would only throw away a good account.
     const failedEmail = queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === taskId)?.email;
-    const countsTowardParking = failureCode !== 'exists' && failureCode !== 'closed';
+    const countsTowardParking = failureCode !== 'exists' && failureCode !== 'closed' && !infraFailure;
     const failuresSoFar = countsTowardParking
       ? recordEmailFailure(failedEmail, failureCode)
       : emailFailureCount(failedEmail);
@@ -1111,7 +1152,9 @@ export function AccountCreationQueue({
       stage: 'failed',
       message: terminal
         ? `Stopped without retrying: ${condenseFailureMessage(reason)}`
-        : `All ${maxTaskAttempts} attempts failed. Last error: ${condenseFailureMessage(reason)}`
+        : infraFailure
+          ? `Failed after ${maxTaskAttempts} tries. Last error: ${condenseFailureMessage(reason)}. Not parked — this was an infrastructure failure, so the address is still usable.`
+          : `All ${maxTaskAttempts} attempts failed. Last error: ${condenseFailureMessage(reason)}`
     });
     const logsWithParking = justParked
       ? appendTaskLog(taskId, {
@@ -1242,6 +1285,7 @@ export function AccountCreationQueue({
       if (progress.status === 'completed') {
         delete attemptCountRef.current[progress.taskId];
         delete triedProxiesRef.current[progress.taskId];
+        delete infraRefundCountRef.current[progress.taskId];
         clearRetryTimer();
         // A success proves the address is fine again, so drop any parked failure history.
         clearEmailFailure(queueRef.current.groups.flatMap(g => g.tasks).find(t => t.id === progress.taskId)?.email);
@@ -1262,6 +1306,7 @@ export function AccountCreationQueue({
       } else if (progress.status === 'stopped' || progress.stage === 'stopped') {
         delete attemptCountRef.current[progress.taskId];
         delete triedProxiesRef.current[progress.taskId];
+        delete infraRefundCountRef.current[progress.taskId];
         clearRetryTimer();
         if (runningTaskIdRef.current === progress.taskId) runningTaskIdRef.current = '';
         setRunningTaskId(curr => (curr === progress.taskId ? '' : curr));

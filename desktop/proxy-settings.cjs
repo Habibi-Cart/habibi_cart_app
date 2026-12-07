@@ -46,7 +46,7 @@ function importProxies(text, previous, groupId) {
     const proxy = parseProxy(line.trim());
     if (!proxy) {
       issues.push({ line: index + 1, message: 'Invalid proxy or unsupported authentication.' });
-    } else if (entries.some(item => item.server === proxy.server && item.username === proxy.username)) {
+    } else if (entries.some(item => (item.groupId ?? '') === (groupId ?? '') && item.server === proxy.server && item.username === proxy.username)) {
       issues.push({ line: index + 1, message: 'This proxy is already saved.' });
     } else {
       entries.push({ id: randomUUID(), ...proxy, ...(groupId && { groupId }) });
@@ -72,4 +72,4 @@ function browserProxy({ server, username, password }) {
   return { server, ...(username ? { username, password } : {}), bypass: 'localhost,127.0.0.1,[::1]' };
 }
 
-module.exports = { importProxies, publicProxySettings, browserProxy, migrateProxyGroups };
+module.exports = { parseProxy, importProxies, publicProxySettings, browserProxy, migrateProxyGroups };

@@ -10,10 +10,14 @@
 export const emailFailureHistoryStorageKey = 'habibi-account-failure-history';
 /**
  * Counts **failed batches**, not attempts — each batch already spends up to three attempts on the
- * address. Three failed batches is ~9 launches, which is where the two dead addresses in the last
- * stress log landed (≈10 launches each across four runs and a dozen exit IPs).
+ * address, each on a fresh exit IP with a fresh browser profile.
+ *
+ * The policy is burn-and-move-on: one failed batch (all three tries) is enough. Addresses are the
+ * cheap resource; a queue that keeps revisiting a refused address is the expensive one. A run that
+ * never reached the retailer (dead proxy / refused tunnel) is *not* counted — see
+ * `isInfrastructureFailure` — so infrastructure can never burn an address that never had a chance.
  */
-export const maxEmailFailuresBeforeParking = 3;
+export const maxEmailFailuresBeforeParking = 1;
 
 /** Old records expire so a bad week does not blacklist an address forever. */
 const historyMaxAgeMs = 30 * 24 * 60 * 60 * 1000;
