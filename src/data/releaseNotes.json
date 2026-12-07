@@ -1,23 +1,23 @@
 {
-  "version": "2.9.50",
-  "label": "v2.9.50 (Beta)",
-  "intro": "This update adds Costco order scanning and product photos, fixes forwarded Pokémon Center orders, introduces faster incremental inbox scanning with automatic enrollment, persists report date ranges, and hardens Creator queue and Target signup reliability.",
+  "version": "2.9.51",
+  "label": "v2.9.51 (Beta)",
+  "intro": "This update adds 3-attempt automatic proxy failover and creation-IP continuity for Outlook Inbox Connect, allows saving the same proxies across multiple proxy groups, and strengthens Target retry escalation and dead-proxy refunding.",
   "highlights": [
     [
-      "Costco & Pokémon Center order scanning",
-      "Added Costco order lifecycle and AVIF product photo support, fixed Samsung/mobile single-line forwarded headers and split-line Pokémon Center item summaries, and made shipped-only orders appear directly in Confirmed orders and Dashboard."
+      "Outlook Inbox Connect 3-try proxy failover",
+      "Inbox Connect now automatically rotates through up to 3 proxies in your group when a proxy tunnel fails or times out, auto-recovers removed or moved proxy assignments, rolls back dead assignments without ever falling back to Direct, and surfaces the exact host:port and error code."
     ],
     [
-      "Faster incremental scanning & auto-enrollment",
-      "Newly connected Outlook and IMAP inboxes are now enrolled in order scanning automatically, IMAP scans track UID watermarks so previously scanned mail is skipped unless Rescan chosen history is enabled, oversized emails truncate safely, and iCloud evening timezone misses are fixed."
+      "Create-to-Connect IP continuity & multi-group proxies",
+      "Connecting an Outlook account from Create Emails now starts on the exact proxy IP that created the email, automatically re-links recreated proxy groups, and allows adding the same proxy across multiple proxy groups."
     ],
     [
-      "Saved Dashboard, Finance & Analyzer date ranges",
-      "Dashboard, Finance, and Analyzer now remember your last selected date range across restarts while keeping relative presets like Past 7 days current each day."
+      "Dead-proxy try refunds & proxy reputation",
+      "Retailer tasks no longer lose one of their 3 attempts or get parked when a dead proxy fails before reaching the site, and refused or dead exit IPs are remembered for 12 hours so later tasks rotate away from them automatically."
     ],
     [
-      "Creator queue controls & reliability",
-      "Added Move to group and fixed multi-select bulk actions in Email/Account Creator, prevented PKC group focus jumps during Target runs, added cross-task proxy rotation, rate-limit queue backoff, repeat-failure parking, and faster Target auth-error reporting without retry collisions."
+      "Per-attempt Target browser escalation",
+      "Target retries now escalate browser settings on Try 2 (full cookie/storage compatibility for gsp.target.com) and Try 3 (warm-up browsing before sign-in) instead of repeating the exact same session profile."
     ]
   ]
 }
