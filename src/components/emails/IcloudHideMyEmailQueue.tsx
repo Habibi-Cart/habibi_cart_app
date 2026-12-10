@@ -261,13 +261,25 @@ export function IcloudHideMyEmailQueue({
           return next;
         });
         setTwoFaPrompt(current => (current?.accountId === accountId ? null : current));
+        const msgLower = (progress.message || '').toLowerCase();
+        const clearSession =
+          progress.status === 'failed' &&
+          (msgLower.includes('sign-in') ||
+            msgLower.includes('sign in') ||
+            msgLower.includes('signed out') ||
+            msgLower.includes('could not open icloud+ hide my email'));
         const nextGroups = queueRef.current.groups.map(g =>
           g.id === owningGroup.id
             ? {
                 ...g,
                 accounts: g.accounts.map(a =>
                   a.id === accountId
-                    ? { ...a, lastStatusMessage: progress.message, lastLogs: updatedLogs }
+                    ? {
+                        ...a,
+                        sessionConnected: clearSession ? false : a.sessionConnected,
+                        lastStatusMessage: progress.message,
+                        lastLogs: updatedLogs
+                      }
                     : a
                 )
               }
@@ -519,7 +531,7 @@ export function IcloudHideMyEmailQueue({
       g.id === group.id ? { ...g, accounts: g.accounts.filter(a => a.id !== account.id) } : g
     );
     if (save(nextGroups)) {
-      showToast(`Removed Apple account ${account.email}.`);
+      showToast(`Removed Apple account ${account.email}. Completed Hide My Emails were kept.`);
     }
   }
 
@@ -1310,7 +1322,13 @@ export function IcloudHideMyEmailQueue({
             email: viewingLogsAccount.email,
             proxy: viewingLogsAccount.proxy,
             proxyGroupId: viewingLogsAccount.proxyGroupId,
-            status: viewingLogsAccount.sessionConnected ? 'completed' : 'pending',
+            status:
+              statusStages[viewingLogsAccount.id] === 'failed' ||
+              viewingLogsAccount.lastLogs?.[viewingLogsAccount.lastLogs.length - 1]?.stage === 'failed'
+                ? 'failed'
+                : viewingLogsAccount.sessionConnected
+                  ? 'completed'
+                  : 'pending',
             lastStatusMessage: viewingLogsAccount.lastStatusMessage,
             lastLogs: viewingLogsAccount.lastLogs
           }}
@@ -1333,6 +1351,8 @@ export function IcloudHideMyEmailQueue({
           }}
         />
       )}
+
+      {menu.menu}
     </>
   );
 }

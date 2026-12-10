@@ -1,23 +1,19 @@
 {
-  "version": "2.9.52",
-  "label": "v2.9.52 (Beta)",
-  "intro": "This update introduces the Apple iCloud+ Hide My Email creator with persistent sessions and 2FA code prompts, adds Walmart account creation with GearSMS support, adds Proxy Group selection for bulk-imported retailer emails, and connects Walmart and Hide My Email counts to Discord.",
+  "version": "2.9.53",
+  "label": "v2.9.53 (Beta)",
+  "intro": "This update improves Apple iCloud+ Hide My Email sign-in reliability, fixes context menus on Apple accounts and completed emails, and cleans up cooldown status logs to show the exact next creation time.",
   "highlights": [
     [
-      "Apple iCloud+ Hide My Email Creator",
-      "Switch between Outlook and Apple from the new top Email Providers strip in Create Emails. Connect your Apple ID with email, password, and proxy, complete Apple 2FA in a compact verification popup, and automatically create up to 5 Hide My Emails per hour (1 every 12 minutes) under \"Habibi Cart\" with persistent sessions and right-click Clear Cookies."
+      "Apple iCloud+ Hide My Email Sign-In & Navigation",
+      "Strictly detects logged-out iCloud splash screens instead of matching promo text, automatically returns to the main iCloud sign-in screen when needed, and matches the recorded Hide My Email header menu and label field."
     ],
     [
-      "Walmart Account Creator & GearSMS",
-      "Added Walmart to Create Accounts alongside GearSMS SMS verification support, plus automatic Windows and macOS browser fallbacks and live Discord stats tracking."
+      "Context Menus & Account Deletion Safety",
+      "Fixed right-click and three-dot menus on connected Apple accounts and completed Hide My Emails, and ensured deleting an Apple account always keeps its created Hide My Emails intact."
     ],
     [
-      "Bulk Retail Email Proxy Group Selection",
-      "Importing emails via From Created Emails in Create Accounts now lets you choose a Proxy Group (or Direct) to distribute across all selected emails, and includes created Apple Hide My Email groups."
-    ],
-    [
-      "Windows & macOS Parity",
-      "Added Python 3.9+ compatibility, fixed Windows off-screen Firefox window tracking, and verified both Windows and universal macOS staging bundles."
+      "Clean Cooldown Logs with Next Run Time",
+      "Replaced repeating 10-second cooldown log spam with a single log showing the cooldown duration and exact local time the next Hide My Email will be created, plus accurate failed status reporting in exported logs."
     ]
   ]
 }

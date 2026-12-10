@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -413,7 +414,16 @@ def _format_wait(seconds: float) -> str:
     mins, secs = divmod(total, 60)
     if mins == 0:
         return f"{secs}s"
+    if secs == 0:
+        return f"{mins}m"
     return f"{mins}m {secs:02d}s"
+
+
+def _format_local_clock(epoch_seconds: float) -> str:
+    dt = datetime.fromtimestamp(epoch_seconds)
+    hour = dt.hour % 12 or 12
+    ampm = "AM" if dt.hour < 12 else "PM"
+    return f"{hour}:{dt.minute:02d} {ampm}"
 
 
 def _consume_two_fa_code(code_path: Path) -> str | None:
@@ -468,67 +478,102 @@ def _enter_verification_code(auth_frame, page, digits: str):
         page.keyboard.type(digits)
 
 
+SIGN_IN_SELECTORS = [
+    'ui-button:has-text("Sign In")',
+    'button:has-text("Sign In")',
+    '[role="button"]:has-text("Sign In")',
+    'a:has-text("Sign In")',
+]
+
+
+def _has_sign_in_prompt(page) -> bool:
+    _, sign_in_btn = _find_in_frames(page, SIGN_IN_SELECTORS)
+    if sign_in_btn is not None:
+        return True
+    _, auth_input = _find_in_frames(
+        page,
+        ['#account_name_text_field', '#password_text_field', 'input[aria-label*="Verification Code Digit 1" i]'],
+        url_hint="idmsa.apple.com",
+    )
+    return auth_input is not None
+
+
 def _is_signed_in_icloud(page) -> bool:
+    """Strictly verify an authenticated iCloud session (never match logged-out promo text)."""
+    if _has_sign_in_prompt(page):
+        return False
+    if _find_frame_by_url(page, "idmsa.apple.com") is not None:
+        return False
     if _find_frame_by_url(page, "applications/hidemyemail") is not None:
         return True
     if _find_frame_by_url(page, "applications/mail2") is not None:
         return True
-    _, sign_in_btn = _find_in_frames(page, [
-        'ui-button:has-text("Sign In")',
-        'button:has-text("Sign In")',
+    # Authenticated iCloud dashboard header controls (only rendered once signed in)
+    _, auth_header = _find_in_frames(page, [
+        'header ui-button[aria-label*="Quick Actions" i]',
+        'header ui-button[aria-label*="Account Settings" i]',
+        'header ui-button[aria-label*="App Launcher" i]',
     ])
-    if sign_in_btn is not None:
-        return False
-    _, auth_input = _find_in_frames(page, ['#account_name_text_field', '#password_text_field'], url_hint="idmsa.apple.com")
-    if auth_input is not None:
-        return False
-    _, signed_in_marker = _find_in_frames(page, [
-        'text=Hide My Email',
-        'text=iCloud+',
-        'ui-main-pane > header',
-        'button[aria-label*="Account" i]',
-    ])
-    return signed_in_marker is not None
+    return auth_header is not None
 
 
 def _ensure_signed_in(page, email: str, password: str, two_fa_code_path: Path):
-    report_status("opening", "Opening iCloud...")
+    report_status("opening", "Opening iCloud Mail...")
     page.goto("https://www.icloud.com/mail/", wait_until="domcontentloaded", timeout=60000)
 
-    # Wait up to 12s to determine whether saved session cookies already sign us in
-    deadline = time.monotonic() + 12.0
-    needs_sign_in = False
+    # Wait up to 15s for either the logged-out "Sign In" button / auth iframe OR
+    # an authenticated mail2/hidemyemail iframe from saved session cookies.
+    deadline = time.monotonic() + 15.0
+    sign_in_btn = None
+    auth_visible = False
     while time.monotonic() < deadline:
+        _, sign_in_btn = _find_in_frames(page, SIGN_IN_SELECTORS)
+        _, auth_email = _find_in_frames(page, ['#account_name_text_field'], url_hint="idmsa.apple.com")
+        if sign_in_btn is not None or auth_email is not None:
+            auth_visible = auth_email is not None
+            break
         if _is_signed_in_icloud(page):
             report_status("session_connected", f"Restored saved iCloud session for {email}.")
             return
-        _, sign_in_btn = _find_in_frames(page, [
-            'ui-button:has-text("Sign In")',
-            'button:has-text("Sign In")',
-        ])
-        _, auth_email = _find_in_frames(page, ['#account_name_text_field'], url_hint="idmsa.apple.com")
-        if sign_in_btn is not None or auth_email is not None:
-            needs_sign_in = True
-            break
-        _safe_wait(page, 500)
+        _safe_wait(page, 400)
 
-    if not needs_sign_in and _is_signed_in_icloud(page):
+    # If /mail/ landed on an unexpected page without Sign In or an active session,
+    # fall back to the main https://www.icloud.com/ home page to click Sign In.
+    if sign_in_btn is None and not auth_visible and not _is_signed_in_icloud(page):
+        report_status("opening", "Returning to main iCloud page to sign in...")
+        page.goto("https://www.icloud.com/", wait_until="domcontentloaded", timeout=60000)
+        fallback_deadline = time.monotonic() + 12.0
+        while time.monotonic() < fallback_deadline:
+            _, sign_in_btn = _find_in_frames(page, SIGN_IN_SELECTORS)
+            _, auth_email = _find_in_frames(page, ['#account_name_text_field'], url_hint="idmsa.apple.com")
+            if sign_in_btn is not None or auth_email is not None:
+                auth_visible = auth_email is not None
+                break
+            if _is_signed_in_icloud(page):
+                report_status("session_connected", f"Restored saved iCloud session for {email}.")
+                return
+            _safe_wait(page, 400)
+
+    if sign_in_btn is None and not auth_visible and _is_signed_in_icloud(page):
         report_status("session_connected", f"Restored saved iCloud session for {email}.")
         return
 
     report_status("signing_in", f"Signing into Apple account {email}...")
-    _, sign_in_btn = _find_in_frames(page, [
-        'ui-button:has-text("Sign In")',
-        'button:has-text("Sign In")',
-    ])
-    if sign_in_btn is not None:
-        sign_in_btn.click(timeout=10000)
+    if sign_in_btn is not None and not auth_visible:
+        try:
+            sign_in_btn.scroll_into_view_if_needed(timeout=4000)
+        except Exception:
+            pass
+        try:
+            sign_in_btn.click(timeout=10000)
+        except Exception:
+            sign_in_btn.click(timeout=10000, force=True)
         _sleep(0.8, 1.5)
 
     # Wait for Apple auth iframe (#account_name_text_field)
     auth_frame = None
     email_input = None
-    deadline = time.monotonic() + 25.0
+    deadline = time.monotonic() + 30.0
     while time.monotonic() < deadline:
         auth_frame, email_input = _find_in_frames(page, ['#account_name_text_field'], url_hint="idmsa.apple.com")
         if email_input is not None:
@@ -536,6 +581,14 @@ def _ensure_signed_in(page, email: str, password: str, two_fa_code_path: Path):
         if _is_signed_in_icloud(page):
             report_status("session_connected", f"Connected to iCloud as {email}.")
             return
+        # If Sign In button is still sitting on screen, click it once more
+        _, retry_btn = _find_in_frames(page, SIGN_IN_SELECTORS)
+        if retry_btn is not None:
+            try:
+                retry_btn.click(timeout=5000, force=True)
+                _sleep(0.8, 1.2)
+            except Exception:
+                pass
         _safe_wait(page, 400)
 
     if email_input is None or auth_frame is None:
@@ -661,22 +714,34 @@ def _ensure_signed_in(page, email: str, password: str, two_fa_code_path: Path):
     raise RuntimeError("iCloud sign-in did not complete in time.")
 
 
-def _open_hide_my_email_frame(page):
+def _open_hide_my_email_frame(page, email: str = "", password: str = "", two_fa_code_path: Path | None = None):
     """Ensure the Hide My Email app iframe (applications/hidemyemail) is open and return it."""
     hme_frame = _find_frame_by_url(page, "applications/hidemyemail")
     if hme_frame is not None:
         return hme_frame
 
-    # Try opening via the header quick-actions '+' menu if on mail2, otherwise go straight to /icloudplus/
+    # If we ended up on a logged-out page, go back to /mail/ and sign in first
+    if _has_sign_in_prompt(page) and email and password and two_fa_code_path is not None:
+        _ensure_signed_in(page, email, password, two_fa_code_path)
+
+    # First try opening via the header quick-actions '+' menu on mail2 (matches the recording)
     mail_frame = _find_frame_by_url(page, "applications/mail2")
     if mail_frame is not None:
         try:
-            plus_btn = _first_visible(mail_frame, [
-                'ui-main-pane > header > div:nth-of-type(2) > ui-button:nth-of-type(2)',
-                'header ui-button[aria-label*="Quick Actions" i]',
-                'header ui-button[aria-label*="Apps" i]',
-            ])
+            plus_btn = None
+            wait_plus = time.monotonic() + 8.0
+            while time.monotonic() < wait_plus:
+                mail_frame = _find_frame_by_url(page, "applications/mail2") or mail_frame
+                plus_btn = _first_visible(mail_frame, [
+                    'ui-main-pane > header > div:nth-of-type(2) > ui-button:nth-of-type(2)',
+                    'header ui-button[aria-label*="Quick Actions" i]',
+                    'header ui-button[aria-label*="Apps" i]',
+                ])
+                if plus_btn is not None:
+                    break
+                _safe_wait(page, 400)
             if plus_btn is not None:
+                report_status("navigating", "Opening Hide My Email from iCloud header menu...")
                 plus_btn.click(timeout=5000)
                 _sleep(0.5, 1.0)
                 menu_item = _first_visible(page, [
@@ -685,7 +750,12 @@ def _open_hide_my_email_frame(page):
                 ])
                 if menu_item is not None:
                     menu_item.click(timeout=5000)
-                    _sleep(1.5, 2.5)
+                    wait_end = time.monotonic() + 12.0
+                    while time.monotonic() < wait_end:
+                        hme_frame = _find_frame_by_url(page, "applications/hidemyemail")
+                        if hme_frame is not None:
+                            return hme_frame
+                        _safe_wait(page, 400)
         except Exception:
             pass
 
@@ -701,6 +771,14 @@ def _open_hide_my_email_frame(page):
         hme_frame = _find_frame_by_url(page, "applications/hidemyemail")
         if hme_frame is not None:
             return hme_frame
+        if _has_sign_in_prompt(page):
+            if email and password and two_fa_code_path is not None:
+                _ensure_signed_in(page, email, password, two_fa_code_path)
+                page.goto("https://www.icloud.com/icloudplus/", wait_until="domcontentloaded", timeout=60000)
+                deadline = time.monotonic() + 25.0
+                clicked_card = False
+                continue
+            raise RuntimeError("iCloud session is signed out. Sign in required.")
         if not clicked_card:
             _, card = _find_in_frames(page, [
                 'button:has-text("Hide My Email")',
@@ -769,8 +847,14 @@ def _extract_email_from_json(obj) -> str | None:
     return None
 
 
-def _create_single_hide_my_email(page, label: str) -> str:
-    hme_frame = _open_hide_my_email_frame(page)
+def _create_single_hide_my_email(
+    page,
+    label: str,
+    email: str = "",
+    password: str = "",
+    two_fa_code_path: Path | None = None,
+) -> str:
+    hme_frame = _open_hide_my_email_frame(page, email, password, two_fa_code_path)
 
     captured = {"generated": None, "reserved": None, "error": None}
 
@@ -844,6 +928,7 @@ def _create_single_hide_my_email(page, label: str) -> str:
             if captured["error"]:
                 raise RuntimeError(f"Apple Hide My Email generate error: {captured['error']}")
             label_input = _first_visible(hme_frame, [
+                'input[name="hme-label"]',
                 'input[id^="form-textbox-"]',
                 'input[placeholder*="Label" i]',
                 'input[aria-label*="Label" i]',
@@ -1034,28 +1119,25 @@ def run_icloud_hme(config: dict):
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
         _ensure_signed_in(page, email, password, two_fa_code_path)
-        _open_hide_my_email_frame(page)
+        _open_hide_my_email_frame(page, email, password, two_fa_code_path)
 
         while True:
             wait_sec, hourly_count = _compute_next_delay_seconds(timestamps)
             if wait_sec > 0:
+                next_at = _format_local_clock(time.time() + wait_sec)
+                report_status(
+                    "cooldown",
+                    f"Cooldown for {_format_wait(wait_sec)} — next HME at {next_at} ({hourly_count}/{MAX_PER_HOUR} this hour).",
+                )
                 deadline = time.monotonic() + wait_sec
-                last_emit = 0.0
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    now_m = time.monotonic()
-                    if (now_m - last_emit) >= 10.0 or last_emit == 0.0:
-                        last_emit = now_m
-                        report_status(
-                            "cooldown",
-                            f"Rate limit (5/hr): next Hide My Email in {_format_wait(remaining)} ({hourly_count}/{MAX_PER_HOUR} this hour).",
-                        )
                     _safe_wait(page, int(min(1000, max(200, remaining * 1000))))
 
             try:
-                created_email = _create_single_hide_my_email(page, label)
+                created_email = _create_single_hide_my_email(page, label, email, password, two_fa_code_path)
             except Exception as exc:
                 msg = str(exc)
                 low = msg.lower()
@@ -1064,13 +1146,15 @@ def run_icloud_hme(config: dict):
                 if any(k in low for k in ("limit", "too many", "try again later", "429", "rate")):
                     # Back off 15 minutes on an Apple-side hourly limit response
                     backoff = 15 * 60.0
-                    report_status("cooldown", f"Apple hourly limit reached ({msg}). Waiting {_format_wait(backoff)}...")
+                    next_at = _format_local_clock(time.time() + backoff)
+                    report_status(
+                        "cooldown",
+                        f"Apple rate limit reached — cooldown for {_format_wait(backoff)}, next HME at {next_at}.",
+                    )
                     end_backoff = time.monotonic() + backoff
                     while time.monotonic() < end_backoff:
                         rem = end_backoff - time.monotonic()
-                        if int(rem) % 15 == 0:
-                            report_status("cooldown", f"Waiting for Apple rate limit ({_format_wait(rem)} remaining)...")
-                        _safe_wait(page, 1000)
+                        _safe_wait(page, int(min(1000, max(200, rem * 1000))))
                     continue
                 raise
 
@@ -1081,7 +1165,7 @@ def run_icloud_hme(config: dict):
             report_hme_created(created_email, label, int(now_s * 1000))
             report_status(
                 "hme_created",
-                f"Created {created_email} ({len(timestamps)}/{MAX_PER_HOUR} this hour). Next in 12m 00s.",
+                f"Created {created_email} ({len(timestamps)}/{MAX_PER_HOUR} this hour).",
             )
     finally:
         if kind is not None:
