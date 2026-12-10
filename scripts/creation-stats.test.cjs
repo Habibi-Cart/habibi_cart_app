@@ -55,9 +55,9 @@ test('creation stats supports every creation type', async t => {
     return new Response('{}', { status: 200 });
   });
   const report = createCreationStatsReporter({ fetch, token });
-  for (const [index, type] of ['outlook', 'target', 'topps', 'riot', 'pbandai', 'pokemoncenter'].entries()) {
+  for (const [index, type] of ['outlook', 'target', 'topps', 'riot', 'pbandai', 'pokemoncenter', 'walmart', 'icloud'].entries()) {
     const id = `4fa15438-7fe7-4f43-b3f8-3c9376fc49e${index}`;
     assert.deepEqual(await report({ eventId: id, type }), { sent: true });
   }
-  assert.deepEqual(seen, ['outlook', 'target', 'topps', 'riot', 'pbandai', 'pokemoncenter']);
+  assert.deepEqual(seen, ['outlook', 'target', 'topps', 'riot', 'pbandai', 'pokemoncenter', 'walmart', 'icloud']);
 });

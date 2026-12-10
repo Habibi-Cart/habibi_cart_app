@@ -129,6 +129,10 @@ test('Mac and Windows staging contain only bundled runtimes, dashboard assets an
       assert.ok(main.includes('Mac DMG'));
       const helper = gzipSync(await readFile(path.join(root,'desktop/outlook-login-task.py')), { level: 9 }).toString('base64');
       assert.equal(main.includes(helper), true);
+      const walmartHelper = gzipSync(await readFile(path.join(root,'desktop/walmart-signup-task.py')), { level: 9 }).toString('base64');
+      assert.equal(main.includes(walmartHelper), true);
+      const icloudHelper = gzipSync(await readFile(path.join(root,'desktop/icloud-hme-task.py')), { level: 9 }).toString('base64');
+      assert.equal(main.includes(icloudHelper), true);
       assert.ok(!(await readdir(path.join(stage,'dist/assets'))).some(file=>file.endsWith('.map')));
     } finally { await removeDesktopStage(stage); }
   }

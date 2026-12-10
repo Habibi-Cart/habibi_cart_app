@@ -1,23 +1,23 @@
 {
-  "version": "2.9.51",
-  "label": "v2.9.51 (Beta)",
-  "intro": "This update adds 3-attempt automatic proxy failover and creation-IP continuity for Outlook Inbox Connect, allows saving the same proxies across multiple proxy groups, and strengthens Target retry escalation and dead-proxy refunding.",
+  "version": "2.9.52",
+  "label": "v2.9.52 (Beta)",
+  "intro": "This update introduces the Apple iCloud+ Hide My Email creator with persistent sessions and 2FA code prompts, adds Walmart account creation with GearSMS support, adds Proxy Group selection for bulk-imported retailer emails, and connects Walmart and Hide My Email counts to Discord.",
   "highlights": [
     [
-      "Outlook Inbox Connect 3-try proxy failover",
-      "Inbox Connect now automatically rotates through up to 3 proxies in your group when a proxy tunnel fails or times out, auto-recovers removed or moved proxy assignments, rolls back dead assignments without ever falling back to Direct, and surfaces the exact host:port and error code."
+      "Apple iCloud+ Hide My Email Creator",
+      "Switch between Outlook and Apple from the new top Email Providers strip in Create Emails. Connect your Apple ID with email, password, and proxy, complete Apple 2FA in a compact verification popup, and automatically create up to 5 Hide My Emails per hour (1 every 12 minutes) under \"Habibi Cart\" with persistent sessions and right-click Clear Cookies."
     ],
     [
-      "Create-to-Connect IP continuity & multi-group proxies",
-      "Connecting an Outlook account from Create Emails now starts on the exact proxy IP that created the email, automatically re-links recreated proxy groups, and allows adding the same proxy across multiple proxy groups."
+      "Walmart Account Creator & GearSMS",
+      "Added Walmart to Create Accounts alongside GearSMS SMS verification support, plus automatic Windows and macOS browser fallbacks and live Discord stats tracking."
     ],
     [
-      "Dead-proxy try refunds & proxy reputation",
-      "Retailer tasks no longer lose one of their 3 attempts or get parked when a dead proxy fails before reaching the site, and refused or dead exit IPs are remembered for 12 hours so later tasks rotate away from them automatically."
+      "Bulk Retail Email Proxy Group Selection",
+      "Importing emails via From Created Emails in Create Accounts now lets you choose a Proxy Group (or Direct) to distribute across all selected emails, and includes created Apple Hide My Email groups."
     ],
     [
-      "Per-attempt Target browser escalation",
-      "Target retries now escalate browser settings on Try 2 (full cookie/storage compatibility for gsp.target.com) and Try 3 (warm-up browsing before sign-in) instead of repeating the exact same session profile."
+      "Windows & macOS Parity",
+      "Added Python 3.9+ compatibility, fixed Windows off-screen Firefox window tracking, and verified both Windows and universal macOS staging bundles."
     ]
   ]
 }

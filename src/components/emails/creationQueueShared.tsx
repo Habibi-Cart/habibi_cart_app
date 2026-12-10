@@ -54,7 +54,43 @@ export function RetailerBrandIcon({ retailer, size = 22 }: { retailer: RetailerI
       </svg>
     );
   }
+  if (retailer === 'walmart') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" fill="#0071dc" />
+        <g stroke="#ffc220" strokeWidth="2.2" strokeLinecap="round">
+          <line x1="12" y1="6.2" x2="12" y2="9.3" />
+          <line x1="12" y1="14.7" x2="12" y2="17.8" />
+          <line x1="7" y1="9.1" x2="9.7" y2="10.7" />
+          <line x1="14.3" y1="13.3" x2="17" y2="14.9" />
+          <line x1="17" y1="9.1" x2="14.3" y2="10.7" />
+          <line x1="9.7" y1="13.3" x2="7" y2="14.9" />
+        </g>
+      </svg>
+    );
+  }
   return <ShoppingBag size={Math.max(14, size - 4)} aria-hidden="true" />;
+}
+
+export function EmailCreatorProviderIcon({ provider, size = 22 }: { provider: 'outlook' | 'apple'; size?: number }) {
+  if (provider === 'apple') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" fill="#111827" />
+        <path
+          d="M15.1 12.65c-.02-1.62 1.32-2.4 1.38-2.44-.75-1.1-1.92-1.25-2.34-1.27-.99-.1-1.94.59-2.44.59-.51 0-1.29-.58-2.12-.56-1.09.02-2.1.63-2.66 1.61-1.14 1.98-.29 4.91.81 6.51.54.78 1.19 1.66 2.04 1.63.82-.03 1.13-.53 2.12-.53.99 0 1.27.53 2.13.51.88-.02 1.44-.8 1.98-1.58.62-.91.88-1.79.89-1.84-.02-.01-1.77-.68-1.79-2.63Zm-1.63-4.82c.45-.55.76-1.31.67-2.08-.65.03-1.45.44-1.91.98-.42.49-.79 1.27-.69 2.02.73.06 1.48-.37 1.93-.92Z"
+          fill="#ffffff"
+        />
+      </svg>
+    );
+  }
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" fill="#0078d4" />
+      <rect x="6" y="7.5" width="12" height="9" rx="1.6" stroke="#ffffff" strokeWidth="1.8" />
+      <path d="M6.8 8.4 12 12.6l5.2-4.2" stroke="#ffffff" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
 }
 
 export const staggerStorageKey = 'habibi-email-creation-stagger-sec';

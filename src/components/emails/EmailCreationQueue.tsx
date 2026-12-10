@@ -38,6 +38,13 @@ import {
   type CreationTaskSortMode
 } from '../../utils/creationTaskSort';
 import {
+  formatLiveTaskStage,
+  formatRetryTaskStatus,
+  formatSavedTaskStatus,
+  formatTaskOutcomeStatus,
+  isManualActionStage
+} from '../../utils/creationTaskStatus';
+import {
   MoveTasksToGroupDialog,
   RetailerBrandIcon,
   assignProxyGroupToTasks,
@@ -2051,12 +2058,12 @@ export function EmailCreationQueue({
       taskLogsRef.current = { ...taskLogsRef.current, [targetTask.id]: [startEntry] };
       setTaskLogs(prev => ({ ...prev, [targetTask.id]: [startEntry] }));
     }
-    setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: startEntry.message }));
+    setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: 'Opening Browser' }));
     setError('');
 
     if (!window.desktopApp?.outlook?.startSignupTask) {
       setTimeout(() => {
-        setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: 'Desktop app required for automated browser.' }));
+        setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: 'Failed · Setup Required' }));
         runningTaskIdRef.current = '';
         setRunningTaskId('');
         if (isQueueActiveRef.current && !stopRequestedRef.current) {
@@ -2263,9 +2270,11 @@ export function EmailCreationQueue({
       appendTaskLog(taskId, retryEntry);
       setTaskStatusMessages(prev => ({
         ...prev,
-        [taskId]: rotateProxy
-          ? `Attempt ${currentAttempt}/${maxTaskAttempts} failed — rotating proxy & retrying (${nextAttempt}/${maxTaskAttempts})...`
-          : `Attempt ${currentAttempt}/${maxTaskAttempts} failed — retrying on the same proxy (${nextAttempt}/${maxTaskAttempts})...`
+        [taskId]: formatRetryTaskStatus({
+          nextAttempt,
+          maxAttempts: maxTaskAttempts,
+          rotateProxy
+        })
       }));
 
       retryTimeoutRef.current = setTimeout(() => {
@@ -2305,9 +2314,12 @@ export function EmailCreationQueue({
     updateTaskInQueue(taskId, t => ({
       ...t,
       status: 'failed',
-      lastStatusMessage: terminal
-        ? (reason || 'Signup failed')
-        : `Failed after ${maxTaskAttempts} tries: ${reason || 'Signup failed'}`,
+      lastStatusMessage: formatTaskOutcomeStatus({
+        status: 'failed',
+        reason,
+        code: failureCode,
+        kind: 'email'
+      }),
       lastLogs: finalLogs
     }));
     if (isQueueActiveRef.current && !stopRequestedRef.current) {
@@ -2383,11 +2395,6 @@ export function EmailCreationQueue({
 
       const nextLogs = appendTaskLog(progress.taskId, entry);
 
-      if (progress.stage !== 'log' && progress.stage !== 'stderr') {
-        setTaskStatusMessages(prev => ({ ...prev, [progress.taskId]: progress.message }));
-        setTaskStatusStages(prev => ({ ...prev, [progress.taskId]: progress.stage || 'info' }));
-      }
-
       if (progress.status === 'completed') {
         delete attemptCountRef.current[progress.taskId];
         delete triedProxiesRef.current[progress.taskId];
@@ -2400,7 +2407,7 @@ export function EmailCreationQueue({
           ...t,
           status: 'completed',
           completedAt: Date.now(),
-          lastStatusMessage: progress.message,
+          lastStatusMessage: formatTaskOutcomeStatus({ status: 'completed', kind: 'email' }),
           lastLogs: nextLogs
         }));
         if (isQueueActiveRef.current && !stopRequestedRef.current) {
@@ -2418,9 +2425,15 @@ export function EmailCreationQueue({
         setRunningTaskId(curr => (curr === progress.taskId ? '' : curr));
         updateTaskInQueue(progress.taskId, t => ({
           ...t,
-          lastStatusMessage: progress.message,
+          lastStatusMessage: formatTaskOutcomeStatus({ status: 'stopped', kind: 'email' }),
           lastLogs: nextLogs
         }));
+      } else {
+        const liveLabel = formatLiveTaskStage(progress.stage, progress.message, 'email');
+        if (liveLabel) {
+          setTaskStatusMessages(prev => ({ ...prev, [progress.taskId]: liveLabel }));
+          setTaskStatusStages(prev => ({ ...prev, [progress.taskId]: progress.stage || 'info' }));
+        }
       }
     });
     return () => unsub?.();
@@ -3116,6 +3129,7 @@ export function EmailCreationQueue({
                     <Loader2 size={14} className="animate-spin text-amber-600 dark:text-amber-400 flex-none" aria-hidden="true" />
                     <span className="text-amber-900 dark:text-amber-200 truncate">
                       Running (1 at a time): <strong>{runningTask?.email ?? 'Active task'}</strong>
+                      {runningTaskId && taskStatusMessages[runningTaskId] ? ` · ${taskStatusMessages[runningTaskId]}` : ''}
                       {queuedTaskIds.length > 0 ? ` · ${queuedTaskIds.length} queued (stagger: ${staggerSeconds}s)` : ''}
                     </span>
                   </>
@@ -3126,7 +3140,7 @@ export function EmailCreationQueue({
                   <button
                     type="button"
                     className={`email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1 ${
-                      taskStatusStages[runningTaskId] === 'captcha_manual' || taskStatusStages[runningTaskId] === 'code_manual'
+                      isManualActionStage(taskStatusStages[runningTaskId])
                         ? 'email-primary'
                         : ''
                     }`}
@@ -3343,7 +3357,7 @@ export function EmailCreationQueue({
                               <button
                                 type="button"
                                 className={`text-[11px] flex-none ml-1 cursor-pointer hover:underline ${
-                                  taskStatusStages[task.id] === 'captcha_manual' || taskStatusStages[task.id] === 'code_manual'
+                                  isManualActionStage(taskStatusStages[task.id])
                                     ? 'font-bold text-amber-700 dark:text-amber-300 underline'
                                     : 'text-violet-600 dark:text-violet-400'
                                 }`}
@@ -3445,20 +3459,23 @@ export function EmailCreationQueue({
                             )}
                           </div>
                         )}
-                        {runningTaskId !== task.id && !isConnectingAccount && task.lastStatusMessage && !(task.status === 'completed' && isConnectedAccount) && (
-                          <div className={`text-xs flex items-center gap-1.5 mt-1 ${task.status === 'failed' ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'}`}>
-                            <span className="truncate max-w-[460px]" title={task.lastStatusMessage}>{task.lastStatusMessage}</span>
-                            {((taskLogs[task.id]?.length ?? 0) > 0 || (task.lastLogs?.length ?? 0) > 0) && (
-                              <button
-                                type="button"
-                                className="text-[11px] text-violet-600 dark:text-violet-400 hover:underline flex-none cursor-pointer"
-                                onClick={() => setViewingLogsTaskId(task.id)}
-                              >
-                                View logs
-                              </button>
-                            )}
-                          </div>
-                        )}
+                        {runningTaskId !== task.id && !isConnectingAccount && task.lastStatusMessage && !(task.status === 'completed' && isConnectedAccount) && (() => {
+                          const savedSummary = formatSavedTaskStatus(task.status, task.lastStatusMessage, 'email');
+                          return (
+                            <div className={`text-xs flex items-center gap-1.5 mt-1 ${task.status === 'failed' ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                              <span className="truncate max-w-[460px]" title={savedSummary}>{savedSummary}</span>
+                              {((taskLogs[task.id]?.length ?? 0) > 0 || (task.lastLogs?.length ?? 0) > 0) && (
+                                <button
+                                  type="button"
+                                  className="text-[11px] text-violet-600 dark:text-violet-400 hover:underline flex-none cursor-pointer"
+                                  onClick={() => setViewingLogsTaskId(task.id)}
+                                >
+                                  View logs
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="email-col-date">
                         {(() => {

@@ -4,7 +4,9 @@ const TYPES = {
   topps: { channelId: '1577117297477292214', label: 'Topps Accounts' },
   riot: { channelId: '1577117299284905994', label: 'Riot Accounts' },
   pbandai: { channelId: '1577117300207652946', label: 'Bandai Accounts' },
-  pokemoncenter: { channelId: '1577787981635518585', label: 'PKC Newsletter' }
+  pokemoncenter: { channelId: '1577787981635518585', label: 'PKC Newsletter' },
+  walmart: { channelId: '1579621367245181058', label: 'Walmart Accounts' },
+  icloud: { channelId: '1580251397075636255', label: 'Hide My Emails' }
 };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;

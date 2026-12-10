@@ -18,7 +18,9 @@ const { runTargetSignupTask } = require('./target-signup-task.cjs');
 const { runToppsSignupTask } = require('./topps-signup-task.cjs');
 const { runRiotSignupTask } = require('./riot-signup-task.cjs');
 const { runPbandaiSignupTask } = require('./pbandai-signup-task.cjs');
+const { runWalmartSignupTask } = require('./walmart-signup-task.cjs');
 const { runPokemonCenterSignupTask } = require('./pokemoncenter-signup-task.cjs');
+const { runIcloudHmeTask, clearIcloudProfileCookies } = require('./icloud-hme-task.cjs');
 const { createCreationStatsReporter } = require('./creation-stats.cjs');
 
 const CLIENT_ID = '8d44c764-f493-4852-b1b8-beb09629be3c';
@@ -1247,12 +1249,14 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       const isRiotTask = task.retailer === 'riot';
       const isPbandaiTask = task.retailer === 'pbandai';
       const isPokemonCenterTask = task.retailer === 'pokemoncenter';
-      const isRetailerTask = isTargetTask || isToppsTask || isRiotTask || isPbandaiTask || isPokemonCenterTask;
-      const retailerLabel = isPokemonCenterTask ? 'Pokemon Center' : isPbandaiTask ? 'Premium Bandai' : isRiotTask ? 'Riot' : isToppsTask ? 'Topps' : isTargetTask ? 'Target' : '';
-      const statsType = isRetailerTask ? task.retailer : 'outlook';
+      const isWalmartTask = task.retailer === 'walmart';
+      const isIcloudHmeTask = task.provider === 'icloud-hme';
+      const isRetailerTask = isTargetTask || isToppsTask || isRiotTask || isPbandaiTask || isPokemonCenterTask || isWalmartTask;
+      const retailerLabel = isPokemonCenterTask ? 'Pokemon Center' : isPbandaiTask ? 'Premium Bandai' : isRiotTask ? 'Riot' : isToppsTask ? 'Topps' : isTargetTask ? 'Target' : isWalmartTask ? 'Walmart' : '';
+      const statsType = isIcloudHmeTask ? 'icloud' : isRetailerTask ? task.retailer : 'outlook';
       let creationStatQueued = false;
       const reportTaskCompletion = () => {
-        if (creationStatQueued) return;
+        if (isIcloudHmeTask || creationStatQueued) return;
         creationStatQueued = true;
         void reportCreationStat({ eventId: task.id, type: statsType });
       };
@@ -1380,6 +1384,14 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
                     foundCode = match[1];
                     break;
                   }
+                } else if (retailerParam === 'walmart') {
+                  const hay = `${sender} ${subject} ${preview}`.toLowerCase();
+                  if (!hay.includes('walmart') && !hay.includes('wal-mart')) continue;
+                  const match = `${msg.subject || ''} ${preview}`.match(/\b(\d{6})\b/);
+                  if (match) {
+                    foundCode = match[1];
+                    break;
+                  }
                 } else {
                   if (!sender.includes('target') && !subject.includes('target')) continue;
                   const match = `${msg.subject || ''} ${preview}`.match(/\b(\d{6})\b/);
@@ -1405,14 +1417,14 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         }
       }
 
-      if (isPbandaiTask) {
+      if (isPbandaiTask || isWalmartTask) {
         if (!smsService) {
           throw new OutlookError('SMS provider service is unavailable in this session.');
         }
         try {
           smsBridge = await smsService.createLocalEndpoint({
             providerId: task.smsProvider || undefined,
-            serviceHint: 'pbandai'
+            serviceHint: isWalmartTask ? 'walmart' : 'pbandai'
           });
           smsEndpoint = smsBridge.endpoint;
         } catch (smsErr) {
@@ -1441,8 +1453,8 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       const taskStartedAt = Date.now();
       // Manual CAPTCHA/code waits can legitimately stay quiet for ~5 minutes, so the silence
       // allowance stays above that.
-      const silenceLimitMs = 8 * 60_000;
-      const totalLimitMs = 25 * 60_000;
+      const silenceLimitMs = isIcloudHmeTask ? 18 * 60_000 : 8 * 60_000;
+      const totalLimitMs = isIcloudHmeTask ? Number.POSITIVE_INFINITY : 25 * 60_000;
       const watchdogState = { lastProgressAt: Date.now(), stoppedReason: '' };
       const watchdog = setInterval(() => {
         if (!activeSignupTasks.has(task.id) || controller.signal.aborted) {
@@ -1473,27 +1485,31 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         onSignupProgress({
           taskId: task.id,
           stage: 'starting',
-          message: isPokemonCenterTask
-            ? `Queued ${retailerLabel} email updates signup for ${task.email}`
-            : isRetailerTask
-              ? `Queued ${retailerLabel} signup for ${task.email}${otpEndpoint ? ' (Connected Outlook)' : imap ? ` (IMAP: ${imap.email})` : ''}${smsBridge ? ` | SMS: ${smsBridge.providerName}` : ''}`
-              : `Queued signup for ${task.email}${imap ? ` (IMAP: ${imap.email})` : ' (manual verification)'}`,
+          message: isIcloudHmeTask
+            ? `Starting Apple Hide My Email for ${task.email}`
+            : isPokemonCenterTask
+              ? `Queued ${retailerLabel} email updates signup for ${task.email}`
+              : isRetailerTask
+                ? `Queued ${retailerLabel} signup for ${task.email}${otpEndpoint ? ' (Connected Outlook)' : imap ? ` (IMAP: ${imap.email})` : ''}${smsBridge ? ` | SMS: ${smsBridge.providerName}` : ''}`
+                : `Queued signup for ${task.email}${imap ? ` (IMAP: ${imap.email})` : ' (manual verification)'}`,
           timestamp: new Date().toISOString()
         });
       }
 
-      const runner = isPokemonCenterTask ? runPokemonCenterSignupTask : isPbandaiTask ? runPbandaiSignupTask : isRiotTask ? runRiotSignupTask : isToppsTask ? runToppsSignupTask : isTargetTask ? runTargetSignupTask : runSignupTask;
+      const runner = isIcloudHmeTask ? runIcloudHmeTask : isPokemonCenterTask ? runPokemonCenterSignupTask : isPbandaiTask ? runPbandaiSignupTask : isRiotTask ? runRiotSignupTask : isToppsTask ? runToppsSignupTask : isTargetTask ? runTargetSignupTask : isWalmartTask ? runWalmartSignupTask : runSignupTask;
       void runner({
         task,
         imap,
         otpEndpoint,
         smsEndpoint,
         runtimeDir: join(dirname(storePath), 'signup-runtime'),
+        profileBaseDir: dirname(storePath),
         signal: controller.signal,
         onRegisterControls: controls => {
           const current = activeSignupTasks.get(task.id);
           if (current) {
             current.showBrowser = controls.showBrowser;
+            current.submitCode = controls.submitCode;
           }
         },
         onStatus: status => {
@@ -1501,9 +1517,12 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
           watchdogState.lastProgressAt = Date.now();
           if (current) {
             current.status = status.message;
-            if (status.stage === 'account_created' || status.stage === 'completed') {
+            if (!isIcloudHmeTask && (status.stage === 'account_created' || status.stage === 'completed')) {
               current.accountCreated = true;
             }
+          }
+          if (isIcloudHmeTask && status.createdEmail?.id) {
+            void reportCreationStat({ eventId: status.createdEmail.id, type: 'icloud' });
           }
           if (onSignupProgress) {
             onSignupProgress({
@@ -1512,6 +1531,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
               message: status.message,
               timestamp: status.timestamp || new Date().toISOString(),
               ...(status.credentials ? { credentials: status.credentials } : {}),
+              ...(status.createdEmail ? { createdEmail: status.createdEmail } : {}),
               ...(status.code ? { code: status.code } : {})
             });
           }
@@ -1525,9 +1545,13 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
           progressState.terminalReported = true;
           onSignupProgress({
             taskId: task.id,
-            stage: 'completed',
-            message: isRetailerTask ? `${retailerLabel} account creation completed!` : 'Account creation completed!',
-            status: 'completed',
+            stage: isIcloudHmeTask ? 'stopped' : 'completed',
+            message: isIcloudHmeTask
+              ? 'Apple Hide My Email session stopped.'
+              : isRetailerTask
+                ? `${retailerLabel} account creation completed!`
+                : 'Account creation completed!',
+            status: isIcloudHmeTask ? 'stopped' : 'completed',
             timestamp: new Date().toISOString()
           });
         }
@@ -1611,6 +1635,26 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       }
       const shown = await active.showBrowser();
       return { shown: Boolean(shown) };
+    },
+    submitSignupCode: async input => {
+      const taskId = input?.taskId;
+      const code = input?.code;
+      const active = activeSignupTasks.get(taskId);
+      if (!active || typeof active.submitCode !== 'function') {
+        return { submitted: false };
+      }
+      const submitted = await active.submitCode(code);
+      return { submitted: Boolean(submitted) };
+    },
+    clearIcloudCookies: async input => {
+      const accountId = input?.accountId;
+      if (!accountId || typeof accountId !== 'string') {
+        throw new OutlookError('Missing iCloud account ID.');
+      }
+      if (activeSignupTasks.has(accountId)) {
+        throw new OutlookError('Stop this Apple Hide My Email task before clearing its cookies.');
+      }
+      return clearIcloudProfileCookies(dirname(storePath), accountId);
     },
     getGroupProxyLines: groupId => serialize(async () => {
       const settings = await readProxies();

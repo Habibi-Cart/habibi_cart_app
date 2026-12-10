@@ -7,7 +7,8 @@ const SMS_PROVIDERS = [
   { id: '5sim', name: '5sim', requiresUsername: false, supportsCustomBaseUrl: false, docsHint: '5sim.net API Key' },
   { id: 'smspool', name: 'SMSPool', requiresUsername: false, supportsCustomBaseUrl: false, docsHint: 'SMSPool API Key' },
   { id: 'wealthsms', name: 'Wealth SMS', requiresUsername: false, supportsCustomBaseUrl: true, docsHint: 'Wealth SMS API Key' },
-  { id: 'textverified', name: 'TextVerified', requiresUsername: true, supportsCustomBaseUrl: false, docsHint: 'TextVerified v2 API Key + Account Email' }
+  { id: 'textverified', name: 'TextVerified', requiresUsername: true, supportsCustomBaseUrl: false, docsHint: 'TextVerified v2 API Key + Account Email' },
+  { id: 'gearsms', name: 'GearSMS', requiresUsername: false, supportsCustomBaseUrl: false, docsHint: 'GearSMS API Key (Settings → API Access)' }
 ];
 
 const VALID_PROVIDER_IDS = new Set(SMS_PROVIDERS.map(p => p.id));
@@ -92,6 +93,11 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
     return stateCache;
   };
 
+  // Drop the in-memory cache so the next loadState() re-reads from disk. Used
+  // when a persisted default may no longer be a valid selection (e.g. its API
+  // key was removed), so the GearSMS-first preference chain can take over.
+  const invalidateState = () => { stateCache = null; };
+
   const persistState = async state => {
     const dir = path.dirname(storePath);
     await mkdir(dir, { recursive: true });
@@ -137,15 +143,18 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
 
   const list = async () => {
     const state = await loadState();
+    const effectiveDefault = resolveDefaultProviderId(state);
     return {
-      defaultProvider: state.defaultProvider,
-      providers: SMS_PROVIDERS.map(def => sanitizeProvider(def, state.providers[def.id], state.defaultProvider))
+      defaultProvider: effectiveDefault,
+      providers: SMS_PROVIDERS.map(def => sanitizeProvider(def, state.providers[def.id], effectiveDefault))
     };
   };
 
   const getCredentials = async providerId => {
     const state = await loadState();
-    const resolvedId = providerId && VALID_PROVIDER_IDS.has(providerId) ? providerId : state.defaultProvider;
+    const resolvedId = (providerId && VALID_PROVIDER_IDS.has(providerId))
+      ? providerId
+      : resolveDefaultProviderId(state);
     if (!resolvedId) {
       throw new SmsProviderError('No SMS provider selected and no default SMS provider is configured in Settings → SMS Providers.');
     }
@@ -297,6 +306,129 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
     return 'Service Not Listed';
   };
 
+  const GEARSMS_API_BASE = 'https://app.gearsms.com/api/v1';
+
+  // Default provider preference when nothing has been explicitly persisted yet:
+  // GearSMS is the recommended provider and is chosen automatically when its key
+  // is saved, otherwise the first provider (in SMS_PROVIDERS order) that has a key.
+  const DEFAULT_PROVIDER_PREFERENCE = ['gearsms', '5sim', 'smspool', 'wealthsms', 'textverified'];
+
+  const resolveDefaultProviderId = state => {
+    if (state?.defaultProvider && VALID_PROVIDER_IDS.has(state.defaultProvider)
+        && state.providers?.[state.defaultProvider]?.apiKey) {
+      // Only honor a persisted default when that provider still has a key;
+      // otherwise fall through to the preference chain below.
+      return state.defaultProvider;
+    }
+    for (const id of DEFAULT_PROVIDER_PREFERENCE) {
+      const rec = state?.providers?.[id];
+      if (rec?.apiKey) return id;
+    }
+    return null;
+  };
+
+  const extractGearSmsTierCandidates = item => {
+    if (!item || typeof item !== 'object') return [];
+    // Tier 2 is preferred FIRST (user requirement). A tier-2 entry flagged
+    // alwaysCharged is deprioritized to the end of the candidate list so a
+    // number that bills immediately on allocation is only used as a last resort.
+    const tierSpecs = [
+      { key: 'tier2', tier: 'tier-2', deprioritize: Boolean(item.alwaysCharged) },
+      { key: 'tier1', tier: 'tier-1', deprioritize: false },
+      { key: 'tier3', tier: 'tier-3', deprioritize: false },
+      { key: 'tier4', tier: 'tier-4', deprioritize: false }
+    ];
+    const primary = [];
+    const secondary = [];
+    for (const spec of tierSpecs) {
+      const info = item[spec.key];
+      if (info && info.available !== false && info.code != null && String(info.code).trim()) {
+        const entry = { tier: spec.tier, code: String(info.code).trim() };
+        if (spec.deprioritize) secondary.push(entry);
+        else primary.push(entry);
+      }
+    }
+    return [...primary, ...secondary];
+  };
+
+  const resolveGearSmsCandidates = async (creds, serviceHint = 'pbandai') => {
+    const cacheKey = `gearsms:${serviceHint}`;
+    if (serviceListCache.has(cacheKey)) return serviceListCache.get(cacheKey);
+    const candidates = [];
+    const seen = new Set();
+    const pushUnique = entry => {
+      const key = `${entry.tier}:${entry.code}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        candidates.push(entry);
+      }
+    };
+
+    try {
+      const res = await httpJson(`${GEARSMS_API_BASE}/temporary-numbers/services?country=US`, {
+        method: 'GET',
+        headers: { 'X-API-Key': creds.apiKey, Accept: 'application/json' }
+      });
+      if (res.status === 401 || res.status === 403) {
+        throw new SmsProviderError(res.data?.message || `GearSMS rejected the API key (HTTP ${res.status}).`);
+      }
+      const catalog = Array.isArray(res.data?.data) ? res.data.data : Array.isArray(res.data) ? res.data : [];
+      if (res.ok && catalog.length) {
+        const lowerHint = String(serviceHint || '').toLowerCase();
+        const keywords = lowerHint.includes('bandai')
+          ? ['premium bandai', 'p-bandai', 'pbandai', 'bandai']
+          : [lowerHint];
+
+        const getFields = item => [
+          item?.name,
+          item?.slug,
+          item?.subBrand,
+          ...(Array.isArray(item?.aliases) ? item.aliases : [])
+        ]
+          .map(v => String(v || '').trim().toLowerCase())
+          .filter(Boolean);
+
+        const exactMatches = catalog.filter(item => {
+          const fields = getFields(item);
+          return keywords.some(term => term && fields.some(f => f === term));
+        });
+        for (const item of exactMatches) {
+          for (const entry of extractGearSmsTierCandidates(item)) pushUnique(entry);
+        }
+
+        const partialMatches = catalog.filter(item => {
+          const fields = getFields(item);
+          return keywords.some(term => term && fields.some(f => f !== term && f.includes(term)));
+        });
+        for (const item of partialMatches) {
+          for (const entry of extractGearSmsTierCandidates(item)) pushUnique(entry);
+        }
+
+        const fallbackMatches = catalog.filter(item => {
+          const fields = getFields(item);
+          return fields.some(
+            f => f.includes('not listed') || f === 'other' || f === 'any' || f === 'any other'
+          );
+        });
+        for (const item of fallbackMatches) {
+          for (const entry of extractGearSmsTierCandidates(item)) pushUnique(entry);
+        }
+      }
+    } catch (err) {
+      if (err instanceof SmsProviderError) throw err;
+    }
+
+    if (candidates.length) {
+      serviceListCache.set(cacheKey, candidates);
+      return candidates;
+    }
+    return [
+      { tier: 'tier-2', code: 'other' },
+      { tier: 'tier-1', code: 'Other' },
+      { tier: 'tier-3', code: 'other' }
+    ];
+  };
+
   // --- Provider Operations ---
   const fetchProviderBalance = async creds => {
     if (creds.id === '5sim') {
@@ -391,6 +523,21 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
         }
       }
       throw new SmsProviderError(`Wealth SMS balance check failed (${lastErr}). Check the API Key or set your Wealth SMS API Base URL.`);
+    }
+
+    if (creds.id === 'gearsms') {
+      const res = await httpJson(`${GEARSMS_API_BASE}/balance`, {
+        method: 'GET',
+        headers: { 'X-API-Key': creds.apiKey, Accept: 'application/json' }
+      });
+      if (!res.ok || res.data?.success === false) {
+        throw new SmsProviderError(res.data?.message || `GearSMS rejected the API key (HTTP ${res.status}).`);
+      }
+      const balance = Number(res.data?.data?.balance ?? res.data?.balance);
+      if (!Number.isFinite(balance)) {
+        throw new SmsProviderError('GearSMS did not return a numeric balance.');
+      }
+      return { balance, currency: 'USD', formatted: `$${balance.toFixed(2)}` };
     }
 
     throw new SmsProviderError(`Unsupported SMS provider: ${creds.id}`);
@@ -557,6 +704,49 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
       throw new SmsProviderError('Wealth SMS could not allocate a US number. Verify your API key and Wealth SMS endpoint configuration.');
     }
 
+    if (creds.id === 'gearsms') {
+      const candidates = await resolveGearSmsCandidates(creds, serviceHint);
+      let lastErr = 'No US numbers available on GearSMS.';
+      for (const candidate of candidates) {
+        const payload = candidate.tier === 'tier-4'
+          ? { service: candidate.code, country: 'US' }
+          : { service: candidate.code };
+        const res = await httpJson(`${GEARSMS_API_BASE}/temporary-numbers/${candidate.tier}/order`, {
+          method: 'POST',
+          headers: {
+            'X-API-Key': creds.apiKey,
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          },
+          body: JSON.stringify(payload)
+        });
+        if (res.status === 401 || res.status === 403) {
+          throw new SmsProviderError(res.data?.message || `GearSMS rejected the API key (HTTP ${res.status}).`);
+        }
+        if (res.ok && res.data?.success !== false) {
+          const orderData = res.data?.data || res.data;
+          const orderId = String(orderData?.id || orderData?.orderId || '');
+          const rawPhone = String(orderData?.number || orderData?.phone || '');
+          const phone = normalizeUsPhone(rawPhone);
+          if (orderId && phone.length >= 10) {
+            return {
+              provider: 'gearsms',
+              orderId,
+              phone,
+              rawPhone,
+              meta: { tier: String(orderData?.tier || candidate.tier) }
+            };
+          }
+        }
+        const msg = res.data?.message || res.text?.trim() || `GearSMS HTTP ${res.status}`;
+        if (/insufficient/i.test(msg)) {
+          throw new SmsProviderError(`GearSMS: ${msg}`);
+        }
+        lastErr = msg;
+      }
+      throw new SmsProviderError(`GearSMS could not allocate a US number: ${lastErr}`);
+    }
+
     throw new SmsProviderError(`Unsupported SMS provider: ${creds.id}`);
   };
 
@@ -632,6 +822,45 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
       return { code: null, status: 'pending', terminal: false };
     }
 
+    if (creds.id === 'gearsms') {
+      const tier = meta?.tier || 'tier-1';
+      const res = await httpJson(
+        `${GEARSMS_API_BASE}/temporary-numbers/${encodeURIComponent(tier)}/check-sms/${encodeURIComponent(orderId)}`,
+        {
+          method: 'GET',
+          headers: { 'X-API-Key': creds.apiKey, Accept: 'application/json' }
+        }
+      );
+      if (!res.ok) return { code: null, status: `http_${res.status}`, terminal: false };
+      const data = res.data?.data || res.data || {};
+      let code = extractSixDigitCode(data?.pin || data?.code || data?.sms || '');
+      if (!code && Array.isArray(data?.allCodes)) {
+        for (let i = data.allCodes.length - 1; i >= 0; i -= 1) {
+          const entry = data.allCodes[i];
+          code = extractSixDigitCode(
+            typeof entry === 'string' ? entry : (entry?.pin || entry?.code || entry?.text || entry?.sms || '')
+          );
+          if (code) break;
+        }
+      }
+      if (!code && Array.isArray(data?.messages)) {
+        for (let i = data.messages.length - 1; i >= 0; i -= 1) {
+          const entry = data.messages[i];
+          code = extractSixDigitCode(
+            typeof entry === 'string' ? entry : (entry?.pin || entry?.code || entry?.text || entry?.sms || '')
+          );
+          if (code) break;
+        }
+      }
+      const st = String(data?.status || (code ? 'completed' : 'pending'));
+      const lowerSt = st.toLowerCase();
+      return {
+        code,
+        status: st,
+        terminal: !code && ['cancelled', 'canceled', 'rejected', 'expired', 'timeout', 'failed', 'reported', 'refunded'].includes(lowerSt)
+      };
+    }
+
     return { code: null, status: 'unsupported', terminal: false };
   };
 
@@ -681,6 +910,17 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
         });
         return true;
       }
+      if (creds.id === 'gearsms') {
+        const tier = meta?.tier || 'tier-1';
+        await httpJson(
+          `${GEARSMS_API_BASE}/temporary-numbers/${encodeURIComponent(tier)}/cancel/${encodeURIComponent(orderId)}`,
+          {
+            method: 'POST',
+            headers: { 'X-API-Key': creds.apiKey, Accept: 'application/json' }
+          }
+        );
+        return true;
+      }
     } catch {
       // best-effort cancel
     }
@@ -702,6 +942,16 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
         await httpJson(
           `${base}/stubs/handler_api.php?api_key=${encodeURIComponent(creds.apiKey)}&action=setStatus&status=6&id=${encodeURIComponent(orderId)}`,
           { method: 'GET' }
+        );
+        return true;
+      }
+      if (creds.id === 'gearsms' && meta?.tier === 'tier-3') {
+        await httpJson(
+          `${GEARSMS_API_BASE}/temporary-numbers/tier-3/complete/${encodeURIComponent(orderId)}`,
+          {
+            method: 'POST',
+            headers: { 'X-API-Key': creds.apiKey, Accept: 'application/json' }
+          }
         );
         return true;
       }
@@ -742,6 +992,7 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
       state.defaultProvider = providerId;
     }
     tvTokenCache.clear();
+    serviceListCache.clear();
     await persistState(state);
     return list();
   });
@@ -754,10 +1005,14 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
     const state = await loadState();
     delete state.providers[providerId];
     if (state.defaultProvider === providerId) {
-      const nextConfigured = SMS_PROVIDERS.find(def => Boolean(state.providers[def.id]?.apiKey));
-      state.defaultProvider = nextConfigured ? nextConfigured.id : null;
+      // The default's key is gone: persist null and drop the cache so the next
+      // resolution re-reads from disk and the GearSMS-first preference chain
+      // can pick a new default instead of a stale one.
+      state.defaultProvider = null;
+      invalidateState();
     }
     tvTokenCache.clear();
+    serviceListCache.clear();
     await persistState(state);
     return list();
   });

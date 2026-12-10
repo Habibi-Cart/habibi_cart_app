@@ -331,8 +331,11 @@ const INFRASTRUCTURE_FAILURE_RE = new RegExp(
     'geo\\s?timezone\\s?error',
     'err_tunnel_connection_failed',
     'err_proxy_connection_failed',
+    'err_http2_protocol_error',
+    'err_connection_closed',
+    'err_connection_reset',
     'ns_error_proxy_forbidden',
-    'failed to launch target worker'
+    'failed to launch (?:target|walmart) worker'
   ].join('|'),
   'i'
 );

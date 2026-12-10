@@ -32,7 +32,7 @@ test('normalizeUsPhone and extractSixDigitCode handle common SMS formats', () =>
   assert.equal(extractSixDigitCode('no digits here'), null);
 });
 
-test('SMS provider service encrypts keys on disk, sets defaults, and checks balances for all 4 providers', async () => {
+test('SMS provider service encrypts keys on disk, sets defaults, and checks balances for all 5 providers', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'habibi-sms-test-'));
   const storePath = path.join(dir, 'sms-providers.json');
 
@@ -57,6 +57,10 @@ test('SMS provider service encrypts keys on disk, sets defaults, and checks bala
       if (url.includes('api.wealthsms.com/v1/balance')) {
         return jsonResponse({ balance: 9.25, currency: 'USD' });
       }
+      if (url === 'https://app.gearsms.com/api/v1/balance') {
+        assert.equal(opts.headers['X-API-Key'], 'gs_live_secret_key');
+        return jsonResponse({ success: true, statusCode: 200, data: { user: 'dev@example.com', balance: 125.5 } });
+      }
       return jsonResponse({ error: 'unexpected' }, 404);
     };
 
@@ -65,6 +69,7 @@ test('SMS provider service encrypts keys on disk, sets defaults, and checks bala
     await svc.saveProvider({ providerId: '5sim', apiKey: 'key-5sim-secret' });
     await svc.saveProvider({ providerId: 'smspool', apiKey: 'key-smspool-secret' });
     await svc.saveProvider({ providerId: 'wealthsms', apiKey: 'key-wealth-secret' });
+    await svc.saveProvider({ providerId: 'gearsms', apiKey: 'gs_live_secret_key' });
     await svc.saveProvider({ providerId: 'textverified', apiKey: 'key-tv-secret', username: 'user@example.com', setAsDefault: true });
 
     // Confirm raw API keys are never written in plaintext on disk
@@ -72,11 +77,12 @@ test('SMS provider service encrypts keys on disk, sets defaults, and checks bala
     assert.ok(!rawFile.includes('key-5sim-secret'));
     assert.ok(!rawFile.includes('key-smspool-secret'));
     assert.ok(!rawFile.includes('key-wealth-secret'));
+    assert.ok(!rawFile.includes('gs_live_secret_key'));
     assert.ok(!rawFile.includes('key-tv-secret'));
 
     const listed = await svc.list();
     assert.equal(listed.defaultProvider, 'textverified');
-    assert.equal(listed.providers.filter(p => p.configured).length, 4);
+    assert.equal(listed.providers.filter(p => p.configured).length, 5);
 
     const b5 = await svc.checkBalance({ providerId: '5sim' });
     assert.equal(b5.formatted, '142.50 RUB');
@@ -89,6 +95,9 @@ test('SMS provider service encrypts keys on disk, sets defaults, and checks bala
 
     const bTv = await svc.checkBalance({ providerId: 'textverified' });
     assert.equal(bTv.formatted, '$24.50');
+
+    const bGear = await svc.checkBalance({ providerId: 'gearsms' });
+    assert.equal(bGear.formatted, '$125.50');
 
     await svc.setDefault({ providerId: 'smspool' });
     const afterDefault = await svc.list();
@@ -202,6 +211,224 @@ test('Closing SMS bridge auto-cancels unfinished orders and resolves relative Te
     bridge.close();
     await new Promise(r => setTimeout(r, 40));
     assert.equal(autoCancelled, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('GearSMS loopback bridge resolves catalog, falls back across tiers, polls OTP, completes Tier 3, and cancels orders', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'habibi-sms-gearsms-'));
+  const storePath = path.join(dir, 'sms-providers.json');
+  let tier1Attempted = false;
+  let completedOrderId = '';
+  let cancelledOrderId = '';
+  let pollCount = 0;
+
+  try {
+    const fetchMock = async (url, opts) => {
+      assert.equal(opts.headers['X-API-Key'], 'gs_live_test_key');
+
+      if (url === 'https://app.gearsms.com/api/v1/temporary-numbers/services?country=US') {
+        return jsonResponse({
+          success: true,
+          statusCode: 200,
+          data: [
+            {
+              name: 'Premium Bandai',
+              slug: 'premium-bandai',
+              aliases: ['pbandai'],
+              alwaysCharged: false,
+              tier1: { available: true, code: 'PremiumBandai', price: 0.85 },
+              tier3: { available: true, code: 'pbandai', price: 0.80, multipleSms: true }
+            }
+          ]
+        });
+      }
+      if (url === 'https://app.gearsms.com/api/v1/temporary-numbers/tier-1/order' && opts.method === 'POST') {
+        tier1Attempted = true;
+        return jsonResponse({ success: false, statusCode: 400, message: 'Out of stock on Tier 1' }, 400);
+      }
+      if (url === 'https://app.gearsms.com/api/v1/temporary-numbers/tier-3/order' && opts.method === 'POST') {
+        const body = JSON.parse(opts.body);
+        assert.equal(body.service, 'pbandai');
+        return jsonResponse({
+          success: true,
+          statusCode: 200,
+          data: {
+            id: '662fb1002c3d4e5f6a7b8f01',
+            number: '13055550188',
+            service: 'Premium Bandai',
+            tier: 'tier-3',
+            status: 'pending'
+          }
+        });
+      }
+      if (url === 'https://app.gearsms.com/api/v1/temporary-numbers/tier-3/check-sms/662fb1002c3d4e5f6a7b8f01') {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return jsonResponse({
+            success: true,
+            statusCode: 200,
+            data: { id: '662fb1002c3d4e5f6a7b8f01', status: 'pending', pin: null, sms: null, allCodes: [] }
+          });
+        }
+        return jsonResponse({
+          success: true,
+          statusCode: 200,
+          data: {
+            id: '662fb1002c3d4e5f6a7b8f01',
+            status: 'completed',
+            pin: '551902',
+            sms: '551902 is your verification code.'
+          }
+        });
+      }
+      if (url === 'https://app.gearsms.com/api/v1/temporary-numbers/tier-3/complete/662fb1002c3d4e5f6a7b8f01' && opts.method === 'POST') {
+        completedOrderId = '662fb1002c3d4e5f6a7b8f01';
+        return jsonResponse({ success: true, statusCode: 200, data: { id: completedOrderId, status: 'completed' } });
+      }
+      if (url === 'https://app.gearsms.com/api/v1/temporary-numbers/tier-3/cancel/662fb1002c3d4e5f6a7b8f01' && opts.method === 'POST') {
+        cancelledOrderId = '662fb1002c3d4e5f6a7b8f01';
+        return jsonResponse({ success: true, statusCode: 200, data: { id: cancelledOrderId, status: 'cancelled', refunded: true } });
+      }
+      return jsonResponse({ error: 'unexpected' }, 404);
+    };
+
+    const svc = createSmsProviderService({ storePath, safeStorage: mockSafeStorage, fetch: fetchMock });
+    await svc.saveProvider({ providerId: 'gearsms', apiKey: 'gs_live_test_key', setAsDefault: true });
+
+    const bridge = await svc.createLocalEndpoint({ serviceHint: 'pbandai' });
+    try {
+      assert.equal(bridge.providerId, 'gearsms');
+
+      const reqRes = await fetch(`${bridge.endpoint.baseUrl}/sms/request?token=${bridge.endpoint.token}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service: 'pbandai' })
+      });
+      const reqJson = await reqRes.json();
+      assert.equal(reqJson.ok, true);
+      assert.equal(tier1Attempted, true);
+      assert.equal(reqJson.orderId, '662fb1002c3d4e5f6a7b8f01');
+      assert.equal(reqJson.phone, '3055550188');
+
+      const firstPoll = await (await fetch(`${bridge.endpoint.baseUrl}/sms/code?token=${bridge.endpoint.token}&orderId=662fb1002c3d4e5f6a7b8f01`)).json();
+      assert.equal(firstPoll.code, null);
+      assert.equal(firstPoll.terminal, false);
+
+      const secondPoll = await (await fetch(`${bridge.endpoint.baseUrl}/sms/code?token=${bridge.endpoint.token}&orderId=662fb1002c3d4e5f6a7b8f01`)).json();
+      assert.equal(secondPoll.code, '551902');
+
+      const finishRes = await fetch(`${bridge.endpoint.baseUrl}/sms/finish?token=${bridge.endpoint.token}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderId: '662fb1002c3d4e5f6a7b8f01' })
+      });
+      assert.equal((await finishRes.json()).ok, true);
+      assert.equal(completedOrderId, '662fb1002c3d4e5f6a7b8f01');
+
+      // Request a second order and verify cancel works
+      const req2 = await (await fetch(`${bridge.endpoint.baseUrl}/sms/request?token=${bridge.endpoint.token}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service: 'pbandai' })
+      })).json();
+      assert.equal(req2.ok, true);
+
+      const cancelRes = await fetch(`${bridge.endpoint.baseUrl}/sms/cancel?token=${bridge.endpoint.token}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderId: req2.orderId })
+      });
+      assert.equal((await cancelRes.json()).ok, true);
+      assert.equal(cancelledOrderId, '662fb1002c3d4e5f6a7b8f01');
+    } finally {
+      bridge.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('GearSMS catalog prefers exact service matches over partial matches and avoids false substring fallbacks', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'habibi-sms-gearsms-rank-'));
+  const storePath = path.join(dir, 'sms-providers.json');
+  const orderedCodes = [];
+
+  try {
+    const fetchMock = async (url, opts) => {
+      if (url === 'https://app.gearsms.com/api/v1/temporary-numbers/services?country=US') {
+        return jsonResponse({
+          success: true,
+          statusCode: 200,
+          data: [
+            {
+              name: 'Tiffany & Co',
+              slug: 'tiffany',
+              tier1: { available: true, code: 'Tiffany' }
+            },
+            {
+              name: 'Walmart MoneyCard',
+              slug: 'walmart-moneycard',
+              tier1: { available: true, code: 'WalmartMoneyCard' }
+            },
+            {
+              name: 'Walmart',
+              slug: 'walmart',
+              tier1: { available: true, code: 'Walmart' }
+            },
+            {
+              name: 'Service Not Listed',
+              slug: 'other',
+              tier1: { available: true, code: 'Other' }
+            }
+          ]
+        });
+      }
+      if (url === 'https://app.gearsms.com/api/v1/temporary-numbers/tier-1/order' && opts.method === 'POST') {
+        const body = JSON.parse(opts.body);
+        orderedCodes.push(body.service);
+        return jsonResponse({
+          success: true,
+          statusCode: 200,
+          data: {
+            id: `ord-${orderedCodes.length}`,
+            number: '13055550199',
+            tier: 'tier-1',
+            status: 'pending'
+          }
+        });
+      }
+      if (url.startsWith('https://app.gearsms.com/api/v1/temporary-numbers/tier-1/cancel/')) {
+        return jsonResponse({ success: true, statusCode: 200 });
+      }
+      return jsonResponse({ error: 'unexpected' }, 404);
+    };
+
+    const svc = createSmsProviderService({ storePath, safeStorage: mockSafeStorage, fetch: fetchMock });
+    await svc.saveProvider({ providerId: 'gearsms', apiKey: 'gs_live_rank_key', setAsDefault: true });
+
+    const bridge = await svc.createLocalEndpoint({ serviceHint: 'walmart' });
+    try {
+      const walmartOrder = await (await fetch(`${bridge.endpoint.baseUrl}/sms/request?token=${bridge.endpoint.token}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service: 'walmart' })
+      })).json();
+      assert.equal(walmartOrder.ok, true);
+      assert.equal(orderedCodes[0], 'Walmart');
+
+      // Unknown service should fall back to 'Other' ('Service Not Listed'), NOT 'Tiffany' (which contains 'any')
+      const unlistedOrder = await (await fetch(`${bridge.endpoint.baseUrl}/sms/request?token=${bridge.endpoint.token}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service: 'unlistedbrand' })
+      })).json();
+      assert.equal(unlistedOrder.ok, true);
+      assert.equal(orderedCodes[1], 'Other');
+    } finally {
+      bridge.close();
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -7,7 +7,8 @@ const FALLBACK_PROVIDERS: SmsProviderInfo[] = [
   { id: '5sim', name: '5sim', requiresUsername: false, supportsCustomBaseUrl: false, docsHint: '5sim.net API Key', configured: false, maskedKey: '', username: '', baseUrl: '', isDefault: false, lastBalance: null, lastCurrency: 'RUB', lastCheckedAt: null },
   { id: 'smspool', name: 'SMSPool', requiresUsername: false, supportsCustomBaseUrl: false, docsHint: 'SMSPool API Key', configured: false, maskedKey: '', username: '', baseUrl: '', isDefault: false, lastBalance: null, lastCurrency: 'USD', lastCheckedAt: null },
   { id: 'wealthsms', name: 'Wealth SMS', requiresUsername: false, supportsCustomBaseUrl: true, docsHint: 'Wealth SMS API Key', configured: false, maskedKey: '', username: '', baseUrl: '', isDefault: false, lastBalance: null, lastCurrency: 'USD', lastCheckedAt: null },
-  { id: 'textverified', name: 'TextVerified', requiresUsername: true, supportsCustomBaseUrl: false, docsHint: 'TextVerified v2 API Key + Account Email', configured: false, maskedKey: '', username: '', baseUrl: '', isDefault: false, lastBalance: null, lastCurrency: 'USD', lastCheckedAt: null }
+  { id: 'textverified', name: 'TextVerified', requiresUsername: true, supportsCustomBaseUrl: false, docsHint: 'TextVerified v2 API Key + Account Email', configured: false, maskedKey: '', username: '', baseUrl: '', isDefault: false, lastBalance: null, lastCurrency: 'USD', lastCheckedAt: null },
+  { id: 'gearsms', name: 'GearSMS', requiresUsername: false, supportsCustomBaseUrl: false, docsHint: 'GearSMS API Key (Settings → API Access)', configured: false, maskedKey: '', username: '', baseUrl: '', isDefault: false, lastBalance: null, lastCurrency: 'USD', lastCheckedAt: null }
 ];
 
 interface DraftFields {
@@ -195,6 +196,13 @@ export const SmsSettings: React.FC = () => {
         {!desktopSms && (
           <p className="mt-3 text-xs text-amber-600 dark:text-amber-400">
             SMS API settings are available inside the Habibi Cart desktop app.
+          </p>
+        )}
+        {desktopSms && (
+          <p className="mt-3 text-xs text-amber-700 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/60 rounded-lg px-3 py-2">
+            <strong>Note:</strong> GearSMS is the default provider and uses <strong>Tier 2</strong> numbers first.
+            Tier 2 may bill immediately when the number is allocated &mdash; if the verification is not completed,
+            the charge is usually non-refundable.
           </p>
         )}
         {globalError && (

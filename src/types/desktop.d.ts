@@ -132,7 +132,7 @@ export interface LoginTaskProgress {
   browserActive?: boolean;
 }
 
-export type SmsProviderId = '5sim' | 'smspool' | 'wealthsms' | 'textverified';
+export type SmsProviderId = '5sim' | 'smspool' | 'wealthsms' | 'textverified' | 'gearsms';
 
 export interface SmsProviderInfo {
   id: SmsProviderId;
@@ -210,6 +210,8 @@ declare global {
         stopSignupTask?: (input: { taskId: string }) => Promise<EmailResult<{ stopped: boolean }>>;
         signupTaskStatus?: (input: { taskId: string }) => Promise<EmailResult<{ running: boolean; status?: string }>>;
         showSignupBrowser?: (input: { taskId: string }) => Promise<EmailResult<{ shown: boolean }>>;
+        submitSignupCode?: (input: { taskId: string; code: string }) => Promise<EmailResult<{ submitted: boolean }>>;
+        clearIcloudCookies?: (input: { accountId: string }) => Promise<EmailResult<{ cleared: boolean; profileDir?: string }>>;
         onSignupProgress?: (listener: (progress: {
           taskId: string;
           stage: string;
@@ -218,6 +220,7 @@ declare global {
           code?: string;
           timestamp?: string;
           credentials?: { password?: string; phone?: string; username?: string };
+          createdEmail?: { id: string; email: string; label: string; createdAt: number };
         }) => void) => () => void;
         importProxies: (input: string | { text: string; groupId: string }) => Promise<EmailResult<ProxyImportResult>>;
         createProxyGroup: (name: string) => Promise<EmailResult<ProxySettings>>;

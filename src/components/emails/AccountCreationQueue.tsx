@@ -28,8 +28,12 @@ import { useProfileStore } from '../../store/useProfileStore';
 import {
   buildBatchAccountEntries,
   formatProxyLine,
+  generateBirthdate,
+  generateStandardPassword,
   parseBatchAccountEmailLines
 } from '../../utils/batchProfileGenerator';
+import { generateRandomFirstName, generateRandomLastName } from '../../data/sampleData';
+import type { IcloudHmeQueueState } from '../../utils/icloudHmeStorage';
 import {
   CREATION_TASK_SORT_OPTIONS,
   applyTaskUpdateWithCompletionOrder,
@@ -63,6 +67,13 @@ import {
   recordProxyDenial,
   recentlyDeniedProxies
 } from '../../utils/proxyReputation';
+import {
+  formatLiveTaskStage,
+  formatRetryTaskStatus,
+  formatSavedTaskStatus,
+  formatTaskOutcomeStatus,
+  isManualActionStage
+} from '../../utils/creationTaskStatus';
 import {
   RETAILERS,
   createPlaceholderAccountGroup,
@@ -104,7 +115,8 @@ const smsProviderLabels: Record<SmsProviderId, string> = {
   '5sim': '5sim',
   smspool: 'SMSPool',
   wealthsms: 'Wealth SMS',
-  textverified: 'TextVerified'
+  textverified: 'TextVerified',
+  gearsms: 'GearSMS'
 };
 
 const accountStatuses = [
@@ -124,6 +136,7 @@ function retailerDomainLabel(retailer: RetailerId): string {
   if (retailer === 'riot') return 'merch.riotgames.com';
   if (retailer === 'pbandai') return 'p-bandai.com/us';
   if (retailer === 'pokemoncenter') return 'pokemoncenter.com';
+  if (retailer === 'walmart') return 'walmart.com';
   return retailerDisplayName(retailer);
 }
 
@@ -485,6 +498,7 @@ export function AccountCreationQueue({
   queue,
   onQueueChange,
   emailQueue,
+  icloudQueue,
   addingTask,
   onCloseTask,
   proxies,
@@ -498,6 +512,7 @@ export function AccountCreationQueue({
   queue: AccountCreationQueueState;
   onQueueChange: (queue: AccountCreationQueueState) => void;
   emailQueue?: CreationQueue;
+  icloudQueue?: IcloudHmeQueueState;
   addingTask: boolean;
   onCloseTask: () => void;
   proxies?: ProxySettings;
@@ -520,6 +535,7 @@ export function AccountCreationQueue({
   const [addMode, setAddMode] = useState<'from-emails' | 'batch' | 'single'>('from-emails');
   const [importEmailGroupId, setImportEmailGroupId] = useState('');
   const [importSelectedIds, setImportSelectedIds] = useState<Set<string>>(new Set());
+  const [importProxyGroupId, setImportProxyGroupId] = useState('');
   const [batchText, setBatchText] = useState('');
   const [batchUseSharedPassword, setBatchUseSharedPassword] = useState(false);
   const [batchSharedPassword, setBatchSharedPassword] = useState('');
@@ -778,6 +794,7 @@ export function AccountCreationQueue({
     targetTask: AccountTask,
     options?: { isRetry?: boolean; attempt?: number; force?: boolean }
   ) {
+    if (runningTaskIdRef.current === targetTask.id) return;
     if (runningTaskIdRef.current) {
       setError('Another automation task is already running. Only one task can run at a time.');
       return;
@@ -792,7 +809,7 @@ export function AccountCreationQueue({
         stage: 'parked',
         message: `Skipped: ${targetTask.email} has ${failures} failed runs. Use the row's play button to try it again.`
       });
-      setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: `Skipped — parked after ${failures} failed runs` }));
+      setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: 'Skipped · Parked' }));
       if (queueRef.current && isQueueActiveRef.current && !stopRequestedRef.current) {
         scheduleNextInQueue();
       }
@@ -829,21 +846,47 @@ export function AccountCreationQueue({
       taskLogsRef.current = { ...taskLogsRef.current, [targetTask.id]: [startEntry] };
       setTaskLogs(prev => ({ ...prev, [targetTask.id]: [startEntry] }));
     }
-    setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: startEntry.message }));
+    setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: 'Opening Browser' }));
     setError('');
 
-    // Surface a known-bad exit before the run instead of after three identical refusals.
+    // Surface a known-bad exit before the run instead of after three identical refusals —
+    // and when another exit exists, rotate to it BEFORE launching so the first try is not
+    // spent on a proxy that already refused an account today.
     if (targetTask.proxy && isProxyDeniedToday(targetTask.proxy)) {
-      appendTaskLog(targetTask.id, {
-        timestamp: new Date().toISOString(),
-        stage: 'proxy_reputation',
-        message: `${redactProxyForLogs(targetTask.proxy)} already refused an account today — it will be rotated away if this try fails.`
-      });
+      const tried = [targetTask.proxy];
+      const { nextProxy, resolvedGroupId, rotated } = await resolveRotatedProxy(
+        targetTask, tried, proxiesRef.current, [...recentRotatedProxiesRef.current, ...recentlyDeniedProxies()]
+      );
+      if (rotated && nextProxy && nextProxy.trim() !== targetTask.proxy.trim()) {
+        rememberRotatedProxy(nextProxy);
+        triedProxiesRef.current[targetTask.id] = [...tried, nextProxy];
+        targetTask = {
+          ...targetTask,
+          proxy: nextProxy,
+          ...(resolvedGroupId && !targetTask.proxyGroupId ? { proxyGroupId: resolvedGroupId } : {})
+        };
+        updateTaskInQueue(targetTask.id, t => ({
+          ...t,
+          proxy: nextProxy,
+          ...(resolvedGroupId && !t.proxyGroupId ? { proxyGroupId: resolvedGroupId } : {})
+        }));
+        appendTaskLog(targetTask.id, {
+          timestamp: new Date().toISOString(),
+          stage: 'proxy_reputation',
+          message: `${redactProxyForLogs(tried[0])} already refused an account today — rotated to ${redactProxyForLogs(nextProxy)} before launching.`
+        });
+      } else {
+        appendTaskLog(targetTask.id, {
+          timestamp: new Date().toISOString(),
+          stage: 'proxy_reputation',
+          message: `${redactProxyForLogs(targetTask.proxy)} already refused an account today, but no alternative proxy is available — running on it anyway.`
+        });
+      }
     }
 
     if (!window.desktopApp?.outlook?.startSignupTask) {
       setTimeout(() => {
-        setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: 'Desktop app required for automated browser.' }));
+        setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: 'Failed · Setup Required' }));
         runningTaskIdRef.current = '';
         setRunningTaskId('');
         if (isQueueActiveRef.current && !stopRequestedRef.current) {
@@ -870,8 +913,9 @@ export function AccountCreationQueue({
           stage: 'failed',
           message: res.error
         });
+        const highLevelError = formatTaskOutcomeStatus({ status: 'failed', reason: res.error, kind: 'account' });
         setError(res.error);
-        setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: res.error! }));
+        setTaskStatusMessages(prev => ({ ...prev, [targetTask.id]: highLevelError }));
         runningTaskIdRef.current = '';
         setRunningTaskId('');
         const isConfigError = /SMS provider|not configured|unavailable/i.test(res.error);
@@ -883,7 +927,7 @@ export function AccountCreationQueue({
           clearStaggerTimer();
           updateTaskInQueue(targetTask.id, t => ({
             ...t,
-            lastStatusMessage: res.error,
+            lastStatusMessage: highLevelError,
             lastLogs: failLogs
           }));
         } else if (isQueueActiveRef.current && !stopRequestedRef.current) {
@@ -1046,8 +1090,12 @@ export function AccountCreationQueue({
     const nextAttempt = refund ? currentAttempt : currentAttempt + 1;
     const triesLeft = refund || currentAttempt < maxTaskAttempts;
 
-    // Remember the exit that failed so later tasks rotate away from it before it comes round again.
-    if (task?.proxy && (infraFailure || failureCode === 'auth_denied')) recordProxyDenial(task.proxy);
+    // Remember the exit that failed so later tasks rotate away from it before it comes round
+    // again. A bot challenge that was not cleared is also a statement about the exit IP's
+    // reputation (Walmart serves challenges by IP/ASN risk), so it earns the same penalty.
+    if (task?.proxy && (infraFailure || failureCode === 'auth_denied' || failureCode === 'captcha')) {
+      recordProxyDenial(task.proxy);
+    }
 
     if (task && !terminal && triesLeft) {
       if (refund) infraRefundCountRef.current[taskId] = refundsUsed + 1;
@@ -1055,8 +1103,9 @@ export function AccountCreationQueue({
       retryingTaskIdRef.current = taskId;
       setRetryingTaskId(taskId);
       const cooldownMs = withCooldownJitter(retryCooldownForFailure(failureCode, currentAttempt, retryCooldownMs));
-      // CAPTCHA / OTP / SMS failures are not network problems, so retry the same proxy
-      // instead of discarding a good exit IP on a challenge that was already solvable.
+      // Every non-terminal failure code rotates (see shouldRotateProxyForFailure): the
+      // browser is closed between attempts, so the next try is a brand-new session and a
+      // fresh exit IP is the only variable we control — including after a CAPTCHA failure.
       const rotateProxy = shouldRotateProxyForFailure(failureCode) || infraFailure;
 
       const tried = triedProxiesRef.current[taskId] ?? (task.proxy ? [task.proxy] : []);
@@ -1108,11 +1157,12 @@ export function AccountCreationQueue({
       });
       setTaskStatusMessages(prev => ({
         ...prev,
-        [taskId]: refund
-          ? `Try ${currentAttempt}/${maxTaskAttempts} refunded — the proxy never reached Target, retrying on a new proxy...`
-          : rotateProxy
-            ? `Attempt ${currentAttempt}/${maxTaskAttempts} failed — rotating proxy & retrying (${nextAttempt}/${maxTaskAttempts})...`
-            : `Attempt ${currentAttempt}/${maxTaskAttempts} failed — retrying on the same proxy (${nextAttempt}/${maxTaskAttempts})...`
+        [taskId]: formatRetryTaskStatus({
+          nextAttempt,
+          maxAttempts: maxTaskAttempts,
+          rotateProxy,
+          refunded: refund
+        })
       }));
 
       retryTimeoutRef.current = setTimeout(() => {
@@ -1169,11 +1219,13 @@ export function AccountCreationQueue({
     updateTaskInQueue(taskId, t => ({
       ...t,
       status: 'failed',
-      lastStatusMessage: justParked
-        ? `Parked after ${failuresSoFar} failed runs — press play to try again`
-        : terminal
-          ? (reason || 'Signup failed')
-          : `Failed after ${maxTaskAttempts} tries: ${reason || 'Signup failed'}`,
+      lastStatusMessage: formatTaskOutcomeStatus({
+        status: 'failed',
+        reason,
+        code: failureCode,
+        kind: 'account',
+        parked: justParked
+      }),
       lastLogs: logsWithParking
     }));
     // Even when a task gives up, the next task must not walk straight into the same limiter.
@@ -1267,11 +1319,6 @@ export function AccountCreationQueue({
       };
       const nextLogs = appendTaskLog(progress.taskId, entry);
 
-      if (progress.stage !== 'log' && progress.stage !== 'stderr' && progress.stage !== 'credentials') {
-        setTaskStatusMessages(prev => ({ ...prev, [progress.taskId]: progress.message }));
-        setTaskStatusStages(prev => ({ ...prev, [progress.taskId]: progress.stage || 'info' }));
-      }
-
       if (progress.credentials) {
         const { password, phone, username } = progress.credentials;
         updateTaskInQueue(progress.taskId, t => ({
@@ -1295,7 +1342,7 @@ export function AccountCreationQueue({
           ...t,
           status: 'completed',
           completedAt: Date.now(),
-          lastStatusMessage: progress.message,
+          lastStatusMessage: formatTaskOutcomeStatus({ status: 'completed', kind: 'account' }),
           lastLogs: nextLogs
         }));
         if (isQueueActiveRef.current && !stopRequestedRef.current) {
@@ -1312,9 +1359,15 @@ export function AccountCreationQueue({
         setRunningTaskId(curr => (curr === progress.taskId ? '' : curr));
         updateTaskInQueue(progress.taskId, t => ({
           ...t,
-          lastStatusMessage: progress.message,
+          lastStatusMessage: formatTaskOutcomeStatus({ status: 'stopped', kind: 'account' }),
           lastLogs: nextLogs
         }));
+      } else {
+        const liveLabel = formatLiveTaskStage(progress.stage, progress.message, 'account');
+        if (liveLabel) {
+          setTaskStatusMessages(prev => ({ ...prev, [progress.taskId]: liveLabel }));
+          setTaskStatusStages(prev => ({ ...prev, [progress.taskId]: progress.stage || 'info' }));
+        }
       }
     });
     return () => unsub?.();
@@ -1442,8 +1495,11 @@ export function AccountCreationQueue({
       setError(`Enter a password for this ${retailerName} account.`);
       return;
     }
-    if (group.tasks.some(t => t.email.toLowerCase() === email)) {
-      setError(`That email already has a ${retailerName} task in this group.`);
+    const duplicateAnywhere = queue.groups.some(
+      g => g.retailer === selectedRetailer && g.tasks.some(t => t.email.toLowerCase() === email)
+    );
+    if (duplicateAnywhere) {
+      setError(`That email already has a ${retailerName} task. One task per email is allowed per retailer.`);
       return;
     }
 
@@ -1471,7 +1527,7 @@ export function AccountCreationQueue({
       retailer: selectedRetailer,
       email,
       password: password || undefined,
-      smsProvider: selectedRetailer === 'pbandai' ? (singleSmsProvider || undefined) : undefined,
+      smsProvider: (selectedRetailer === 'pbandai' || selectedRetailer === 'walmart') ? (singleSmsProvider || undefined) : undefined,
       firstName: firstName || 'User',
       lastName: lastName || 'Account',
       birthdate: { month, day, year },
@@ -1489,7 +1545,9 @@ export function AccountCreationQueue({
   async function handleAddBatchEmails(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!group) return;
-    const existingEmails = new Set(group.tasks.map(t => t.email.toLowerCase()));
+    const existingEmails = new Set(
+      queue.groups.filter(g => g.retailer === selectedRetailer).flatMap(g => g.tasks.map(t => t.email.toLowerCase()))
+    );
     const parsed = parseBatchAccountEmailLines(batchText, existingEmails);
     if (parsed.entries.length === 0) {
       if (parsed.duplicateCount > 0 && parsed.invalidLines.length === 0) {
@@ -1528,7 +1586,7 @@ export function AccountCreationQueue({
         retailer: selectedRetailer,
         email: entry.email,
         password: entry.password,
-        smsProvider: selectedRetailer === 'pbandai' ? (singleSmsProvider || undefined) : undefined,
+        smsProvider: (selectedRetailer === 'pbandai' || selectedRetailer === 'walmart') ? (singleSmsProvider || undefined) : undefined,
         firstName: entry.firstName,
         lastName: entry.lastName,
         birthdate: entry.birthdate,
@@ -1550,41 +1608,69 @@ export function AccountCreationQueue({
     showToast(`Added ${toAdd.length} ${retailerName} ${toAdd.length === 1 ? 'task' : 'tasks'} to ${group.name}${skippedSuffix}.`);
   }
 
-  function handleImportFromCreatedEmails() {
-    if (!group || !emailQueue) return;
-    const sourceTasks = emailQueue.groups.flatMap(g => g.tasks).filter(t => importSelectedIds.has(t.id));
+  async function handleImportFromCreatedEmails() {
+    if (!group) return;
+    const allImportable = combinedEmailGroups.flatMap(g => g.tasks);
+    const sourceTasks = allImportable.filter(t => importSelectedIds.has(t.id));
     if (!sourceTasks.length) {
       setError('Select at least one email account to import.');
       return;
     }
-    const existingEmails = new Set(group.tasks.map(t => t.email.toLowerCase()));
-    const toAdd: AccountTask[] = sourceTasks
-      .filter(t => !existingEmails.has(t.email.toLowerCase()))
-      .map((t, idx) => {
-        const preservedProxy = resolvePreservedProxyFields(t, proxies, idx);
-        return {
-          id: crypto.randomUUID(),
-          retailer: selectedRetailer,
-          email: t.email,
-          password: t.password,
-          smsProvider: selectedRetailer === 'pbandai' ? (singleSmsProvider || undefined) : undefined,
-          firstName: t.firstName,
-          lastName: t.lastName,
-          birthdate: t.birthdate,
-          proxy: preservedProxy.proxy,
-          proxyGroupId: preservedProxy.proxyGroupId,
-          imapAccountId: t.imapAccountId,
-          imapEmail: t.imapEmail,
-          sourceEmailTaskId: t.id,
-          warmupEnabled: singleWarmup,
-          addedAt: Date.now(),
-          status: 'pending'
-        };
-      });
-    if (!toAdd.length) {
+    const existingEmails = new Set(
+      queue.groups.filter(g => g.retailer === selectedRetailer).flatMap(g => g.tasks.map(t => t.email.toLowerCase()))
+    );
+    const filteredSource = sourceTasks.filter(t => !existingEmails.has(t.email.toLowerCase()));
+    if (!filteredSource.length) {
       setError(`All selected emails already exist in this ${retailerName} group.`);
       return;
     }
+
+    const useExplicitProxyGroup = Boolean(importProxyGroupId && importProxyGroupId !== '__direct__');
+    const explicitProxyLines = useExplicitProxyGroup
+      ? await loadProxyPoolForGroup(importProxyGroupId, proxies)
+      : [];
+    const needsPassword = selectedRetailer !== 'pokemoncenter';
+    const now = Date.now();
+
+    const toAdd: AccountTask[] = filteredSource.map((t, idx) => {
+      let proxy: string | undefined;
+      let proxyGroupId: string | undefined;
+      if (importProxyGroupId === '__direct__') {
+        proxy = undefined;
+        proxyGroupId = undefined;
+      } else if (useExplicitProxyGroup) {
+        proxyGroupId = importProxyGroupId;
+        proxy = explicitProxyLines.length > 0 ? explicitProxyLines[idx % explicitProxyLines.length] : undefined;
+      } else {
+        const preservedProxy = resolvePreservedProxyFields(t, proxies, idx);
+        proxy = preservedProxy.proxy;
+        proxyGroupId = preservedProxy.proxyGroupId;
+      }
+
+      const firstName = t.firstName || generateRandomFirstName('mixed');
+      const lastName = t.lastName || generateRandomLastName();
+      const password = t.password || (needsPassword ? generateStandardPassword(12, 16) : undefined);
+      const birthdate = t.birthdate || generateBirthdate();
+
+      return {
+        id: crypto.randomUUID(),
+        retailer: selectedRetailer,
+        email: t.email,
+        password,
+        smsProvider: (selectedRetailer === 'pbandai' || selectedRetailer === 'walmart') ? (singleSmsProvider || undefined) : undefined,
+        firstName,
+        lastName,
+        birthdate,
+        proxy,
+        proxyGroupId,
+        imapAccountId: t.imapAccountId,
+        imapEmail: t.imapEmail,
+        sourceEmailTaskId: t.id,
+        warmupEnabled: singleWarmup,
+        addedAt: now + idx,
+        status: 'pending'
+      };
+    });
     setImportSelectedIds(new Set());
     appendTasks(toAdd, 'pending');
   }
@@ -1762,7 +1848,28 @@ export function AccountCreationQueue({
     ]);
   }
 
-  const emailGroupsList = emailQueue?.groups ?? [];
+  const outlookEmailGroups = (emailQueue?.groups ?? []).map(g => ({
+    id: `outlook:${g.id}`,
+    name: g.name,
+    providerLabel: 'Outlook',
+    tasks: g.tasks
+  }));
+  const icloudEmailGroups = (icloudQueue?.groups ?? [])
+    .filter(g => g.completedEmails.length > 0)
+    .map(g => ({
+      id: `icloud:${g.id}`,
+      name: `Apple: ${g.name}`,
+      providerLabel: 'Apple Hide My Email',
+      tasks: g.completedEmails.map((entry): EmailCreationTask => ({
+        id: entry.id,
+        email: entry.email,
+        addedAt: entry.createdAt,
+        completedAt: entry.createdAt,
+        status: 'completed'
+      }))
+    }));
+  const combinedEmailGroups = [...outlookEmailGroups, ...icloudEmailGroups];
+  const emailGroupsList = combinedEmailGroups;
   const activeImportEmailGroup = emailGroupsList.find(g => g.id === importEmailGroupId) ?? emailGroupsList[0];
   const importCandidates: EmailCreationTask[] = sortCreationTasks(
     (activeImportEmailGroup?.tasks ?? []).filter(
@@ -1819,7 +1926,7 @@ export function AccountCreationQueue({
                       <RetailerBrandIcon retailer={retailer.id} size={22} />
                     </span>
                     <span className="account-retailer-label">
-                      {retailer.id === 'pbandai' ? 'P-Bandai' : retailer.id === 'pokemoncenter' ? 'Pokémon Ctr' : retailer.name}
+                      {retailer.id === 'pbandai' ? 'P-Bandai' : retailer.id === 'pokemoncenter' ? 'Pokémon Ctr' : retailer.id === 'walmart' ? 'Walmart' : retailer.name}
                     </span>
                   </button>
                 </li>
@@ -2256,6 +2363,7 @@ export function AccountCreationQueue({
                     <Loader2 size={14} className="animate-spin text-amber-600 dark:text-amber-400 flex-none" aria-hidden="true" />
                     <span className="text-amber-900 dark:text-amber-200 truncate">
                       Running {runningTask ? retailerDisplayName(runningTask.retailer) : retailerName} (1 at a time): <strong>{runningTask?.email ?? 'Active task'}</strong>
+                      {runningTaskId && taskStatusMessages[runningTaskId] ? ` · ${taskStatusMessages[runningTaskId]}` : ''}
                       {queuedTaskIds.length > 0 ? ` · ${queuedTaskIds.length} queued (stagger: ${staggerSeconds}s)` : ''}
                     </span>
                   </>
@@ -2266,9 +2374,7 @@ export function AccountCreationQueue({
                   <button
                     type="button"
                     className={`email-control email-control-sm text-xs py-1 px-2.5 flex items-center gap-1 ${
-                      taskStatusStages[runningTaskId] === 'captcha_manual' ||
-                      taskStatusStages[runningTaskId] === 'code_manual' ||
-                      taskStatusStages[runningTaskId] === 'verify_link_manual'
+                      isManualActionStage(taskStatusStages[runningTaskId])
                         ? 'email-primary'
                         : ''
                     }`}
@@ -2421,14 +2527,23 @@ export function AccountCreationQueue({
                           {runningTaskId === task.id && taskStatusMessages[task.id] && (
                             <div className="text-xs text-amber-600 dark:text-amber-400 font-medium flex items-center gap-1.5 mt-1">
                               <Loader2 size={12} className="animate-spin flex-none" />
-                              <span className="truncate" title={taskStatusMessages[task.id]}>{taskStatusMessages[task.id]}</span>
+                              {isManualActionStage(taskStatusStages[task.id]) && retryingTaskId !== task.id ? (
+                                <button
+                                  type="button"
+                                  className="truncate text-left font-bold underline decoration-dotted cursor-pointer hover:opacity-80"
+                                  title="Click to open the browser window and complete this step by hand"
+                                  onClick={() => void handleShowBrowser(task.id)}
+                                >
+                                  {taskStatusMessages[task.id]}
+                                </button>
+                              ) : (
+                                <span className="truncate" title={taskStatusMessages[task.id]}>{taskStatusMessages[task.id]}</span>
+                              )}
                               {retryingTaskId !== task.id && (
                                 <button
                                   type="button"
                                   className={`text-[11px] flex-none ml-1 cursor-pointer hover:underline ${
-                                    taskStatusStages[task.id] === 'captcha_manual' ||
-                                    taskStatusStages[task.id] === 'code_manual' ||
-                                    taskStatusStages[task.id] === 'verify_link_manual'
+                                    isManualActionStage(taskStatusStages[task.id])
                                       ? 'font-bold text-amber-700 dark:text-amber-300 underline'
                                       : 'text-violet-600 dark:text-violet-400'
                                   }`}
@@ -2447,20 +2562,23 @@ export function AccountCreationQueue({
                             </div>
                           )}
 
-                          {runningTaskId !== task.id && task.lastStatusMessage && (
-                            <div className={`text-xs flex items-center gap-1.5 mt-1 ${task.status === 'failed' ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'}`}>
-                              <span className="truncate max-w-[460px]" title={task.lastStatusMessage}>{task.lastStatusMessage}</span>
-                              {((taskLogs[task.id]?.length ?? 0) > 0 || (task.lastLogs?.length ?? 0) > 0) && (
-                                <button
-                                  type="button"
-                                  className="text-[11px] text-violet-600 dark:text-violet-400 hover:underline flex-none cursor-pointer"
-                                  onClick={() => setViewingLogsTaskId(task.id)}
-                                >
-                                  View logs
-                                </button>
-                              )}
-                            </div>
-                          )}
+                          {runningTaskId !== task.id && task.lastStatusMessage && (() => {
+                            const savedSummary = formatSavedTaskStatus(task.status, task.lastStatusMessage, 'account');
+                            return (
+                              <div className={`text-xs flex items-center gap-1.5 mt-1 ${task.status === 'failed' ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                                <span className="truncate max-w-[460px]" title={savedSummary}>{savedSummary}</span>
+                                {((taskLogs[task.id]?.length ?? 0) > 0 || (task.lastLogs?.length ?? 0) > 0) && (
+                                  <button
+                                    type="button"
+                                    className="text-[11px] text-violet-600 dark:text-violet-400 hover:underline flex-none cursor-pointer"
+                                    onClick={() => setViewingLogsTaskId(task.id)}
+                                  >
+                                    View logs
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="email-col-date">
                           {(() => {
@@ -2777,7 +2895,22 @@ export function AccountCreationQueue({
                     )}
                   </div>
 
-                  {selectedRetailer === 'pbandai' && (
+                  <label className="email-form-field">
+                    Proxy Group (distributed across all selected emails)
+                    <select
+                      className="email-field"
+                      value={importProxyGroupId}
+                      onChange={e => setImportProxyGroupId(e.target.value)}
+                    >
+                      <option value="">Keep email&apos;s existing proxy (or Direct)</option>
+                      <option value="__direct__">Direct (no proxy)</option>
+                      {proxies?.groups?.map(g => (
+                        <option key={g.id} value={g.id}>{g.name} ({g.count})</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {(selectedRetailer === 'pbandai' || selectedRetailer === 'walmart') && (
                     <label className="email-form-field">
                       SMS Provider
                       <select
@@ -2816,7 +2949,7 @@ export function AccountCreationQueue({
                       type="button"
                       className="email-control email-primary"
                       disabled={importSelectedIds.size === 0}
-                      onClick={handleImportFromCreatedEmails}
+                      onClick={() => void handleImportFromCreatedEmails()}
                     >
                       Add {importSelectedIds.size || ''} to {group.name}
                     </button>
@@ -2909,7 +3042,7 @@ export function AccountCreationQueue({
                   </label>
                 )}
 
-                {selectedRetailer === 'pbandai' && (
+                {(selectedRetailer === 'pbandai' || selectedRetailer === 'walmart') && (
                   <label className="email-form-field">
                     SMS Provider
                     <select
@@ -2960,13 +3093,13 @@ export function AccountCreationQueue({
               </label>
               {selectedRetailer !== 'pokemoncenter' && (
                 <label className="email-form-field">
-                  {selectedRetailer === 'pbandai' ? 'Password (optional — random compliant P-Bandai password auto-generated & saved)' : 'Password'}
+                  {(selectedRetailer === 'pbandai' || selectedRetailer === 'walmart') ? 'Password (optional — auto-generated & saved if blank)' : 'Password'}
                   <input
                     className="email-field font-mono text-xs"
                     type="text"
                     name="password"
-                    placeholder={selectedRetailer === 'pbandai' ? 'Auto-generated if blank' : undefined}
-                    required={selectedRetailer !== 'pbandai'}
+                    placeholder={(selectedRetailer === 'pbandai' || selectedRetailer === 'walmart') ? 'Auto-generated if blank' : undefined}
+                    required={selectedRetailer !== 'pbandai' && selectedRetailer !== 'walmart'}
                   />
                 </label>
               )}
@@ -3009,7 +3142,7 @@ export function AccountCreationQueue({
                   </select>
                 </label>
               )}
-              {selectedRetailer === 'pbandai' && (
+              {(selectedRetailer === 'pbandai' || selectedRetailer === 'walmart') && (
                 <label className="email-form-field">
                   SMS Provider
                   <select

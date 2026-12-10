@@ -41,6 +41,8 @@ contextBridge.exposeInMainWorld('desktopApp', {
     stopSignupTask: input => ipcRenderer.invoke('outlook:stopSignupTask', input),
     signupTaskStatus: input => ipcRenderer.invoke('outlook:signupTaskStatus', input),
     showSignupBrowser: input => ipcRenderer.invoke('outlook:showSignupBrowser', input),
+    submitSignupCode: input => ipcRenderer.invoke('outlook:submitSignupCode', input),
+    clearIcloudCookies: input => ipcRenderer.invoke('outlook:clearIcloudCookies', input),
     onSignupProgress: listener => {
       const handler = (_event, progress) => listener(progress);
       ipcRenderer.on('outlook:signupProgress', handler);

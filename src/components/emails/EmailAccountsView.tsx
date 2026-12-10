@@ -9,8 +9,10 @@ import { EmailInbox } from './EmailInbox';
 import { EmailAccountExport } from './EmailAccountExport';
 import { EmailAccountDetails } from './EmailAccountDetails';
 import { EmailCreationQueue, readEmailCreationQueue, type Task as CreationTask } from './EmailCreationQueue';
+import { IcloudHideMyEmailQueue } from './IcloudHideMyEmailQueue';
 import { AccountCreationQueue } from './AccountCreationQueue';
-import { resolvePreservedProxyFields } from './creationQueueShared';
+import { EmailCreatorProviderIcon, resolvePreservedProxyFields } from './creationQueueShared';
+import { readIcloudHmeQueue } from '../../utils/icloudHmeStorage';
 import {
   RETAILERS,
   readAccountCreationQueue,
@@ -70,15 +72,19 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
   const [inboxSearch,setInboxSearch]=useState('');
   const emailsActive = inboxesActive || manager;
   const [managerTab, setManagerTab] = useState<'create' | 'accounts'>('create');
+  const [emailCreatorProvider, setEmailCreatorProvider] = useState<'outlook' | 'apple'>('outlook');
   const [showFilters, setShowFilters] = useState(false);
   const [creationQueue, setCreationQueue] = useState(readEmailCreationQueue);
   const [addingCreationTask, setAddingCreationTask] = useState(false);
+  const [icloudQueue, setIcloudQueue] = useState(readIcloudHmeQueue);
+  const [addingIcloudTask, setAddingIcloudTask] = useState(false);
   const [accountQueue, setAccountQueue] = useState(readAccountCreationQueue);
   const [addingAccountTask, setAddingAccountTask] = useState(false);
   const [focusAccountGroupId, setFocusAccountGroupId] = useState('');
   const [externalAccountRunRequest, setExternalAccountRunRequest] = useState<{ taskId: string; nonce: number } | null>(null);
   const [creatorOpened, setCreatorOpened] = useState(creator);
   const emailActiveStateRef = useRef({ runningCount: 0, queuedCount: 0 });
+  const icloudActiveStateRef = useRef({ runningCount: 0, queuedCount: 0 });
   const accountActiveStateRef = useRef({ runningCount: 0, queuedCount: 0 });
   const creating = creator && managerTab === 'create';
   const creatingAccounts = creator && managerTab === 'accounts';
@@ -88,8 +94,14 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
   }, [creator]);
 
   function syncActiveTasksToDesktop() {
-    const runningCount = emailActiveStateRef.current.runningCount + accountActiveStateRef.current.runningCount;
-    const queuedCount = emailActiveStateRef.current.queuedCount + accountActiveStateRef.current.queuedCount;
+    const runningCount =
+      emailActiveStateRef.current.runningCount +
+      icloudActiveStateRef.current.runningCount +
+      accountActiveStateRef.current.runningCount;
+    const queuedCount =
+      emailActiveStateRef.current.queuedCount +
+      icloudActiveStateRef.current.queuedCount +
+      accountActiveStateRef.current.queuedCount;
     window.desktopApp?.setActiveTasksState?.({
       active: runningCount > 0 || queuedCount > 0,
       runningCount,
@@ -1207,16 +1219,24 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
 
     const createdIds: string[] = [];
     const updatedTasks = [...targetGroup.tasks];
+    // One email may only have one task per retailer across ALL groups: assigning the
+    // same email twice used to create duplicate rows (and duplicate account attempts).
+    const existingEmailIds = new Map<string, string>();
+    for (const g of nextGroups) {
+      if (g.retailer !== retailer) continue;
+      for (const t of g.tasks) existingEmailIds.set(t.email.toLowerCase(), t.id);
+    }
 
     for (let idx = 0; idx < emailTasks.length; idx++) {
       const src = emailTasks[idx];
-      const existing = updatedTasks.find(t => t.email.toLowerCase() === src.email.toLowerCase());
-      if (existing) {
-        createdIds.push(existing.id);
+      const existingId = existingEmailIds.get(src.email.toLowerCase());
+      if (existingId) {
+        createdIds.push(existingId);
         continue;
       }
       const id = crypto.randomUUID();
       createdIds.push(id);
+      existingEmailIds.set(src.email.toLowerCase(), id);
       const preservedProxy = resolvePreservedProxyFields(src, proxies, idx);
       const newTask: AccountTask = {
         id,
@@ -1272,10 +1292,29 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
           </button>}
           {!creator && manager && <button type="button" className="email-control" disabled={!accounts.length}
             onClick={() => openDialog({ kind: 'export', ids: selection.map(item => item.id) })}><Download size={15} aria-hidden="true"/>Export accounts</button>}
-          {creating ? <button type="button" className="email-control email-primary" disabled={!connected.length || !creationQueue.groups.length}
-            title={!connected.length ? 'Connect an email account first' : creationQueue.groups.length ? undefined : 'Add a group first'} onClick={() => setAddingCreationTask(true)}>
-            <Plus size={15} aria-hidden="true"/>Add Task
-          </button> : creatingAccounts ? <button type="button" className="email-control email-primary" disabled={!accountQueue.groups.length}
+          {creating ? (
+            emailCreatorProvider === 'apple' ? (
+              <button
+                type="button"
+                className="email-control email-primary"
+                disabled={!icloudQueue.groups.length}
+                title={icloudQueue.groups.length ? 'Add an Apple iCloud account' : 'Add a group first'}
+                onClick={() => setAddingIcloudTask(true)}
+              >
+                <Plus size={15} aria-hidden="true"/>Add Task
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="email-control email-primary"
+                disabled={!connected.length || !creationQueue.groups.length}
+                title={!connected.length ? 'Connect an email account first' : creationQueue.groups.length ? undefined : 'Add a group first'}
+                onClick={() => setAddingCreationTask(true)}
+              >
+                <Plus size={15} aria-hidden="true"/>Add Task
+              </button>
+            )
+          ) : creatingAccounts ? <button type="button" className="email-control email-primary" disabled={!accountQueue.groups.length}
             title={accountQueue.groups.length ? undefined : 'Add a retailer group first'} onClick={() => setAddingAccountTask(true)}>
             <Plus size={15} aria-hidden="true"/>Add Task
           </button> : <button type="button" className="email-control email-primary" disabled={!canEditAccounts} onClick={() => {
@@ -1339,48 +1378,104 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
       {(creatorOpened || creator) && (
         <>
           <div id="email-create-panel" role="tabpanel" aria-labelledby="email-tab-create" className={creating ? 'email-tab-panel' : 'hidden'}>
-            <EmailCreationQueue queue={creationQueue} onQueueChange={setCreationQueue}
-              addingTask={addingCreationTask} onCloseTask={() => setAddingCreationTask(false)}
-              proxies={proxies}
-              accounts={accounts}
-              onConnectEmail={() => {
-                useProfileStore.getState().setActiveTab('email-connected');
-                openDialog({ kind: 'import' });
-              }}
-              onConnectTasks={connectCreationTasks}
-              onOpenInbox={openInbox}
-              onShowAccount={showInDirectory}
-              connectingAccountIds={[...(activeSignIn?.id ? [activeSignIn.id] : []), ...queuedIds]}
-              connectionErrors={Object.fromEntries(
-                Object.entries(taskProgress).flatMap(([id, entry]) =>
-                  id && entry?.state === 'failed' && entry.error ? [[id, entry.error]] : []
-                )
-              )}
-              connectionWaits={Object.fromEntries(
-                Object.entries(taskProgress).flatMap(([id, entry]) =>
-                  id && entry?.state === 'running' && entry.wait ? [[id, entry.wait]] : []
-                )
-              )}
-              accountQueue={accountQueue}
-              onAssignToAccount={handleAssignToAccount}
-              onRunAccountTask={accountTaskId => {
-                setManagerTab('accounts');
-                setExternalAccountRunRequest({ taskId: accountTaskId, nonce: Date.now() });
-              }}
-              onOpenAccountGroup={groupId => {
-                setFocusAccountGroupId(groupId);
-                setManagerTab('accounts');
-              }}
-              onActiveStateChange={state => {
-                emailActiveStateRef.current = state;
-                syncActiveTasksToDesktop();
-              }}/>
+            <div className="account-creation-workspace">
+              <section className="email-panel account-retailer-strip" aria-label="Email providers">
+                <div className="email-panel-heading">
+                  <div>
+                    <h2>Email Providers</h2>
+                    <p className="email-muted">Select a provider</p>
+                  </div>
+                </div>
+                <ul className="account-retailer-list">
+                  {([
+                    { id: 'outlook' as const, label: 'Outlook', description: 'Create @outlook.com email accounts' },
+                    { id: 'apple' as const, label: 'Apple', description: 'Create iCloud+ Hide My Email aliases (5/hr)' }
+                  ]).map(provider => {
+                    const isSelected = emailCreatorProvider === provider.id;
+                    return (
+                      <li
+                        key={provider.id}
+                        className="account-retailer-item"
+                        data-current={isSelected ? 'true' : undefined}
+                      >
+                        <button
+                          type="button"
+                          className="account-retailer-button"
+                          aria-current={isSelected ? 'true' : undefined}
+                          title={`${provider.label} — ${provider.description}`}
+                          onClick={() => setEmailCreatorProvider(provider.id)}
+                        >
+                          <span className="account-retailer-icon">
+                            <EmailCreatorProviderIcon provider={provider.id} size={22} />
+                          </span>
+                          <span className="account-retailer-label">{provider.label}</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+
+              <div className={emailCreatorProvider === 'outlook' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+                <EmailCreationQueue queue={creationQueue} onQueueChange={setCreationQueue}
+                  addingTask={addingCreationTask} onCloseTask={() => setAddingCreationTask(false)}
+                  proxies={proxies}
+                  accounts={accounts}
+                  onConnectEmail={() => {
+                    useProfileStore.getState().setActiveTab('email-connected');
+                    openDialog({ kind: 'import' });
+                  }}
+                  onConnectTasks={connectCreationTasks}
+                  onOpenInbox={openInbox}
+                  onShowAccount={showInDirectory}
+                  connectingAccountIds={[...(activeSignIn?.id ? [activeSignIn.id] : []), ...queuedIds]}
+                  connectionErrors={Object.fromEntries(
+                    Object.entries(taskProgress).flatMap(([id, entry]) =>
+                      id && entry?.state === 'failed' && entry.error ? [[id, entry.error]] : []
+                    )
+                  )}
+                  connectionWaits={Object.fromEntries(
+                    Object.entries(taskProgress).flatMap(([id, entry]) =>
+                      id && entry?.state === 'running' && entry.wait ? [[id, entry.wait]] : []
+                    )
+                  )}
+                  accountQueue={accountQueue}
+                  onAssignToAccount={handleAssignToAccount}
+                  onRunAccountTask={accountTaskId => {
+                    setManagerTab('accounts');
+                    setExternalAccountRunRequest({ taskId: accountTaskId, nonce: Date.now() });
+                  }}
+                  onOpenAccountGroup={groupId => {
+                    setFocusAccountGroupId(groupId);
+                    setManagerTab('accounts');
+                  }}
+                  onActiveStateChange={state => {
+                    emailActiveStateRef.current = state;
+                    syncActiveTasksToDesktop();
+                  }}/>
+              </div>
+
+              <div className={emailCreatorProvider === 'apple' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+                <IcloudHideMyEmailQueue
+                  queue={icloudQueue}
+                  onQueueChange={setIcloudQueue}
+                  addingTask={addingIcloudTask}
+                  onCloseTask={() => setAddingIcloudTask(false)}
+                  proxies={proxies}
+                  onActiveStateChange={state => {
+                    icloudActiveStateRef.current = state;
+                    syncActiveTasksToDesktop();
+                  }}
+                />
+              </div>
+            </div>
           </div>
           <div id="email-accounts-panel" role="tabpanel" aria-labelledby="email-tab-accounts" className={creatingAccounts ? 'email-tab-panel' : 'hidden'}>
             <AccountCreationQueue
               queue={accountQueue}
               onQueueChange={setAccountQueue}
               emailQueue={creationQueue}
+              icloudQueue={icloudQueue}
               addingTask={addingAccountTask}
               onCloseTask={() => setAddingAccountTask(false)}
               proxies={proxies}
