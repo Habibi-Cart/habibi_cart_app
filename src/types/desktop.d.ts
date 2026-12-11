@@ -181,6 +181,11 @@ declare global {
         ordersDiscordConfigure: (input: import('./orders').DiscordScanSettings) => Promise<EmailResult<OrderWorkspace>>;
         ordersOpenDiscord: (input: { id: string; sourceId: string }) => Promise<EmailResult<boolean>>;
         ordersScan: (input?: { failedOnly: boolean } | { incompleteOnly: boolean } | { withTracking: boolean }) => Promise<EmailResult<OrderProgress>>;
+        ordersScanRaffles?: (input?: { days?: 7 | 30 | 90 | 365 }) => Promise<EmailResult<OrderProgress>>;
+        ordersRafflesStatus?: () => Promise<EmailResult<OrderProgress>>;
+        ordersCancelRaffles?: (input?: { runId?: string }) => Promise<EmailResult<boolean>>;
+        ordersUpdateRaffle?: (input: { id: string; claimed: boolean }) => Promise<EmailResult<OrderWorkspace>>;
+        ordersDeleteRaffle?: (input: { ids: string[] }) => Promise<EmailResult<OrderWorkspace>>;
         ordersDismissSourceConflict: (input: { sourceId: string; revision: string }) => Promise<EmailResult<OrderWorkspace>>;
         ordersCancel: (input: { runId: string }) => Promise<EmailResult<boolean>>;
         ordersAssign: (input: { id: string; assignment: OrderAssignment | null }) => Promise<EmailResult<OrderWorkspace>>;

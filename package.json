@@ -1,7 +1,7 @@
 {
   "name": "habibi-j1gs",
   "private": true,
-  "version": "2.9.53",
+  "version": "2.9.54",
   "description": "Habibi Cart desktop profile dashboard",
   "main": "desktop/main.cjs",
   "type": "module",
@@ -20,7 +20,7 @@
     "desktop:publish": "node scripts/publish-desktop.mjs",
     "desktop:login": "node scripts/login-github.mjs",
     "desktop:install": "npm run desktop:package && powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-desktop.ps1",
-    "test:desktop": "node --test scripts/graph-read.test.cjs scripts/desktop-protocol.test.cjs scripts/email-accounts.test.cjs scripts/email-export.test.cjs scripts/email-message-move.test.cjs scripts/imap-bridge.test.cjs scripts/proxy-groups.test.cjs scripts/creation-stats.test.cjs scripts/sms-providers.test.cjs scripts/outlook-setup.test.cjs scripts/orders.test.cjs scripts/product-evidence.test.cjs scripts/discord-orders.test.cjs scripts/order-enrichment.test.cjs scripts/tracking-ship24.test.cjs scripts/tracking-fedex.test.cjs scripts/tracking-usps.test.cjs scripts/tracking-scraper.test.cjs && node --import tsx --test scripts/order-reporting.test.ts scripts/order-columns.test.ts",
+    "test:desktop": "node --test scripts/graph-read.test.cjs scripts/desktop-protocol.test.cjs scripts/email-accounts.test.cjs scripts/email-export.test.cjs scripts/email-message-move.test.cjs scripts/imap-bridge.test.cjs scripts/proxy-groups.test.cjs scripts/creation-stats.test.cjs scripts/sms-providers.test.cjs scripts/outlook-setup.test.cjs scripts/orders.test.cjs scripts/raffle-parser.test.cjs scripts/product-evidence.test.cjs scripts/discord-orders.test.cjs scripts/order-enrichment.test.cjs scripts/tracking-ship24.test.cjs scripts/tracking-fedex.test.cjs scripts/tracking-usps.test.cjs scripts/tracking-scraper.test.cjs && node --import tsx --test scripts/order-reporting.test.ts scripts/order-columns.test.ts",
     "test:tracking": "node --test scripts/tracking-ship24.test.cjs scripts/tracking-fedex.test.cjs scripts/tracking-usps.test.cjs scripts/tracking-scraper.test.cjs scripts/order-enrichment.test.cjs",
     "test:tracking:smoke": "node scripts/tracking-ship24-smoke.mjs",
     "test:orders:smoke": "node scripts/orders-smoke.mjs",

@@ -9,10 +9,11 @@ const { createFedExClient, FedExError, validCredentials, credentialsId } = requi
 const { createUSPSClient, USPSError, validCredentials: validUSPSCredentials, validTracking: validUSPSTracking, credentialsId: uspsCredentialsId } = require('./tracking-usps.cjs');
 const { ScraperError } = require('./tracking-scraper.cjs');
 const { PARSER_VERSION, parseOrderMessage, buildOrder } = require('./order-parser.cjs');
+const { RAFFLE_PARSER_VERSION, parseRaffleMessage } = require('./raffle-parser.cjs');
 const { DISCORD_EVIDENCE_VERSION, parseDiscordMessages, repairSavedDiscordEvent, createDiscordReader, DiscordOrdersError, snowflake, beforeTime } = require('./order-discord.cjs');
 
-const empty = () => ({ version: 1, parserVersion: PARSER_VERSION, discordEvidenceVersion: DISCORD_EVIDENCE_VERSION,
-  settings: { accountIds: [], days: 30, automatic: false }, checkpoints: {}, orders: [] });
+const empty = () => ({ version: 1, parserVersion: PARSER_VERSION, raffleParserVersion: RAFFLE_PARSER_VERSION, discordEvidenceVersion: DISCORD_EVIDENCE_VERSION,
+  settings: { accountIds: [], days: 30, automatic: false }, checkpoints: {}, raffleCheckpoints: {}, orders: [], raffles: [], clearedRaffleIds: [] });
 class OrdersError extends Error {}
 
 function manualAmount(raw) {
@@ -26,7 +27,7 @@ function manualAmount(raw) {
 function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanPage, openExternal,
   now = () => Date.now(), intervalMs = 300_000, discordIntervalMs = 60_000, discordFetch,
   assetFetch = globalThis.fetch, trackingFetch = globalThis.fetch, prepareProductPhoto = validatePhoto, readProductSource, readTrackingPage, readScrapedTracking }) {
-  let queue = Promise.resolve(), run = null, timer = null, discordTimer = null, closed = false, configuring = null;
+  let queue = Promise.resolve(), run = null, raffleRun = null, timer = null, discordTimer = null, closed = false, configuring = null;
   let trackingRun = null, photoRun = null;
   const refreshedInboxes = new Set();
   let trackingError;
@@ -37,6 +38,7 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
   const trackingMonth = () => new Date(now()).toISOString().slice(0, 7);
   const discordReader = createDiscordReader({ fetch: discordFetch, now });
   let progress = { running: false, checked: 0, matched: 0, accounts: [], errors: [] };
+  let raffleProgress = { running: false, checked: 0, matched: 0, accounts: [], errors: [] };
   const photosFit = photos => Buffer.byteLength(JSON.stringify(photos)) <= 12 * 1024 * 1024;
   const serialize = task => { const pending = queue.catch(() => {}).then(task); queue = pending; return pending; };
   function scanWindow(checkpoint, days) {
@@ -124,6 +126,34 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
       order.manualDetails = { ...order.manualDetails, itemPrices: [...preferred.values()] };
       repaired = true;
     }
+    if (Array.isArray(value.raffles) && value.raffles.length && value.raffleParserVersion !== RAFFLE_PARSER_VERSION) {
+      value.raffles = value.raffles
+        .map(saved => {
+          const reparsed = parseRaffleMessage({
+            id: saved.messageId,
+            accountId: saved.accountId,
+            accountEmail: saved.accountEmail,
+            from: saved.from,
+            to: saved.originalRecipient ? [saved.originalRecipient] : [],
+            receivedAt: saved.receivedAt,
+            subject: saved.subject,
+            body: saved.text || saved.snippet || '',
+            html: false
+          });
+          if (!reparsed) return null;
+          return {
+            ...reparsed,
+            id: saved.id,
+            key: saved.key || reparsed.key,
+            ...(saved.claimUrl && !reparsed.claimUrl ? { claimUrl: saved.claimUrl } : {}),
+            ...(saved.claimed !== undefined ? { claimed: saved.claimed } : {}),
+            ...(saved.claimedAt ? { claimedAt: saved.claimedAt } : {})
+          };
+        })
+        .filter(Boolean);
+      value.raffleParserVersion = RAFFLE_PARSER_VERSION;
+      repaired = true;
+    }
     if (repaired) await save(value);
     return value;
   }
@@ -170,7 +200,10 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     packages: orderParcels({ ...order, events }),
     sources: events.map(e => ({ id: e.id, kind: e.kind, partial: e.partial, ...e.source,
       occurredAt: e.occurredAt, reportedReason: !e.partial && !e.unconfirmed ? e.cancellationReason : undefined }))
-  })), tracking: { provider: providerOf(value),
+  })),
+  raffles: [...(value.raffles ?? [])].sort((a, b) => (Date.parse(b.receivedAt ?? '') || 0) - (Date.parse(a.receivedAt ?? '') || 0)),
+  raffleScan: { lastScan: value.raffleLastScan, running: !!raffleRun },
+  tracking: { provider: providerOf(value),
     connected: providerOf(value) === 'scraper' ? !!readScrapedTracking && readScrapedTracking.status?.().available !== false : value.trackingProvider === 'usps' ? validUSPSCredentials(value.usps) : value.trackingProvider === 'fedex' ? validCredentials(value.fedex) : value.trackingProvider === 'ship24' ? !!value.ship24?.apiKey : !!readTrackingPage,
     scraper: readScrapedTracking?.status?.(),
     hasKey: !!value.ship24?.apiKey, fedex: { connected: validCredentials(value.fedex), environment: value.fedex?.environment === 'production' ? 'production' : 'sandbox' },
@@ -232,6 +265,30 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
       const order = buildOrder(updated, previous);
       if (!previous) value.orders.push(order); else value.orders[index] = { ...order, id: previous.id };
     }
+  }
+
+  function mergeRaffles(value, parsedRaffles) {
+    if (!parsedRaffles?.length) return 0;
+    value.raffles ??= [];
+    const cleared = new Set(value.clearedRaffleIds ?? []);
+    let added = 0;
+    for (const raffle of parsedRaffles) {
+      if (cleared.has(raffle.id) || (raffle.key && cleared.has(raffle.key))) continue;
+      const existingIndex = value.raffles.findIndex(r => r.id === raffle.id || (raffle.key && r.key === raffle.key));
+      if (existingIndex >= 0) {
+        const previous = value.raffles[existingIndex];
+        value.raffles[existingIndex] = {
+          ...raffle,
+          id: previous.id,
+          ...(previous.claimed !== undefined && { claimed: previous.claimed }),
+          ...(previous.claimedAt && { claimedAt: previous.claimedAt })
+        };
+      } else if (value.raffles.length < 5_000) {
+        value.raffles.push(raffle);
+        added++;
+      }
+    }
+    return added;
   }
 
   async function scanDiscord(state, signal, selected) {
@@ -352,10 +409,13 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
               bestWatermark = result.highestUid;
             }
             const parsed = result.messages.map(message => parseOrderMessage({ ...message, accountId: id, accountEmail: account.email })).filter(Boolean);
+            const parsedRaffles = result.messages.map(message => parseRaffleMessage({ ...message, accountId: id, accountEmail: account.email })).filter(Boolean);
             await serialize(async () => {
               const latest = await read();
               if (!latest.settings.accountIds.includes(id)) throw new OrdersError('Scanning settings changed.');
               merge(latest, parsed);
+              mergeRaffles(latest, parsedRaffles);
+              latest.raffleLastScan = new Date(now()).toISOString();
               const next = result.nextCursor;
               const watermarkField = bestWatermark ? { imapWatermark: bestWatermark } : {};
               cp = next == null
@@ -363,6 +423,23 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
                 : { ...cp, historySince: cp.historySince ?? window.since, ...watermarkField, window: { ...window, cursor: next }, error: undefined };
               cp.lastAttempt = new Date(now()).toISOString();
               latest.checkpoints[id] = cp;
+              if (next == null) {
+                latest.raffleCheckpoints ??= {};
+                const prevRaffleCp = latest.raffleCheckpoints[id];
+                const prevLast = Date.parse(prevRaffleCp?.lastScan ?? '');
+                const nextLast = Date.parse(window.until);
+                const mergedWatermark = bestWatermark || prevRaffleCp?.imapWatermark;
+                latest.raffleCheckpoints[id] = {
+                  ...prevRaffleCp,
+                  lastScan: Number.isFinite(prevLast) && prevLast > nextLast ? prevRaffleCp.lastScan : window.until,
+                  historySince: prevRaffleCp?.historySince ?? window.since,
+                  days: Math.max(prevRaffleCp?.days ?? 0, latest.settings.days ?? 30),
+                  ...(mergedWatermark ? { imapWatermark: mergedWatermark } : {}),
+                  lastAttempt: cp.lastAttempt,
+                  window: undefined,
+                  error: undefined
+                };
+              }
               await save(latest, signal);
             });
             progress.checked += result.messages.length; progress.matched += parsed.length;
@@ -405,6 +482,108 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     progress = { runId: current.id, running: true, checked: 0, matched: 0, accounts: [], errors: [] };
     current.pending = execute(current);
     return { ...progress };
+  }
+  async function executeRaffleScan(current) {
+    const signal = current.controller.signal;
+    try {
+      const state = await serialize(read);
+      const days = current.days ?? state.settings.days ?? 30;
+      const accounts = (await listAccounts()).filter(account => account.connected);
+      if (!accounts.length) {
+        raffleProgress.errors.push({ message: 'No connected email inboxes found. Connect an inbox in Inboxes first.' });
+        return;
+      }
+      for (const account of accounts) {
+        signal.throwIfAborted();
+        raffleProgress.accountEmail = account.email;
+        const savedCp = (state.raffleCheckpoints ?? {})[account.id] ?? {};
+        // Only revisit older history if the user explicitly selects a wider lookback window than previously scanned.
+        const expandHistory = Number.isFinite(savedCp.days) && days > savedCp.days;
+        let cp = expandHistory ? {} : { ...savedCp };
+        let bestWatermark = cp.imapWatermark;
+        const window = scanWindow(cp, days);
+        let cursor = window.cursor;
+        try {
+          for (let page = 0; page < 20; page++) {
+            signal.throwIfAborted();
+            const result = await scanPage({
+              id: account.id,
+              since: window.since,
+              until: window.until,
+              cursor,
+              ...(bestWatermark && cursor == null ? { watermark: bestWatermark } : {}),
+              signal
+            });
+            signal.throwIfAborted();
+            if (result.highestUid && (!bestWatermark || bestWatermark.validity !== result.highestUid.validity || result.highestUid.uid > bestWatermark.uid)) {
+              bestWatermark = result.highestUid;
+            }
+            const parsedRaffles = result.messages
+              .map(message => parseRaffleMessage({ ...message, accountId: account.id, accountEmail: account.email }))
+              .filter(Boolean);
+            await serialize(async () => {
+              const latest = await read();
+              latest.raffleCheckpoints ??= {};
+              mergeRaffles(latest, parsedRaffles);
+              const next = result.nextCursor;
+              const watermarkField = bestWatermark ? { imapWatermark: bestWatermark } : {};
+              const coveredDays = Math.max(savedCp.days ?? 0, days);
+              cp = next == null
+                ? { lastScan: window.until, historySince: cp.historySince ?? window.since, days: coveredDays, ...watermarkField }
+                : { ...cp, historySince: cp.historySince ?? window.since, days: coveredDays, ...watermarkField, window: { ...window, cursor: next }, error: undefined };
+              cp.lastAttempt = new Date(now()).toISOString();
+              latest.raffleCheckpoints[account.id] = cp;
+              latest.raffleLastScan = cp.lastAttempt;
+              await save(latest, signal);
+            });
+            raffleProgress.checked += result.messages.length;
+            raffleProgress.matched += parsedRaffles.length;
+            cursor = result.nextCursor;
+            if (cursor == null) break;
+          }
+          raffleProgress.accounts.push(account.id);
+        } catch (error) {
+          signal.throwIfAborted();
+          const message = error instanceof OrdersError ? error.message : `Could not scan ${account.email}. Check its connection in Inboxes.`;
+          raffleProgress.errors.push({ accountId: account.id, message });
+          await serialize(async () => {
+            const latest = await read();
+            latest.raffleCheckpoints ??= {};
+            latest.raffleCheckpoints[account.id] = {
+              ...latest.raffleCheckpoints[account.id],
+              ...(error.code === 'SCAN_UID_CHANGED' ? { window: undefined } : {}),
+              lastAttempt: new Date(now()).toISOString(),
+              error: message
+            };
+            await save(latest, signal);
+          });
+        }
+      }
+      await serialize(async () => {
+        const latest = await read();
+        latest.raffleLastScan = new Date(now()).toISOString();
+        await save(latest, signal);
+      });
+    } catch (error) {
+      if (!signal.aborted) {
+        raffleProgress.errors.push({ message: error instanceof OrdersError ? error.message : 'Raffle scan stopped. Saved raffles were kept.' });
+      }
+    } finally {
+      raffleProgress.running = false;
+      raffleProgress.canceled = signal.aborted;
+      raffleProgress.finishedAt = new Date(now()).toISOString();
+      delete raffleProgress.accountEmail;
+      if (raffleRun === current) raffleRun = null;
+    }
+  }
+  function startRaffleScan(days) {
+    if (closed) throw new OrdersError('The app is closing.');
+    if (raffleRun) return { ...raffleProgress };
+    const current = { id: randomUUID(), controller: new AbortController(), days };
+    raffleRun = current;
+    raffleProgress = { runId: current.id, running: true, checked: 0, matched: 0, accounts: [], errors: [] };
+    current.pending = executeRaffleScan(current);
+    return { ...raffleProgress };
   }
   function drainRefreshedInboxes() {
     if (closed || run || configuring || !refreshedInboxes.size) return;
@@ -687,7 +866,7 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     resumeOrders() { if (!timer && !closed) { timer = setInterval(() => { void automatic(); void refreshTracking({ automatic: true }).catch(() => {}); }, intervalMs); timer.unref?.();
       discordTimer = setInterval(() => void automatic(true), discordIntervalMs); discordTimer.unref?.(); void automatic(); void automatic(true);
       void refreshPhotos().catch(() => {}); void refreshTracking({ automatic: true }).catch(() => {}); } },
-    closeOrders() { closed = true; clearInterval(timer); clearInterval(discordTimer); run?.controller.abort(); configuring?.abort(); trackingRun?.controller.abort(); photoRun?.abort(); fedex.forget(); usps.forget(); readScrapedTracking?.close?.(); },
+    closeOrders() { closed = true; clearInterval(timer); clearInterval(discordTimer); run?.controller.abort(); raffleRun?.controller.abort(); configuring?.abort(); trackingRun?.controller.abort(); photoRun?.abort(); fedex.forget(); usps.forget(); readScrapedTracking?.close?.(); },
     ordersRefreshTracking: input => refreshTracking(input),
     ordersCancelTracking() { trackingRun?.controller.abort(); return true; },
     async ordersConfigureTracking(input) {
@@ -789,6 +968,53 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
       }
       return start('all', input?.failedOnly ? 'failed' : input?.incompleteOnly ? 'incomplete' : 'all', input?.withTracking === true);
     },
+    ordersScanRaffles(input) {
+      let days;
+      if (input !== undefined) {
+        if (!input || typeof input !== 'object' || (input.days !== undefined && ![7, 30, 90, 365].includes(input.days))) {
+          throw new OrdersError('Choose a valid raffle scan period.');
+        }
+        days = input.days;
+      }
+      return startRaffleScan(days);
+    },
+    ordersRafflesStatus: () => structuredClone(raffleProgress),
+    ordersCancelRaffles({ runId } = {}) {
+      if (!raffleRun || (runId && raffleRun.id !== runId)) return false;
+      raffleRun.controller.abort();
+      return true;
+    },
+    ordersUpdateRaffle: input => serialize(async () => {
+      if (!input || typeof input.id !== 'string' || typeof input.claimed !== 'boolean') {
+        throw new OrdersError('Choose a saved raffle notification.');
+      }
+      const value = await read();
+      const target = (value.raffles ?? []).find(r => r.id === input.id);
+      if (!target) throw new OrdersError('That raffle notification was not found.');
+      target.claimed = input.claimed;
+      target.claimedAt = input.claimed ? new Date(now()).toISOString() : undefined;
+      await save(value);
+      return publicView(value);
+    }),
+    ordersDeleteRaffle: input => serialize(async () => {
+      const ids = input?.ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 500 || ids.some(id => typeof id !== 'string' || !id)) {
+        throw new OrdersError('Select at least one raffle notification to dismiss.');
+      }
+      const value = await read();
+      const idSet = new Set(ids);
+      const cleared = new Set(value.clearedRaffleIds ?? []);
+      for (const raffle of value.raffles ?? []) {
+        if (idSet.has(raffle.id)) {
+          cleared.add(raffle.id);
+          if (raffle.key) cleared.add(raffle.key);
+        }
+      }
+      value.raffles = (value.raffles ?? []).filter(r => !idSet.has(r.id));
+      value.clearedRaffleIds = [...cleared];
+      await save(value);
+      return publicView(value);
+    }),
     ordersDismissSourceConflict: input => serialize(async () => {
       const value = await read(), conflict = value.sourceConflicts?.find(c => c.sourceId === input?.sourceId);
       if (!conflict || conflict.revision !== input.revision) throw new OrdersError('This notification changed. Refresh the review first.');

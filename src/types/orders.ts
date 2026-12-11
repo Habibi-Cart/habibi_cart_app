@@ -66,8 +66,35 @@ export interface OrderBulkAmountEdit {
 export interface OrderBulkAssignment {
   groupId: string; items: { id: string; fingerprint: string; expectedAssignment: OrderAssignment | null; assignment: OrderAssignment }[];
 }
+export type RaffleKind = 'won' | 'selected' | 'invited';
+export interface RaffleRecord {
+  id: string;
+  key: string;
+  parserVersion: number;
+  retailer: string;
+  knownRetailer: boolean;
+  kind: RaffleKind;
+  matchedPhrase: string;
+  subject: string;
+  product?: string;
+  claimDeadline?: string;
+  claimUrl?: string;
+  from: string;
+  accountId: string;
+  accountEmail: string;
+  messageId: string;
+  originalRecipient?: string;
+  receivedAt?: string;
+  snippet: string;
+  text: string;
+  claimed?: boolean;
+  claimedAt?: string;
+}
+
 export interface OrderWorkspace {
   orders: OrderRecord[];
+  raffles?: RaffleRecord[];
+  raffleScan?: { lastScan?: string; running?: boolean };
   tracking?: { provider: 'carrier-page' | 'ship24' | 'fedex' | 'usps' | 'scraper'; connected: boolean; hasKey?: boolean;
     scraper?: { available: boolean; state: 'not-ready' | 'preparing' | 'ready' | 'unavailable'; carriers: string[] };
     fedex?: { connected: boolean; environment: 'sandbox' | 'production' };

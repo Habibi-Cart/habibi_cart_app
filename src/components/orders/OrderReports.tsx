@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { OrderRecord, OrderWorkspace } from '../../types/orders';
+import type { OrderRecord, OrderWorkspace, RaffleRecord } from '../../types/orders';
 import { checkout, currentReportRange, financeRows, localDay, presetRange, readSavedReportRange, saveReportRange, uniqueOrders, usableAmount, type FinanceDimension, type ReportRange } from '../../utils/order-reporting';
 import { reuseOrderData } from '../../utils/order-data';
 import { CheckoutAnalyzer } from './CheckoutAnalyzer';
@@ -9,7 +9,7 @@ import { moneyList, reportButton as button, reportInput as input, reportMoney } 
 type ReportPage = 'dashboard' | 'finance' | 'checkout-analyzer';
 const remembered = new Map<ReportPage, { range: ReturnType<typeof presetRange>; retailer: string; search: string; dimension: FinanceDimension; groupKey?: string }>();
 const noOrders: OrderRecord[] = [];
-type ReportProps = { page: 'dashboard'; range: ReportRange; onRangeChange: (range: ReportRange) => void; onOpenOrder: (id: string) => void; onOpenOrders?: OpenDashboardOrders; onOpenTracker?: () => void }
+type ReportProps = { page: 'dashboard'; range: ReportRange; onRangeChange: (range: ReportRange) => void; onOpenOrder: (id: string) => void; onOpenOrders?: OpenDashboardOrders; onOpenTracker?: () => void; onOpenRaffleInbox?: (raffle: RaffleRecord) => void }
   | { page: 'finance'; visible: boolean; onOpenOrder: (id: string) => void; onOpenOrders: (ids: string[], label: string) => void }
   | { page: 'checkout-analyzer'; visible: boolean; onOpenOrder: (id: string) => void };
 export function OrderReports(props: ReportProps) {
@@ -55,7 +55,7 @@ export function OrderReports(props: ReportProps) {
   const scoped = useMemo(() => page === 'finance' ? uniqueOrders(all).filter(o => (retailer === 'all' || o.retailer === retailer) && [o.orderNumber, o.originalRecipient, o.assignment?.profileName, ...o.products.map(p => p.name)].join(' ').toLowerCase().includes(search.toLowerCase())) : noOrders, [all, retailer, search, page]);
   const rows = useMemo(() => page === 'finance' ? financeRows(scoped, range, dimension) : [], [page, scoped, range, dimension]);
   const retailers = useMemo(() => [...new Set(all.map(o => o.retailer))].sort(), [all]);
-  if (props.page === 'dashboard') return <DashboardView workspace={workspace} error={error} available={!!api} range={range} onRangeChange={props.onRangeChange} onOpenOrder={props.onOpenOrder} onOpenOrders={props.onOpenOrders} onOpenTracker={props.onOpenTracker}/>;
+  if (props.page === 'dashboard') return <DashboardView workspace={workspace} error={error} available={!!api} range={range} onRangeChange={props.onRangeChange} onOpenOrder={props.onOpenOrder} onOpenOrders={props.onOpenOrders} onOpenTracker={props.onOpenTracker} onOpenRaffleInbox={props.onOpenRaffleInbox} onWorkspaceUpdate={next => setWorkspace(previous => reuseOrderData(previous, next))}/>;
   if (props.page === 'checkout-analyzer') return <CheckoutAnalyzer orders={all} range={range} onRangeChange={setReportRange}
     onOpenOrder={props.onOpenOrder} visible={props.visible} available={!!api} loaded={!!workspace} error={error}/>;
   const clearFilters = () => setGroupKey(undefined);

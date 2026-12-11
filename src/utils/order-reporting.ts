@@ -203,20 +203,67 @@ export function deliveryDay(value: string | undefined, reference: string | undef
   const date = new Date(fullYear, month, day, 12);
   if (date.getMonth() === month && date.getDate() === day) return localDay(date);
 }
+function deliveredLocalDay(value?: string) {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const ts = Date.parse(trimmed);
+  if (Number.isFinite(ts)) return localDay(new Date(ts));
+  return deliveryDay(trimmed, undefined);
+}
+
 export function upcomingDeliveries(orders: OrderRecord[], now = new Date()) {
   const today = localDay(now);
   type Delivery = { order: OrderRecord; tracking: string; carrier?: string };
   const rows: (Delivery & { day: string })[] = [];
   const estimates: (Delivery & { estimate: string })[] = [];
+  const deliveredToday: (Delivery & { day: string; deliveredToday: true })[] = [];
   let missing = 0, past = 0;
   for (const order of uniqueOrders(orders)) {
-    if (order.status !== 'ordered' && order.status !== 'shipped') continue;
+    if (order.status === 'canceled' || order.status === 'declined' || order.status === 'pending_review') continue;
     const parcels = orderParcels(order);
+    const deliveredEmailDay = deliveredLocalDay(
+      order.deliveryReportedAt ||
+      order.sources.filter(source => source.kind === 'delivered').map(source => source.occurredAt || source.receivedAt || '').sort().at(-1)
+    );
+    const manualDeliveredDay = order.manualDetails?.shippingStatus === 'delivered'
+      ? deliveredLocalDay(order.manualDetails?.deliveredAt || order.manualDetails?.updatedAt)
+      : undefined;
+    const orderDeliveredDay = deliveredEmailDay || manualDeliveredDay;
+
+    if (order.status === 'delivered') {
+      let matchedParcel = false;
+      for (const parcel of parcels) {
+        const pDay = deliveredLocalDay(parcel.deliveredAt) ||
+          (parcel.statusSource === 'carrier' ? deliveredLocalDay(parcel.lastChecked) : undefined) ||
+          orderDeliveredDay;
+        if (pDay === today) {
+          deliveredToday.push({ order, tracking: parcel.tracking, carrier: parcel.carrier, day: today, deliveredToday: true });
+          matchedParcel = true;
+        }
+      }
+      if (!matchedParcel && orderDeliveredDay === today) {
+        const first = parcels[0];
+        deliveredToday.push({ order, tracking: first?.tracking ?? '', carrier: first?.carrier, day: today, deliveredToday: true });
+      }
+      continue;
+    }
+
+    if (order.status !== 'ordered' && order.status !== 'shipped') continue;
     if (!parcels.length && order.status === 'shipped') missing++;
     const latestShipping = order.sources.filter(source => source.kind === 'shipped').map(source => source.receivedAt ?? '').sort().at(-1);
     for (const parcel of parcels) {
       const reference = parcel.manual ? order.manualDetails?.updatedAt : latestShipping || order.updatedAt || cohortDate(order);
-      if (parcel.status === 'delivered') continue;
+      if (parcel.status === 'delivered') {
+        const pDay = deliveredLocalDay(parcel.deliveredAt) ||
+          (parcel.statusSource === 'carrier' ? deliveredLocalDay(parcel.lastChecked) : undefined) ||
+          (parcel.statusSource === 'manual' ? manualDeliveredDay : undefined) ||
+          orderDeliveredDay;
+        if (pDay === today) {
+          deliveredToday.push({ order, tracking: parcel.tracking, carrier: parcel.carrier, day: today, deliveredToday: true });
+        }
+        continue;
+      }
       const estimate = parcel.expectedDelivery?.trim();
       const day = deliveryDay(estimate, reference);
       const entry = { order, tracking: parcel.tracking, carrier: parcel.carrier };
@@ -228,7 +275,8 @@ export function upcomingDeliveries(orders: OrderRecord[], now = new Date()) {
   }
   rows.sort((a, b) => a.day.localeCompare(b.day) || a.order.retailer.localeCompare(b.order.retailer));
   estimates.sort((a, b) => (b.order.updatedAt ?? '').localeCompare(a.order.updatedAt ?? ''));
-  return { rows, estimates, missing, past };
+  deliveredToday.sort((a, b) => (b.order.deliveryReportedAt ?? b.order.updatedAt ?? '').localeCompare(a.order.deliveryReportedAt ?? a.order.updatedAt ?? ''));
+  return { rows, estimates, deliveredToday, missing, past };
 }
 export function dashboardProducts(orders: OrderRecord[], range: ReportRange) {
   return dashboardProductsForActive(reportSummary(orders, range).activePlaced);

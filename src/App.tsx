@@ -19,7 +19,7 @@ import { MoveProfilesModal } from './components/profiles/MoveProfilesModal';
 import { GroupEditorModal } from './components/groups/GroupEditorModal';
 import { orderEmailVisit, type OrderEmailVisit } from './utils/order-email';
 import { currentReportRange, readSavedReportRange, saveReportRange } from './utils/order-reporting';
-import type { OrderRecord } from './types/orders';
+import type { OrderRecord, RaffleRecord } from './types/orders';
 import { installAppLayoutBasis } from './utils/appLayout';
 
 const CardVaultView = lazy(() => import('./components/cards/CardVaultView').then(module => ({ default: module.CardVaultView })));
@@ -80,6 +80,17 @@ export default function App() {
     useProfileStore.getState().setActiveTab('email-accounts');
   }
 
+  function openRaffleInbox(raffle: RaffleRecord) {
+    setEmailVisit({
+      requestId: crypto.randomUUID(),
+      recipient: raffle.originalRecipient || raffle.accountEmail,
+      sourceAccountIds: raffle.accountId ? [raffle.accountId] : [],
+      sourceAccountEmails: raffle.accountEmail ? [raffle.accountEmail] : []
+    });
+    setEmailAccountsOpened(true);
+    useProfileStore.getState().setActiveTab('email-accounts');
+  }
+
   return (
     <div className="flex flex-col h-screen w-screen bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 font-sans antialiased overflow-hidden select-text relative transition-colors duration-150">
       {/* Window title bar */}
@@ -118,7 +129,8 @@ export default function App() {
           {activeTab === 'dashboard' && <OrderReports page="dashboard" range={orderRange} onRangeChange={setOrderRange}
             onOpenOrder={id => openReportedOrders({ id, scope: { ids: [id], label: 'Delivery tracker' }, section: 'shipping', includeAllDates: true, returnTo: 'dashboard' })}
             onOpenOrders={(ids, label) => openReportedOrders({ scope: { ids, label, initialFilter: 'confirmed' }, returnTo: 'dashboard' })}
-            onOpenTracker={() => openReportedOrders({ tracker: true, returnTo: 'dashboard' })}/>}
+            onOpenTracker={() => openReportedOrders({ tracker: true, returnTo: 'dashboard' })}
+            onOpenRaffleInbox={openRaffleInbox}/>}
           {(activeTab === 'checkout-analyzer' || reportReturn === 'checkout-analyzer') && <div className={activeTab === 'checkout-analyzer' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
             <OrderReports page="checkout-analyzer" visible={activeTab === 'checkout-analyzer'}
               onOpenOrder={id => openReportedOrders({ id, includeAllDates: true, returnTo: 'checkout-analyzer' })}/>
