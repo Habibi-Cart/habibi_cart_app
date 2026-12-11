@@ -109,7 +109,9 @@ try {
   saved = await page.evaluate(() => window.desktopApp.outlook.ordersList());
   assert.equal(saved.value.orders[0].status, 'delivered');
   await nav.getByRole('button', { name: 'Dashboard', exact: true }).click();
-  await tracker.getByText('No upcoming delivery dates recorded.', { exact: true }).waitFor();
+  // A package completed today stays visible in the refreshed Dashboard tracker
+  // instead of disappearing into the empty state.
+  await tracker.getByText('Delivered today', { exact: true }).first().waitFor();
   await page.reload();
   await nav.getByRole('button', { name: 'Orders', exact: true }).click();
   await setOrderFilters(page.getByRole('main'), { status: 'delivered' });
