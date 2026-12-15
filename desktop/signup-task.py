@@ -7,38 +7,62 @@ Dynamically takes task configuration (JSON) for identity, proxy, credentials, an
 import argparse
 from calendar import month_name
 import ctypes
-from ctypes import wintypes
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from email import message_from_bytes
 from email.header import decode_header, make_header
-from email.utils import parsedate_to_datetime
+from email.utils import getaddresses, parsedate_to_datetime
+import hashlib
 import imaplib
 import json
 import os
 from pathlib import Path
 import random
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+import urllib.request
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:
+    wintypes = None
 
 try:
     if sys.platform != "darwin":
         from invisible_playwright import InvisiblePlaywright
-        from invisible_playwright._pw.sync_api import Locator as InvisibleLocator
-        from invisible_playwright._pw.sync_api import expect as invisible_expect
         HAS_INVISIBLE = True
     else:
         HAS_INVISIBLE = False
         InvisiblePlaywright = None
-        InvisibleLocator = None
-        invisible_expect = None
 except Exception:
     HAS_INVISIBLE = False
     InvisiblePlaywright = None
-    InvisibleLocator = None
-    invisible_expect = None
+
+
+def _load_engine_sync_types():
+    """The engine's own ``Locator``/``expect``, or ``(None, None)`` when unavailable.
+
+    ``invisible_playwright.sync_api`` re-exports only the launcher and its error classes, so the
+    types needed to recognise and await the engine's locators live in the bundled ``_pw``
+    package. That path is private - an upgrade may move it - so the import is one guarded
+    function instead of module-level statements that would take the whole worker down with it.
+    ``expect()`` below still works through ``playwright.sync_api`` if it ever moves.
+    """
+    try:
+        from invisible_playwright._pw.sync_api import Locator as _Locator
+        from invisible_playwright._pw.sync_api import expect as _expect
+
+        return _Locator, _expect
+    except Exception:
+        return None, None
+
+
+InvisibleLocator, invisible_expect = _load_engine_sync_types() if HAS_INVISIBLE else (None, None)
 
 try:
     from playwright.sync_api import sync_playwright
@@ -99,9 +123,13 @@ BROWSER_EXTRA_PREFS = {
     "signon.firefoxRelay.feature": "disabled",
     "extensions.formautofill.creditCards.enabled": False,
     "extensions.formautofill.addresses.enabled": False,
-    # Enforce English (en-US) browser locale regardless of proxy geo-IP
-    "intl.accept_languages": "en-US, en",
-    "intl.locale.requested": "en-US",
+    # `locale="en-US"` (see _enter_invisible) is the ONE source of the language identity:
+    # invisible_core derives `navigator.languages`, the locale prefs and the q-valued
+    # `Accept-Language` header from it. `extra_prefs` is applied last and overrides that, so
+    # setting `intl.accept_languages` / `intl.locale.requested` here would be a second source
+    # of truth that silently wins - and would make a future `locale="auto"` a no-op. Left out
+    # on purpose. `javascript.use_us_english_locale` is a formatting-only pref the engine never
+    # writes, so it cannot split the header from `navigator.languages`.
     "javascript.use_us_english_locale": True,
     # Keep the parked (moved off-screen) window rendering like a foreground window.
     # Firefox occlusion tracking + background timer throttling stall the CAPTCHA
@@ -115,13 +143,543 @@ BROWSER_EXTRA_PREFS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Stealth environment: one coherent 1080p desktop on every signup
+# ---------------------------------------------------------------------------
+# Pin the SCREEN, not a context viewport: invisible_core derives the matching maximized
+# window from it (screen 1920x1080, availHeight 1032, content viewport 1920x947 at dpr 1).
+# Handing the context a `viewport=` that contradicts screen.width is itself a fingerprint
+# tell (invisible_playwright/launcher.py warns about exactly that), so the pin is the only
+# geometry override used on the stealth path.
+SIGNUP_SCREEN_PIN = {"screen.width": 1920, "screen.height": 1080, "screen.dpr": 1}
+
+# The standard-Playwright fallback cannot spoof `screen`, so it is given the same literal
+# geometry instead of inheriting whatever panel the host happens to have.
+SIGNUP_VIEWPORT = {"width": 1920, "height": 1080}
+
+# The UA must be the one the stealth engine actually presents. invisible_core derives it
+# from the patched Firefox build, so importing it keeps the UA and the fingerprint in sync.
+try:
+    from invisible_core.constants import USER_AGENT as ENGINE_FIREFOX_UA
+except Exception:  # invisible_core missing (only possible if invisible_playwright failed to import)
+    ENGINE_FIREFOX_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0"
+
+# The engine build this worker's evidence was gathered on. Releases <= 0.62.0 are MIT; anything
+# newer is PolyForm Noncommercial, and `ensureSignupPython` installs invisible-playwright
+# unpinned on every start - so the engine can change between two runs without either one saying
+# so. The worker therefore reports what it actually loaded and warns when it is not this build,
+# which is what makes "the results changed" attributable to an engine bump, not the proxy pool.
+STEALTH_TESTED_WRAPPER = "0.57.1"
+STEALTH_TESTED_CORE = "67.79.0"
+
+
+def _module_version(name):
+    try:
+        module = __import__(name)
+    except Exception:
+        return ""
+    return str(getattr(module, "__version__", "") or "").strip()
+
+
+def stealth_runtime_label():
+    """``wrapper 0.57.1 | core 67.79.0 | engine firefox-67 (Firefox 159.0)``, or fallback text."""
+    if not HAS_INVISIBLE:
+        return "stock-playwright (invisible-playwright not installed)"
+    engine = ""
+    upstream = ""
+    try:
+        from invisible_core import constants as core_constants
+
+        engine = str(getattr(core_constants, "BINARY_VERSION", "") or "").strip()
+        upstream = str(getattr(core_constants, "FIREFOX_UPSTREAM_VERSION", "") or "").strip()
+    except Exception:
+        engine = ""
+        upstream = ""
+    parts = [
+        f"wrapper {_module_version('invisible_playwright') or 'unknown'}",
+        f"core {_module_version('invisible_core') or 'unknown'}",
+    ]
+    if engine:
+        parts.append(f"engine {engine}" + (f" (Firefox {upstream})" if upstream else ""))
+    return " | ".join(parts)
+
+
+def stealth_runtime_drift():
+    """A warning when the loaded engine is not the build this worker was validated on."""
+    if not HAS_INVISIBLE:
+        return None
+    changed = []
+    wrapper = _module_version("invisible_playwright")
+    core = _module_version("invisible_core")
+    if wrapper and wrapper != STEALTH_TESTED_WRAPPER:
+        changed.append(f"invisible-playwright {wrapper} != pinned {STEALTH_TESTED_WRAPPER}")
+    if core and core != STEALTH_TESTED_CORE:
+        changed.append(f"invisible_core {core} != pinned {STEALTH_TESTED_CORE}")
+    if not changed:
+        return None
+    return "; ".join(changed) + " - a fingerprint change may be the engine's, not the proxy's."
+
+
+def report_stealth_runtime():
+    """Emit the engine identity once per run, and a warning if it drifted from the pin."""
+    report_status("stealth_runtime", stealth_runtime_label())
+    drift = stealth_runtime_drift()
+    if drift:
+        report_status("stealth_drift", drift)
+
+
+# Stock-Firefox fallback only. The stealth engine's patched build already reports
+# `navigator.webdriver === false` natively, and a JS `get: () => false` replaces a native
+# accessor with a script-defined one (`Object.getOwnPropertyDescriptor(Navigator.prototype,
+# 'webdriver')` loses its native shape), which is itself a tell - so the engine path must
+# never install this. It is applied only by `run_with_standard_playwright()`, i.e. when the
+# stealth launcher could not start at all, so a degraded dev run can still complete.
+STOCK_FALLBACK_INIT_SCRIPT = r"""
+(() => {
+  try {
+    if (navigator.webdriver !== false) {
+      Object.defineProperty(Navigator.prototype, "webdriver", {
+        get: () => false,
+        configurable: true,
+      });
+    }
+  } catch (_) {}
+})();
+"""
+
+
+# ---------------------------------------------------------------------------
+# Machine identity: one persistent, pre-warmed Firefox profile per account
+# ---------------------------------------------------------------------------
+# Microsoft's account-creation risk engine scores the MACHINE that asks, not only the IP.
+# invisible_playwright draws canvas/WebGL/audio/fonts/GPU/screen from an int31 seed, and a launch
+# with neither `seed=` nor `profile_dir=` draws a FRESH seed every time
+# (invisible_core.resolve_session_seed: "None = fresh random"). Outlook used to launch that way,
+# so every attempt - and every retry 10s later - presented itself as a brand-new PC with an empty
+# cookie jar, which is the highest-risk cohort a signup can arrive from. Walmart already launches
+# this way (see walmart-signup-task.py: _enter_invisible / resolve_profile_dir / warm_shared_profile);
+# this worker now does too.
+
+PROFILE_SEED_FILE = "invisible-seed.json"
+
+_RECORDINGS_ROOT = None
+
+
+def _app_data_root():
+    """Per-user application data directory, matching where the desktop app keeps its state."""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA")
+        return Path(base) if base else Path.home() / "AppData" / "Roaming"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support"
+    return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+
+
+def _get_recordings_dir(config=None):
+    """Where the worker keeps persistent state (warm profiles, per-account copies).
+
+    `runtimeDir` comes from the desktop app; without it (CLI warm-up runs) the directory falls
+    back to the same place the app uses, never to the temp dir the worker body is extracted to.
+    """
+    global _RECORDINGS_ROOT
+    if config and config.get("runtimeDir"):
+        _RECORDINGS_ROOT = Path(config["runtimeDir"]).resolve() / "outlook-recordings"
+    elif _RECORDINGS_ROOT is None:
+        _RECORDINGS_ROOT = _app_data_root() / "Build-A-Habibi" / "outlook-recordings"
+    _RECORDINGS_ROOT.mkdir(parents=True, exist_ok=True)
+    return _RECORDINGS_ROOT
+
+
+def _seed_for(key):
+    """Stable int31 seed for a key (email, or email#attempt): same key -> same machine."""
+    digest = hashlib.sha256((key or "outlook").strip().lower().encode("utf-8")).digest()
+    seed = int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
+    return seed or 1
+
+
+def _profile_slug_for_email(email):
+    normalized = (email or "").strip().lower()
+    safe = re.sub(r"[^a-zA-Z0-9]+", "_", normalized).strip("_")[:28] or "acct"
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:10]
+    return f"{safe}-{digest}"
+
+
+def _profile_has_seed_record(profile_dir):
+    try:
+        return (Path(profile_dir) / PROFILE_SEED_FILE).is_file()
+    except Exception:
+        return False
+
+
+def _profile_seed_copy(src, dst):
+    """Seed a fresh per-account profile from the warm shared profile.
+
+    Copies the state that makes a profile look aged (cookies, Local Storage, preferences,
+    the consent/trust stores) while skipping regenerated caches and transient dirs. Any
+    failure here is non-fatal: the caller still gets a usable (cold) profile directory.
+    """
+    if dst.exists():
+        return True
+    skip = shutil.ignore_patterns(
+        "Cache", "Code Cache", "GPUCache", "DawnCache", "ShaderCache", "GrShaderCache",
+        "Service Worker", "Crashpad", "component_crx_cache", "optimization_guide_*",
+        "BrowserMetrics", "Segmentation Platform", "Safe Browsing Cookies",
+        "SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort",
+        "parent.lock", ".parentlock", "lock",
+        # Never inherit the shared profile's machine: each account gets its own seed, or every
+        # account in the batch would present the exact same hardware fingerprint.
+        PROFILE_SEED_FILE,
+    )
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(str(src), str(dst), ignore=skip, dirs_exist_ok=True)
+        return True
+    except Exception:
+        try:
+            dst.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        return False
+
+
+def _clear_stale_profile_locks(profile_dir):
+    """Remove Firefox/Chromium singleton files left behind by a crashed run.
+
+    A stale `parent.lock` makes a persistent context fail with "profile is already in use",
+    which would turn a good attempt into a fake infrastructure failure.
+    """
+    pdir = Path(profile_dir)
+    if not pdir.exists():
+        return
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie", "parent.lock", ".parentlock", "lock"):
+        lock_file = pdir / name
+        try:
+            if lock_file.is_symlink() or lock_file.is_file():
+                lock_file.unlink()
+        except Exception:
+            pass
+
+
+def resolve_profile_dir(config, email, attempt=1):
+    """Directory holding this attempt's persistent Firefox profile.
+
+    ``profileMode`` (config):
+      * ``per-account`` (default) - one directory per address, seeded from the warm shared
+        profile on first use, so the state looks aged while each account keeps its own cookies.
+      * ``shared`` - every account copies from one warm directory (never reuses it, or two
+        accounts would share a cookie jar).
+      * ``per-attempt`` - a fresh copy of the warm directory for every retry.
+
+    Accounts scoped to one address stay stable across retries: the machine that returns 10
+    seconds later is the SAME machine, which is what a real user's second look looks like.
+    """
+    explicit = config.get("profileDir")
+    if explicit:
+        return Path(explicit).resolve()
+
+    mode = str(config.get("profileMode") or "per-account").strip().lower()
+    root = Path(config.get("sharedProfileDir") or (_get_recordings_dir(config) / "profiles" / "msa-shared"))
+    if mode not in {"shared", "per-account", "per-attempt"}:
+        mode = "per-account"
+    if not email:
+        return root.resolve()
+
+    slug = _profile_slug_for_email(email)
+    if mode == "per-attempt":
+        slug = f"{slug}-a{max(1, int(attempt or 1))}"
+    acct_dir = root.parent / f"msa-{slug}"
+    if not acct_dir.exists() and root.exists():
+        _profile_seed_copy(root, acct_dir)
+    acct_dir.mkdir(parents=True, exist_ok=True)
+    return acct_dir.resolve()
+
+
+def resolve_profile_identity(config, email, attempt=1):
+    """(profile_dir, seed) for this attempt.
+
+    The deterministic seed is only handed to a directory with no seed record yet, i.e. one
+    this run creates. A directory that already carries invisible_core's record keeps it: an
+    explicit *different* seed is REFUSED by `resolve_session_seed` (ValueError) and would kill
+    the launch, and re-seeding would show the profile's cookies on "another machine".
+    """
+    profile_dir = resolve_profile_dir(config, email, attempt)
+    if _profile_has_seed_record(profile_dir):
+        return profile_dir, None
+    mode = str(config.get("profileMode") or "per-account").strip().lower()
+    key = f"{email}#{attempt}" if mode == "per-attempt" else email
+    return profile_dir, _seed_for(key)
+
+
+def session_isolation_mode(config):
+    """``strict`` (default) or ``persistent`` - the one place that spelling is interpreted.
+
+    The same normalisation is echoed in the worker's ``RESULT:`` payload so the queue can decide
+    whether a retry still shares the failed attempt's session (see `shouldRotateProxyForFailure`
+    in `src/utils/creationTaskSort.ts`). Two spellings of this decision drifting apart is how the
+    old "keep the exit, the profile matches it" policy survived long after the profile was gone.
+    """
+    mode = str((config or {}).get("sessionIsolation") or "strict").strip().lower()
+    return "persistent" if mode in {"persistent", "profile", "legacy"} else "strict"
+
+
+def resolve_session_identity(config, email, attempt=1):
+    """(profile_dir, seed) for a signup attempt.
+
+    ``sessionIsolation`` (config):
+      * ``strict`` (default) - NO on-disk profile: every attempt launches a brand-new browser
+        context (empty cookie jar, cache and history), while the deterministic per-account
+        seed keeps the fingerprint the same machine across retries.
+      * ``persistent`` - legacy behaviour: the warm per-account profile directory
+        (see resolve_profile_identity).
+    """
+    if session_isolation_mode(config) == "persistent":
+        return resolve_profile_identity(config, email, attempt)
+    return None, _seed_for(email)
+
+
+
 def report_status(stage: str, message: str):
     """Emit formatted status line to stdout for Node.js parent process."""
     print(f"STATUS: {stage} {message}", flush=True)
 
 
+@contextmanager
+def stage_timer(stage, label=""):
+    """Log how long one signup step took, on success and on failure alike.
+
+    On the blocked runs the gap between `birthday` and `name` is ~46-48s; on a passing run it is
+    ~16s. Without a timer that dead time is invisible and gets blamed on "the network", so every
+    interactive step that can stall gets wrapped and names itself in the log.
+    """
+    started = time.monotonic()
+    failure = None
+    try:
+        yield
+    except BaseException as exc:  # noqa: BLE001 - re-raised, only recorded for the log line
+        failure = exc
+        raise
+    finally:
+        elapsed = time.monotonic() - started
+        suffix = f" ({type(failure).__name__})" if failure is not None else ""
+        extra = f" {label}" if label else ""
+        report_status("timing", f"stage={stage}{extra} elapsed={elapsed:.1f}s{suffix}")
+
+
 class SignupBlockedError(Exception):
     """Microsoft explicitly rejected signup."""
+
+
+class SignupRiskBlockedError(SignupBlockedError):
+    """The MSA risk gate answered `risk/verify` with a block instead of a challenge.
+
+    This is the same user-visible outcome as `SignupBlockedError` (the block page), but it carries
+    the machine-readable verdict: HTTP status, the `AADSTS` code, `innerError.code` and the
+    correlation id that ties it to the sensor session opened by `risk/initialize`.
+    """
+
+    def __init__(self, message, *, stage=None, status=None, aadsts=None, risk_code=None, correlation_id=None):
+        super().__init__(message)
+        self.stage = stage
+        self.status = status
+        self.aadsts = aadsts
+        self.risk_code = risk_code
+        self.correlation_id = correlation_id
+
+
+# The call that decides the signup. `risk/initialize` (page load) only hands out the Human
+# (PerimeterX) sensor URL and a continuation token; `risk/verify` (form submit) carries the
+# sensor's token back and answers 200 or 403. The block page the worker used to scrape is
+# just the client's rendering of that 403.
+RISK_VERIFY_MARKER = "/api/v1.0/risk/verify"
+RISK_BLOCK_MARKERS = ("AADSTS7005116", "riskBlock")
+
+
+def _parse_risk_verdict(status, body, url=None, method=None):
+    """Turn the `risk/verify` answer into the fields worth logging.
+
+    ``url``/``method`` identify the call that was refused. `risk/initialize` (page load) hands out
+    the sensor URL and a continuation token; `risk/verify` (form submit) is the one that answers
+    403. Without the endpoint in the log a block "at after_name" cannot be attributed to a submit
+    or to a background sensor call, which is exactly the question a blocked run has to answer.
+    """
+    payload = {}
+    try:
+        payload = json.loads(body) if body else {}
+    except Exception:
+        payload = {}
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        error = {}
+    inner = error.get("innerError")
+    if not isinstance(inner, dict):
+        inner = {}
+    text = body or ""
+    aadsts_match = re.search(r"AADSTS\d+", text)
+    code = inner.get("code")
+    if not code:
+        for marker in RISK_BLOCK_MARKERS:
+            if marker.lower() in text.lower():
+                code = marker
+                break
+    endpoint = None
+    if url:
+        try:
+            endpoint = sanitize_recording_url(url)
+        except Exception:
+            endpoint = None
+    return {
+        "status": status,
+        "aadsts": aadsts_match.group(0) if aadsts_match else None,
+        "code": code,
+        "correlationId": error.get("correlationId"),
+        "message": str(error.get("message") or text[:200])[:300],
+        "body": text[:2000],
+        "endpoint": endpoint,
+        "method": str(method or "").upper() or None,
+    }
+
+
+class RiskVerdictWatcher:
+    """Follows `POST api/v1.0/risk/verify` for the life of the page.
+
+    Reading the response directly is what turns "account creation has been blocked" into a verdict
+    with a code (`AADSTS7005116`, `innerError.code = riskBlock`) and a correlation id. Only the
+    response object is kept inside the event handler: reading a body there would run a second
+    protocol call from a callback, so `poll()` does that from the waiting loop instead.
+    """
+
+    def __init__(self):
+        self.responses = []
+        self.verdict = None
+        self.source = None
+
+    def attach(self, target):
+        # Scope matters: `open_signup_page` may return a *second tab* (`context.pages`), so a
+        # page-scoped listener sits on the landing page and never sees the gate that decides the
+        # signup. The context sees every page in the session, so attach there when we can.
+        source = target
+        try:
+            context = getattr(target, "context", None)
+        except Exception:
+            context = None
+        if context is not None and hasattr(context, "on"):
+            source = context
+        self.source = source
+
+        def on_response(response):
+            try:
+                if RISK_VERIFY_MARKER in (response.url or ""):
+                    self.responses.append(response)
+            except Exception:
+                pass
+
+        try:
+            source.on("response", on_response)
+        except Exception:
+            pass
+        return target
+
+    def poll(self):
+        """Return the parsed verdict once a failing `risk/verify` answer can be read."""
+        if self.verdict is not None:
+            return self.verdict
+        for response in list(self.responses):
+            try:
+                status = response.status
+            except Exception:
+                continue
+            if status < 400:
+                continue
+            body = ""
+            try:
+                body = response.text() or ""
+            except Exception:
+                pass
+            url = None
+            method = None
+            try:
+                url = response.url
+            except Exception:
+                url = None
+            request = getattr(response, "request", None)
+            if request is not None:
+                try:
+                    url = request.url or url
+                    method = request.method
+                except Exception:
+                    pass
+            self.verdict = _parse_risk_verdict(status, body, url=url, method=method)
+            # Microsoft stamps its own server/request ids on the answer; they are the only handle
+            # an operator has when a block has to be discussed with anyone on the other side. Only
+            # the `x-ms-*` family is kept - everything else is noise (and may be large).
+            all_headers = getattr(response, "all_headers", None)
+            if callable(all_headers):
+                try:
+                    headers = all_headers() or {}
+                    self.verdict["headers"] = {
+                        str(name): str(value)
+                        for name, value in headers.items()
+                        if str(name).lower().startswith("x-ms-")
+                    }
+                except Exception:
+                    self.verdict["headers"] = {}
+            return self.verdict
+        return None
+
+
+_RISK_WATCHER = None
+
+
+def attach_risk_watcher(page):
+    """Start watching the risk gate for this browser session (one session per worker process).
+
+    Takes a page for convenience but registers on its context: the signup form can live in a tab
+    of its own, and the request that decides the signup is the one we must not miss.
+    """
+    global _RISK_WATCHER
+    _RISK_WATCHER = RiskVerdictWatcher()
+    return _RISK_WATCHER.attach(page)
+
+
+def check_risk_verdict(stage):
+    """Raise as soon as the risk gate has refused this submission."""
+    if _RISK_WATCHER is None:
+        return
+    verdict = _RISK_WATCHER.poll()
+    if not verdict:
+        return
+    label = verdict.get("aadsts") or verdict.get("code") or "riskBlock"
+    correlation = verdict.get("correlationId")
+    # Name the call that was refused: `risk/verify` is the submit, `risk/initialize` is the page
+    # load. A block "at after_name" on the *initialize* call means the gate refused the session
+    # before any form content existed, which changes the diagnosis completely.
+    call = ""
+    try:
+        endpoint_path = urlsplit(verdict.get("endpoint") or "").path
+    except Exception:
+        endpoint_path = ""
+    if endpoint_path:
+        call = f" ({verdict.get('method') or 'POST'} {endpoint_path})"
+    # `x-ms-request-id` / `x-ms-ests-server` tie the refusal to one Microsoft-side node; they are
+    # the only evidence outside the body when a block is reviewed later.
+    ms_ids = " ".join(
+        f"{name}={value}" for name, value in (verdict.get("headers") or {}).items() if value
+    )
+    report_status(
+        "risk_block",
+        f"MSA risk gate refused the submission at {stage}{call}: HTTP {verdict['status']} {label} "
+        f"correlation={correlation or '-'} ({str(verdict.get('message'))[:120]})"
+        + (f" [{ms_ids}]" if ms_ids else ""),
+    )
+    suffix = f", correlation {correlation}" if correlation else ""
+    raise SignupRiskBlockedError(
+        f"Account creation blocked at stage: {stage} ({label}{suffix})",
+        stage=stage,
+        status=verdict["status"],
+        aadsts=verdict.get("aadsts"),
+        risk_code=verdict.get("code"),
+        correlation_id=correlation,
+    )
 
 
 def expect(locator):
@@ -255,21 +813,38 @@ def _code_entry_visible(page) -> bool:
     return False
 
 
+# How long a painted block page may wait for the `risk/verify` response that caused it. The page
+# repaints from the failed fetch; the response event (and with it the AADSTS code) lands a beat
+# later. Without this grace the worker reports the block but loses the reason.
+RISK_VERDICT_GRACE_SEC = 2.0
+
+
 def check_signup_blocked(page, stage):
-    if page.get_by_text(SIGNUP_BLOCK_TEXT).filter(visible=True).count():
+    blocked_visible = page.get_by_text(SIGNUP_BLOCK_TEXT).filter(visible=True).count()
+    if blocked_visible:
+        deadline = time.monotonic() + RISK_VERDICT_GRACE_SEC
+        while time.monotonic() < deadline:
+            if _RISK_WATCHER is not None and _RISK_WATCHER.poll():
+                break
+            time.sleep(0.2)
+    # The risk gate answers with a code; prefer it over a sentence scraped off the DOM.
+    check_risk_verdict(stage)
+    if blocked_visible:
         report_status("blocked", f"Microsoft blocked account creation at stage: {stage}")
         raise SignupBlockedError(f"Account creation blocked at stage: {stage}")
 
 
 def wait_with_block_detection(page, stage, min_sec=4, max_sec=9):
     seconds = random.uniform(min_sec, max_sec)
-    deadline = time.monotonic() + seconds
+    started = time.monotonic()
+    deadline = started + seconds
     while True:
         check_signup_blocked(page, stage)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return
+            break
         page.wait_for_timeout(min(250, remaining * 1000))
+    report_status("timing", f"stage=settle_{stage} elapsed={time.monotonic() - started:.1f}s")
 
 
 def human_move_and_click(page, locator):
@@ -277,10 +852,21 @@ def human_move_and_click(page, locator):
     locator.click()
 
 
-def human_type(element, text, page=None):
+def pause_between_fields(min_seconds=0.5, max_seconds=1.5, sleep_fn=time.sleep):
+    """Randomized UI pause between form fields or before clicking Next."""
+    low = max(0.0, float(min_seconds))
+    high = max(low, float(max_seconds))
+    duration = random.uniform(low, high)
+    if duration > 0:
+        sleep_fn(duration)
+    return duration
+
+
+def type_human_like(element, text, page=None, min_delay=0.05, max_delay=0.15, sleep_fn=time.sleep):
+    """Type character-by-character with per-keystroke jitter (default 0.05s-0.15s)."""
     target_page = page or element.page
     human_move_and_click(target_page, element)
-    time.sleep(random.uniform(0.12, 0.3))
+    sleep_fn(random.uniform(0.12, 0.3))
     try:
         has_focus = element.evaluate("node => node === node.ownerDocument.activeElement")
     except Exception:
@@ -288,17 +874,31 @@ def human_type(element, text, page=None):
     if not has_focus:
         element.focus()
 
+    low = max(0.0, float(min_delay))
+    high = max(low, float(max_delay))
     for i, char in enumerate(text):
         target_page.keyboard.type(char)
-        delay = random.uniform(0.03, 0.15)
+        delay = random.uniform(low, high)
         if char in (" ", ".", "@", "-") or (i > 0 and random.random() < 0.08):
             delay += random.uniform(0.06, 0.2)
-        time.sleep(delay)
+        sleep_fn(delay)
 
 
-def type_and_verify(page, locator, value, field_name):
-    human_type(locator, value, page=page)
+def human_type(element, text, page=None):
+    type_human_like(element, text, page=page)
+
+
+def type_and_verify(page, locator, value, field_name, sleep_fn=time.sleep):
+    type_human_like(locator, value, page=page, sleep_fn=sleep_fn)
     actual_value = locator.input_value()
+    if actual_value != value:
+        try:
+            locator.fill("")
+            sleep_fn(random.uniform(0.15, 0.3))
+            type_human_like(locator, value, page=page, sleep_fn=sleep_fn)
+            actual_value = locator.input_value()
+        except Exception:
+            actual_value = locator.input_value()
     if actual_value != value:
         locator.fill(value)
         actual_value = locator.input_value()
@@ -332,83 +932,175 @@ def birthday_dropdown(page, field):
     ).filter(visible=True)
 
 
-def _find_birthday_option_locator(page, control, label, numeric_value=None, aliases=()):
-    popup_ids = control.get_attribute("aria-controls") or control.get_attribute("aria-owns")
-    if popup_ids:
-        popup_selector = ", ".join(f"[id={json.dumps(p)}]" for p in popup_ids.split())
-        containers = [page.locator(popup_selector).filter(visible=True), page.locator(popup_selector)]
-    else:
-        containers = [page]
+BIRTHDAY_OPTION_SELECTOR = '[role="option"], fluent-option, .fui-Option'
 
-    terms = [label] + [a for a in aliases if a.lower() != label.lower()]
-    if numeric_value is not None:
-        terms.append(str(int(numeric_value)))
-        terms.append(f"{int(numeric_value):02d}")
+# Reads the open popup in ONE call. The previous implementation asked the driver ~50 separate
+# questions per dropdown (3 containers x 4 attribute selectors x N exact terms x N partial terms x
+# N role queries, each `.count()` a protocol round-trip) and repeated the whole fan-out after a
+# 600ms wait. On the patched driver that is the ~30s that separates a passing birthday step
+# (~16s end-to-end) from a blocked one (~48s). One `evaluate` returns exactly the same facts.
+_BIRTHDAY_OPTION_SNAPSHOT_JS = """
+(el) => {
+  const ids = (el.getAttribute('aria-controls') || el.getAttribute('aria-owns') || '')
+    .split(/\\s+/).filter(Boolean);
+  const roots = ids.map(id => document.getElementById(id)).filter(Boolean);
+  const scope = roots.length ? roots[0] : document;
+  const nodes = Array.from(scope.querySelectorAll('[role="option"], fluent-option, .fui-Option'));
+  return {
+    scope: roots.length ? 'popup' : 'document',
+    options: nodes.map((node, index) => {
+      const rect = node.getBoundingClientRect();
+      return {
+        index: index,
+        text: (node.textContent || '').replace(/\\s+/g, ' ').trim(),
+        value: (node.getAttribute('data-value') || node.getAttribute('value') || '').trim(),
+        visible: rect.width > 0 && rect.height > 0
+      };
+    })
+  };
+}
+"""
 
-    for container in containers:
-        options_loc = container.locator('[role="option"], fluent-option, .fui-Option')
-        try:
-            count = options_loc.count()
-        except Exception:
-            count = 0
 
-        if count > 0:
-            # 1) Match by data-value / value attribute if numeric_value is provided
-            if numeric_value is not None:
-                val_str = str(int(numeric_value))
-                padded_str = f"{int(numeric_value):02d}"
-                for attr_sel in (
-                    f'[data-value="{val_str}"]',
-                    f'[value="{val_str}"]',
-                    f'[data-value="{padded_str}"]',
-                    f'[value="{padded_str}"]',
-                ):
-                    attr_match = options_loc.locator(f'xpath=self::*{attr_sel}').filter(visible=True)
-                    if attr_match.count() > 0:
-                        return attr_match.first
-
-            # 2) Match by text across English + localized aliases
-            for term in terms:
-                pat = re.compile(rf"^\s*{re.escape(term)}\s*$", re.IGNORECASE)
-                matched = options_loc.filter(has_text=pat).filter(visible=True)
-                if matched.count() > 0:
-                    return matched.first
-
-            # 3) Word-boundary partial match (e.g. "3 - March" or "March (3)")
-            for term in terms:
-                if len(term) >= 3:
-                    pat = re.compile(rf"\b{re.escape(term)}\b", re.IGNORECASE)
-                    matched = options_loc.filter(has_text=pat).filter(visible=True)
-                    if matched.count() > 0:
-                        return matched.first
-
-            # 4) Language-agnostic ordinal index fallback (handles Indonesian / any locale)
-            if numeric_value is not None:
-                num = int(numeric_value)
-                # Month list has 12 options (0..11) or 13 with placeholder (1..12); Day list has 28..31 or 29..32
-                if count in (12, 28, 29, 30, 31):
-                    idx = num - 1
-                elif count in (13, 32):
-                    idx = num
-                else:
-                    idx = num - 1 if num - 1 < count else -1
-                if 0 <= idx < count:
-                    return options_loc.nth(idx)
-
-        # Fallback: standard Playwright role search without strict exact=True
-        for term in terms:
-            role_match = container.get_by_role("option", name=re.compile(rf"^\s*{re.escape(term)}\s*$", re.I))
-            try:
-                if role_match.count() > 0:
-                    return role_match.first
-            except Exception:
-                pass
-
+def birthday_popup_id(control):
+    """The id of the listbox a birthday combobox points at, or None."""
+    try:
+        raw = control.get_attribute("aria-controls") or control.get_attribute("aria-owns") or ""
+    except Exception:
+        raw = ""
+    for token in str(raw).split():
+        if token:
+            return token
     return None
 
 
+def birthday_option_snapshot(control):
+    """(scope, options) for the open birthday popup, read in one protocol call.
+
+    ``scope`` is ``"popup"`` when the combobox named its listbox and ``"document"`` when the popup
+    could not be identified; ``options`` is a list of ``{index, text, value, visible}`` dicts in
+    document order, so ``index`` is directly usable against the same selector as a locator.
+    """
+    try:
+        snapshot = control.evaluate(_BIRTHDAY_OPTION_SNAPSHOT_JS)
+    except Exception:
+        return "document", []
+    if not isinstance(snapshot, dict):
+        return "document", []
+    options = []
+    for position, item in enumerate(snapshot.get("options") or []):
+        if not isinstance(item, dict):
+            continue
+        try:
+            index = int(item.get("index", position))
+        except Exception:
+            index = position
+        options.append(
+            {
+                "index": index,
+                "text": str(item.get("text") or ""),
+                "value": str(item.get("value") or ""),
+                "visible": bool(item.get("visible", True)),
+            }
+        )
+    return ("popup" if snapshot.get("scope") == "popup" else "document"), options
+
+
+def birthday_option_locator(page, control, scope="popup"):
+    """Locator matching the exact node list `birthday_option_snapshot` indexed."""
+    popup_id = birthday_popup_id(control) if scope == "popup" else None
+    if popup_id:
+        return page.locator(f"[id={json.dumps(popup_id)}]").locator(BIRTHDAY_OPTION_SELECTOR)
+    return page.locator(BIRTHDAY_OPTION_SELECTOR)
+
+
+def match_birthday_option(options, label, numeric_value=None, aliases=()):
+    """Pick one option dict out of a snapshot (pure, so it is unit-tested offline).
+
+    The order mirrors what a person does and what the old cascade tried to approximate: the exact
+    value/text first, then a word-boundary partial match ('3 - March', 'March (3)'), then the
+    language-agnostic ordinal index (12/13 month rows, 28..32 day rows). Hidden rows only lose to
+    visible ones, never to nothing - an open popup marks its rows visible anyway.
+    """
+    if not options:
+        return None
+    visible = [option for option in options if option.get("visible", True)] or list(options)
+
+    terms = []
+    for term in (label, *aliases):
+        text = str(term or "").strip()
+        if text and text.lower() not in {existing.lower() for existing in terms}:
+            terms.append(text)
+
+    if numeric_value is not None:
+        num = int(numeric_value)
+        wanted_values = {str(num), f"{num:02d}"}
+        for option in visible:
+            if option.get("value") in wanted_values:
+                return option
+
+    lowered = [(option, str(option.get("text") or "").strip().lower()) for option in visible]
+    for term in terms:
+        needle = term.lower()
+        for option, text in lowered:
+            if text == needle:
+                return option
+    for term in terms:
+        if len(term) < 3:
+            continue
+        pattern = re.compile(rf"\b{re.escape(term)}\b", re.IGNORECASE)
+        for option, text in lowered:
+            if pattern.search(text):
+                return option
+
+    if numeric_value is not None:
+        num = int(numeric_value)
+        count = len(visible)
+        if count in (12, 28, 29, 30, 31):
+            idx = num - 1
+        elif count in (13, 32):
+            idx = num
+        else:
+            idx = num - 1
+        if 0 <= idx < count:
+            return visible[idx]
+    return None
+
+
+def birthday_control_text(control):
+    """Whatever the combobox currently displays, for a cheap "did the click land?" check."""
+    for read in (
+        lambda: control.input_value(),
+        lambda: control.get_attribute("value"),
+        lambda: control.get_attribute("aria-valuetext"),
+        lambda: control.text_content(),
+    ):
+        try:
+            value = read()
+        except Exception:
+            continue
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def birthday_selection_landed(control, option):
+    """True when the combobox now shows the option we picked (best effort, never raises)."""
+    shown = birthday_control_text(control).lower()
+    if not shown:
+        return False
+    for candidate in (option.get("text"), option.get("value")):
+        candidate = str(candidate or "").strip().lower()
+        if candidate and candidate in shown:
+            return True
+    return False
+
+
 def select_birthday_option(page, control, label, numeric_value=None, aliases=()):
-    control.wait_for(state="visible", timeout=15000)
+    # A combobox that is on screen is on screen within a second of its step appearing; a 15s wait
+    # only turns a missing control into 15s of dead time before the same failure.
+    control.wait_for(state="visible", timeout=5000)
     tag_name = control.evaluate("element => element.tagName.toLowerCase()")
     if tag_name == "select":
         selected = False
@@ -435,37 +1127,82 @@ def select_birthday_option(page, control, label, numeric_value=None, aliases=())
         return
 
     if control.get_attribute("aria-expanded") != "true":
-        expect(control).to_be_enabled(timeout=15000)
+        expect(control).to_be_enabled(timeout=5000)
         try:
             human_move_and_click(page, control)
-            page.wait_for_timeout(300)
+            page.wait_for_timeout(250)
         except Exception:
             pass
         if control.get_attribute("aria-expanded") != "true":
-            control.press("Space" if tag_name == "button" else "ArrowDown", timeout=15000)
-            page.wait_for_timeout(300)
+            control.press("Space" if tag_name == "button" else "ArrowDown", timeout=5000)
+            page.wait_for_timeout(250)
 
-    option = _find_birthday_option_locator(page, control, label, numeric_value=numeric_value, aliases=aliases)
-    if option is None:
-        # Wait briefly and retry popup detection once in case Fluent UI mounted asynchronously
+    scope, options = birthday_option_snapshot(control)
+    chosen = match_birthday_option(options, label, numeric_value=numeric_value, aliases=aliases)
+    if chosen is None:
+        # Fluent UI can mount the listbox a beat after `aria-expanded` flips; one re-read, not a
+        # full re-scan.
         page.wait_for_timeout(600)
-        option = _find_birthday_option_locator(page, control, label, numeric_value=numeric_value, aliases=aliases)
+        scope, options = birthday_option_snapshot(control)
+        chosen = match_birthday_option(options, label, numeric_value=numeric_value, aliases=aliases)
 
-    if option is not None:
-        human_move_and_click(page, option)
-        page.wait_for_timeout(200)
-        return
+    matched_label = (chosen.get("text") or chosen.get("value") or "-") if chosen else "none"
+    report_status(
+        "birthday_scan",
+        f"field={label} options={len(options)} scope={scope} match={matched_label}",
+    )
 
-    # Language-agnostic keyboard fallback (Home -> ArrowDown N times -> Enter)
-    if numeric_value is not None:
+    if chosen is not None:
+        try:
+            human_move_and_click(page, birthday_option_locator(page, control, scope).nth(chosen["index"]))
+            page.wait_for_timeout(200)
+        except Exception as click_err:
+            report_status(
+                "birthday_warn",
+                f"Clicking '{matched_label}' failed ({type(click_err).__name__}); using the keyboard.",
+            )
+        else:
+            if birthday_selection_landed(control, chosen):
+                return
+            report_status(
+                "birthday_warn",
+                f"The '{label}' dropdown still shows '{birthday_control_text(control)}' after clicking "
+                f"'{matched_label}'; using the keyboard.",
+            )
+
+    # Language-agnostic keyboard path (Home -> ArrowDown x index -> Enter). The index comes from
+    # the snapshot, and `Home` highlights the first row, so N presses land on row N - including a
+    # leading "Select month" placeholder, which the old `num - 1` guess ignored (it silently picked
+    # the previous month whenever a placeholder existed).
+    presses = chosen["index"] if chosen is not None else None
+    if presses is None and numeric_value is not None:
+        visible_count = len([option for option in options if option.get("visible", True)]) or len(options)
+        num = int(numeric_value)
+        presses = num if visible_count in (13, 32) else max(0, num - 1)
+    if presses is not None:
+        # A failed click can leave the popup closed; ArrowDown reopens it and `Home` resets the
+        # active row, so the press count stays exact either way.
+        if control.get_attribute("aria-expanded") != "true":
+            try:
+                control.press("ArrowDown", timeout=5000)
+                page.wait_for_timeout(200)
+            except Exception:
+                pass
         control.focus()
         page.keyboard.press("Home")
         time.sleep(0.1)
-        for _ in range(max(0, int(numeric_value) - 1)):
+        for _ in range(max(0, int(presses))):
             page.keyboard.press("ArrowDown")
-            time.sleep(0.05)
+            time.sleep(0.04)
         page.keyboard.press("Enter")
         page.wait_for_timeout(200)
+        # The keyboard path is the last resort, so say whether it landed instead of assuming: a
+        # silent wrong month would only surface as a blocked signup two steps later.
+        if chosen is not None and not birthday_selection_landed(control, chosen):
+            report_status(
+                "birthday_warn",
+                f"Keyboard selection left '{label}' showing '{birthday_control_text(control)}'.",
+            )
         return
 
     raise RuntimeError(f"Could not locate birthday option '{label}' in dropdown.")
@@ -482,22 +1219,24 @@ def fill_birthday(page, month="June", day="15", year="1995", pause_seconds=0):
     day_num = int(day)
     month_aliases = MONTH_ALIASES.get(month_num, ())
 
-    select_birthday_option(
-        page,
-        birthday_dropdown(page, "month"),
-        month,
-        numeric_value=month_num,
-        aliases=month_aliases,
-    )
+    with stage_timer("birthday_month", f"({month})"):
+        select_birthday_option(
+            page,
+            birthday_dropdown(page, "month"),
+            month,
+            numeric_value=month_num,
+            aliases=month_aliases,
+        )
     if pause_seconds > 0:
         time.sleep(pause_seconds)
 
-    select_birthday_option(
-        page,
-        birthday_dropdown(page, "day"),
-        str(day_num),
-        numeric_value=day_num,
-    )
+    with stage_timer("birthday_day", f"({day_num})"):
+        select_birthday_option(
+            page,
+            birthday_dropdown(page, "day"),
+            str(day_num),
+            numeric_value=day_num,
+        )
     if pause_seconds > 0:
         time.sleep(pause_seconds)
 
@@ -507,29 +1246,45 @@ def fill_birthday(page, month="June", day="15", year="1995", pause_seconds=0):
         page.locator('input#BirthYear, input#birthYearInput, input[name="BirthYear"], input[maxlength="4"], input[type="number"]')
     ).filter(visible=True).first
 
-    type_and_verify(page, year_input, str(year), "Birth year")
-    year_input.press("Tab")
-    background = page.locator("#middle")
-    if background.is_visible():
-        human_move_and_click(page, background)
-    expect(year_input).to_have_value(str(year))
+    with stage_timer("birthday_year", f"({year})"):
+        type_and_verify(page, year_input, str(year), "Birth year")
+        year_input.press("Tab")
+        background = page.locator("#middle")
+        if background.is_visible():
+            human_move_and_click(page, background)
+        expect(year_input).to_have_value(str(year))
 
 
-def fill_name_fields(page, first_name, last_name):
+def fill_name_fields(
+    page,
+    first_name,
+    last_name,
+    field_pause_range=(0.5, 1.5),
+    settle_seconds=None,
+    sleep_fn=time.sleep,
+):
     first_name_input = page.get_by_role("textbox", name=re.compile(r"first\s*name", re.I)).or_(
         page.locator('#firstNameInput, input[name="FirstName"], input[autocomplete="given-name"], #FirstName')
     ).filter(visible=True).first
     first_name_input.wait_for(state="visible", timeout=15000)
-    type_and_verify(page, first_name_input, first_name, "First name")
+    type_and_verify(page, first_name_input, first_name, "First name", sleep_fn=sleep_fn)
+
+    if field_pause_range is not None:
+        pause_between_fields(field_pause_range[0], field_pause_range[1], sleep_fn=sleep_fn)
 
     last_name_input = page.get_by_role("textbox", name=re.compile(r"last\s*name", re.I)).or_(
         page.locator('#lastNameInput, input[name="LastName"], input[autocomplete="family-name"], #LastName')
     ).filter(visible=True).first
     last_name_input.wait_for(state="visible", timeout=15000)
-    type_and_verify(page, last_name_input, last_name, "Last name")
+    type_and_verify(page, last_name_input, last_name, "Last name", sleep_fn=sleep_fn)
 
     expect(first_name_input).to_have_value(first_name)
     expect(last_name_input).to_have_value(last_name)
+
+    # Dedicated after-name settling pause (~1.2s) so UI animations/validation finish before Next is clicked.
+    settle = random.uniform(1.1, 1.4) if settle_seconds is None else max(0.0, float(settle_seconds))
+    if settle > 0:
+        sleep_fn(settle)
 
 
 def parse_proxy(proxy_string: str):
@@ -577,13 +1332,23 @@ def _detect_local_iana_timezone() -> str:
         return "America/New_York"
 
 
-def _enter_invisible(proxy_config, pw_headless):
+def _enter_invisible(proxy_config, pw_headless, profile_dir=None, seed=None, pin=None):
     kwargs = {
         "proxy": proxy_config,
         "headless": pw_headless,
         "locale": "en-US",
         "extra_prefs": BROWSER_EXTRA_PREFS,
+        "profile_dir": str(profile_dir) if profile_dir else None,
+        "seed": seed,
+        # Lock the machine's screen geometry instead of sampling whatever panel the host has.
+        "pin": dict(pin) if pin else dict(SIGNUP_SCREEN_PIN),
+        # No `about:newtab` preload process (~200 MB per session) and no demo cursor: the
+        # session's first page is Microsoft's, and nothing on screen is being demonstrated.
+        "preload_newtab": False,
+        "show_cursor": False,
     }
+    if profile_dir:
+        _clear_stale_profile_locks(profile_dir)
     ctx_mgr = InvisiblePlaywright(**kwargs)
     try:
         return ctx_mgr, ctx_mgr.__enter__()
@@ -594,12 +1359,377 @@ def _enter_invisible(proxy_config, pw_headless):
                 f"Direct geo lookup failed ({type(first_err).__name__}); retrying with local timezone...",
             )
             kwargs["timezone"] = _detect_local_iana_timezone()
+            if profile_dir:
+                _clear_stale_profile_locks(profile_dir)
             ctx_mgr2 = InvisiblePlaywright(**kwargs)
             try:
                 return ctx_mgr2, ctx_mgr2.__enter__()
             except Exception:
                 raise first_err
         raise
+
+
+def firefox_user_agent(browser=None, *, prefer_engine=True):
+    """A modern Firefox UA that matches the engine (or build) actually running.
+
+    On the stealth path this is invisible_core's own constant, so the string cannot drift
+    from the fingerprint the engine presents. On the standard-Playwright fallback it is
+    derived from the real browser version (prefer_engine=False), so UA and build still agree.
+    """
+    if prefer_engine and HAS_INVISIBLE and ENGINE_FIREFOX_UA:
+        return ENGINE_FIREFOX_UA
+    version = ""
+    try:
+        version = str(getattr(browser, "version", "") or "").strip()
+    except Exception:
+        version = ""
+    parts = [part for part in re.split(r"[.+-]", version) if part]
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        short = f"{parts[0]}.{parts[1]}"
+    elif parts and parts[0].isdigit():
+        short = parts[0]
+    else:
+        short = "159.0"
+    return f"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{short}) Gecko/20100101 Firefox/{short}"
+
+
+def open_isolated_context(browser_or_context, *, user_agent=None, viewport=None, init_script=None):
+    """Return a browser context for one attempt, with nothing inherited from the previous one.
+
+    A ``Browser`` (the stealth launcher's non-persistent mode) gets a BRAND-NEW context, so no
+    cookie jar, cache or history survives from an earlier signup - that isolation, not a script,
+    is what `strict` means. A ``BrowserContext`` (the persistent opt-out) is used as-is.
+
+    Nothing is installed by default: the engine's patched build already reports
+    ``navigator.webdriver === false`` through the native accessor, and replacing it with a JS
+    getter would be a downgrade (see ``STOCK_FALLBACK_INIT_SCRIPT``). ``init_script`` exists
+    only for the explicit stock-Playwright fallback.
+    """
+    if hasattr(browser_or_context, "new_context"):
+        kwargs = {}
+        if user_agent:
+            kwargs["user_agent"] = user_agent
+        if viewport:
+            kwargs["viewport"] = dict(viewport)
+        context = browser_or_context.new_context(**kwargs)
+    else:
+        context = browser_or_context
+    if init_script:
+        try:
+            context.add_init_script(init_script)
+        except Exception as init_err:
+            report_status(
+                "stealth_warn",
+                f"Could not install the fallback webdriver mask ({type(init_err).__name__}: {init_err}).",
+            )
+    return context
+
+
+STEALTH_PROBE_JS = """
+() => {
+  const info = {
+    webdriver: navigator.webdriver,
+    ua: navigator.userAgent,
+    iw: window.innerWidth,
+    ih: window.innerHeight,
+    sw: screen.width,
+    sh: screen.height,
+    aw: screen.availWidth,
+    ah: screen.availHeight,
+    ow: window.outerWidth,
+    oh: window.outerHeight,
+    sx: window.screenX,
+    sy: window.screenY,
+    dpr: window.devicePixelRatio,
+    platform: navigator.platform,
+    cores: navigator.hardwareConcurrency,
+    tz: null,
+    langs: [],
+    gl: null
+  };
+  try { info.tz = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (e) {}
+  try { info.langs = Array.from(navigator.languages || []); } catch (e) {}
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+    if (gl) {
+      const debug = gl.getExtension('WEBGL_debug_renderer_info');
+      info.gl = debug
+        ? gl.getParameter(debug.UNMASKED_VENDOR_WEBGL) + ' / ' + gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)
+        : String(gl.getParameter(gl.RENDERER) || '') || null;
+    }
+  } catch (e) {}
+  return info;
+}
+"""
+
+
+def locale_timezone_warning(langs, tz):
+    """A warning when the browser claims a US locale but sits on a non-US clock.
+
+    `en-US` + `Europe/Amsterdam` is the classic "US profile, EU exit" tell: `navigator.language`
+    says one thing and `Intl.DateTimeFormat().resolvedOptions().timeZone` says another. The gate
+    itself lives in `enforce_us_exit`; this is the log line for the cases it lets through.
+    """
+    if not tz:
+        return None
+    primary = ""
+    for lang in langs or []:
+        if isinstance(lang, str) and lang.strip():
+            primary = lang.strip().lower()
+            break
+    if not primary.startswith("en-us"):
+        return None
+    if is_us_timezone(tz):
+        return None
+    return f"locale {primary} with timezone {tz}: the browser claims a US visitor on a non-US clock."
+
+
+# US signups run under `locale="en-US"` and the engine derives the session clock from the egress
+# IP, so a US zone is the only coherent answer. An allowlist, not a prefix test, on purpose:
+# `America/Sao_Paulo`, `America/Mexico_City` and `America/Toronto` all start with `America/`,
+# so the old `startswith("america/")` check accepted every non-US exit in the Americas - the
+# exact case that has to be refused now.
+US_TIMEZONES = frozenset(
+    {
+        "America/New_York",
+        "America/Detroit",
+        "America/Kentucky/Louisville",
+        "America/Kentucky/Monticello",
+        "America/Indiana/Indianapolis",
+        "America/Indiana/Vincennes",
+        "America/Indiana/Winamac",
+        "America/Indiana/Marengo",
+        "America/Indiana/Petersburg",
+        "America/Indiana/Vevay",
+        "America/Indiana/Knox",
+        "America/Indiana/Tell_City",
+        "America/Chicago",
+        "America/Menominee",
+        "America/North_Dakota/Center",
+        "America/North_Dakota/New_Salem",
+        "America/North_Dakota/Beulah",
+        "America/Denver",
+        "America/Boise",
+        "America/Phoenix",
+        "America/Los_Angeles",
+        "America/Anchorage",
+        "America/Juneau",
+        "America/Sitka",
+        "America/Metlakatla",
+        "America/Yakutat",
+        "America/Nome",
+        "America/Adak",
+        "Pacific/Honolulu",
+    }
+)
+
+# Firefox and the GeoIP databases still emit the deprecated `US/*` aliases.
+US_TIMEZONE_ALIASES = {
+    "US/Eastern": "America/New_York",
+    "US/Central": "America/Chicago",
+    "US/Mountain": "America/Denver",
+    "US/Pacific": "America/Los_Angeles",
+    "US/Alaska": "America/Anchorage",
+    "US/Aleutian": "America/Adak",
+    "US/Arizona": "America/Phoenix",
+    "US/Hawaii": "Pacific/Honolulu",
+    "US/East-Indiana": "America/Indiana/Indianapolis",
+    "US/Michigan": "America/Detroit",
+}
+
+
+def is_us_timezone(tz):
+    """True only for a United States zone. Empty/unknown input is NOT US (fail closed)."""
+    name = str(tz or "").strip()
+    if not name:
+        return False
+    return US_TIMEZONE_ALIASES.get(name, name) in US_TIMEZONES
+
+
+class ExitRegionError(RuntimeError):
+    """The session's clock is not a US clock, so a US signup would be visibly incoherent.
+
+    Raised before the first Microsoft navigation, so the refusal is free: no MSA request, no
+    sensor session, no risk verdict to cool down. The queue maps it to `exit_region`, refunds
+    the attempt and rotates the exit instead of presenting a US profile on a foreign clock.
+    """
+
+
+def enforce_us_exit(info, exit_ip=None, allow_non_us=False):
+    """Refuse a non-US session clock; return True when the session is US or the clock is unknown.
+
+    The clock is the country signal we already have: invisible_core resolves the session
+    timezone from the egress IP, so a US zone means Microsoft will see a US visitor. A missing
+    timezone (probe failure) is not a refusal - `verify_stealth_environment` already hard-fails
+    on the tells it can read, and a transient `evaluate` error must not become a new failure
+    mode. `allow_non_us` is the logged escape hatch for direct/local diagnostics.
+    """
+    tz = (info or {}).get("tz")
+    if allow_non_us:
+        if tz and not is_us_timezone(tz):
+            report_status(
+                "stealth_geo_override",
+                f"tz={tz} is not a US clock; continuing because allowNonUsExit is set "
+                f"(exit={exit_ip or 'unknown'}).",
+            )
+        return True
+    if not tz or is_us_timezone(tz):
+        return True
+    raise ExitRegionError(
+        f"Exit is not a US exit: tz={tz} (exit={exit_ip or 'unknown'}) under locale en-US. "
+        "Rotate the proxy instead of presenting a US profile on a non-US clock."
+    )
+
+
+def report_stealth_geo(exit_ip, info=None):
+    """One line that puts the exit IP next to the clock and language the page presents."""
+    info = info or {}
+    langs = info.get("langs")
+    if isinstance(langs, (list, tuple)):
+        langs_text = ",".join(str(lang) for lang in langs)
+    else:
+        langs_text = str(langs or "")
+    report_status(
+        "stealth_geo",
+        f"exit={exit_ip or 'unknown'} | tz={info.get('tz') or 'unknown'} | "
+        f"langs={langs_text or 'unknown'} | platform={info.get('platform') or 'unknown'}",
+    )
+    warning = locale_timezone_warning(langs if isinstance(langs, list) else [], info.get("tz"))
+    if warning:
+        report_status("stealth_geo_warn", warning)
+
+
+def verify_stealth_environment(page):
+    """Report the fingerprint the page actually presents and fail fast on a bot tell."""
+    try:
+        info = page.evaluate(STEALTH_PROBE_JS)
+    except Exception as eval_err:
+        report_status(
+            "stealth_warn",
+            f"Could not read the browser fingerprint ({type(eval_err).__name__}: {eval_err}).",
+        )
+        return None
+    if not isinstance(info, dict):
+        return None
+    # One line, every fact the sensor can compare: language, clock and GPU included. `avail` and
+    # `outer` next to `screen` is what turns "1920x1080" into "a maximized 1080p window", and the
+    # WebGL renderer is where a transparently-headless browser leaks SwiftShader.
+    parts = [
+        f"webdriver={info.get('webdriver')}",
+        f"ua={info.get('ua')}",
+        f"viewport={info.get('iw')}x{info.get('ih')}",
+        f"screen={info.get('sw')}x{info.get('sh')}",
+        f"dpr={info.get('dpr')}",
+    ]
+    if info.get("aw") or info.get("ah"):
+        parts.append(f"avail={info.get('aw')}x{info.get('ah')}")
+    if info.get("ow") or info.get("oh"):
+        parts.append(f"outer={info.get('ow')}x{info.get('oh')} at {info.get('sx')},{info.get('sy')}")
+    if info.get("tz"):
+        parts.append(f"tz={info.get('tz')}")
+    langs = info.get("langs")
+    if isinstance(langs, (list, tuple)) and langs:
+        parts.append("langs=" + ",".join(str(lang) for lang in langs))
+    if info.get("platform"):
+        parts.append(f"platform={info.get('platform')}")
+    if info.get("cores") is not None:
+        parts.append(f"cores={info.get('cores')}")
+    if info.get("gl"):
+        parts.append(f"gl={info.get('gl')}")
+    report_status("stealth", " | ".join(parts))
+    if info.get("webdriver") is not False:
+        raise RuntimeError(
+            f"navigator.webdriver is {info.get('webdriver')!r}; the automation flag must be false."
+        )
+    return info
+
+
+def check_exit_ip(context, timeout=15000):
+    """Return the exit IP of this browser session, or None.
+
+    The old check did ``page.goto("https://httpbin.org/ip")``. That made a third-party echo
+    service the FIRST page load of the session and left it in the tab's history and in the
+    referrer chain before Microsoft was ever contacted - something a real signup visitor does
+    not produce. A request-context GET proves the same thing (the proxy works, this is the
+    IP Microsoft will see) without a navigation, a history entry or a page boot.
+    """
+    try:
+        request = getattr(context, "request", None)
+        if request is None:
+            return None
+        response = request.get("https://api.ipify.org?format=json", timeout=timeout)
+        if not getattr(response, "ok", False):
+            return None
+        payload = response.json()
+        ip = str(payload.get("ip") or "").strip()
+        return ip or None
+    except Exception:
+        return None
+
+
+def proxy_url_with_credentials(proxy_config):
+    """`scheme://user:pass@host:port` for a parsed proxy dict, or None."""
+    server = str((proxy_config or {}).get("server") or "").strip()
+    if not server:
+        return None
+    parts = urlsplit(server if "://" in server else f"http://{server}")
+    if not parts.netloc:
+        return None
+    username = (proxy_config or {}).get("username")
+    if not username:
+        return f"{parts.scheme}://{parts.netloc}"
+    password = (proxy_config or {}).get("password") or ""
+    return (
+        f"{parts.scheme}://{quote(str(username), safe='')}:{quote(str(password), safe='')}@{parts.netloc}"
+    )
+
+
+def check_proxy_endpoint(proxy_config, timeout=12, opener_factory=None):
+    """Exit IP as seen THROUGH the proxy, without involving the browser.
+
+    `check_exit_ip` is the preferred check, but invisible_playwright refuses
+    APIRequestContext on purpose ("HTTP outside the page carries none of the browser
+    fingerprint"), so on the stealth path there is no in-browser request channel. A proxied
+    urllib GET verifies the tunnel the same way the old httpbin page load did, while leaving
+    the browser session untouched: no page boot, no history entry, no foreign origin in the
+    referrer chain. The browser's own routing is proven by the first navigation - if the proxy
+    is unusable, that navigation fails with a proxy error the app already retries on.
+    """
+    try:
+        proxy_url = proxy_url_with_credentials(proxy_config)
+        if not proxy_url:
+            return None
+        opener = (opener_factory or urllib.request.build_opener)(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        )
+        with opener.open("https://api.ipify.org?format=json", timeout=timeout) as response:
+            payload = json.loads(response.read(4096).decode("utf-8", "replace"))
+        ip = str(payload.get("ip") or "").strip()
+        return ip or None
+    except Exception:
+        return None
+
+
+def signup_entry_url(link):
+    """The en-US signup URL the entry link points at, or None when it cannot be trusted.
+
+    Only a direct https://signup.live.com/... href is used: going through the click for
+    anything else keeps redirector/consent handling intact.
+    """
+    try:
+        href = (link.get_attribute("href") or "").strip()
+    except Exception:
+        return None
+    if not href.lower().startswith("https://"):
+        return None
+    try:
+        host = urlsplit(href).netloc.lower()
+    except Exception:
+        return None
+    if host != "signup.live.com":
+        return None
+    return force_english_signup_url(href)
 
 
 def human_scroll(page):
@@ -681,13 +1811,44 @@ def force_english_signup_url(raw_url: str) -> str:
 
 
 def open_signup_page(page, link, timeout=60000):
+    """Open signup.live.com exactly ONCE, already in en-US.
+
+    The previous shape clicked the entry link and then re-navigated the freshly loaded signup
+    page to a locale-corrected URL whenever `mkt` was missing or different (force_english_signup_url
+    appends `mkt=en-US` when absent, which is the common case). That is two boots of the signup
+    page inside one session - the second one arriving with no referrer and an instant reload,
+    which is a page a person never produces - and it was visible in the recorded navigation
+    chain as signup -> login.srf -> signup?sru=...&lc=1033.
+
+    Now the entry link's own href is read first; if it is a direct signup.live.com URL the
+    corrected URL is opened directly, so the locale rewrite costs zero extra loads.
+    """
     context = page.context
+    direct_url = signup_entry_url(link)
+    if direct_url:
+        report_status("signup_locale", "Opening the en-US signup URL directly (single page load, no reload).")
+        try:
+            page.goto(direct_url, wait_until="domcontentloaded", timeout=timeout)
+        except Exception as enter_err:
+            report_status("signup_locale_warn", f"Direct signup entry failed ({type(enter_err).__name__}); using the link.")
+            direct_url = None
+        if direct_url:
+            if SIGNUP_DESTINATION_RE.search(page.url or ""):
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+                return page
+            for candidate in reversed(context.pages):
+                if not candidate.is_closed() and SIGNUP_DESTINATION_RE.search(candidate.url or ""):
+                    candidate.wait_for_load_state("domcontentloaded", timeout=15000)
+                    return candidate
+            report_status("signup_locale_warn", "Direct signup entry did not land on signup.live.com; using the link.")
+
     human_move_and_click(page, link)
     deadline = time.monotonic() + timeout / 1000
     while time.monotonic() < deadline:
         for candidate in reversed(context.pages):
             if not candidate.is_closed() and SIGNUP_DESTINATION_RE.search(candidate.url):
                 candidate.wait_for_load_state("domcontentloaded", timeout=15000)
+                # Fallback only: the click landed on a URL that still needs the locale rewrite.
                 en_url = force_english_signup_url(candidate.url)
                 if en_url != candidate.url:
                     report_status("signup_locale", "Enforcing English (en-US) locale on signup page...")
@@ -698,6 +1859,40 @@ def open_signup_page(page, link, timeout=60000):
                 return candidate
         page.wait_for_timeout(250)
     raise RuntimeError("Signup page did not appear within timeout.")
+
+
+def prime_signup_form(page, dwell_seconds=None):
+    """Look at the signup form before typing into it.
+
+    The risk sensor starts recording interaction from the first paint; a session whose very
+    first input is a full email address typed into a field that appeared milliseconds earlier
+    is the cheapest kind of automation to spot. Move the pointer around the form the way
+    someone reading it would, and give the sensor something to record.
+    """
+    try:
+        box = None
+        for selector in ('input[name="email"]', "input#usernameInput", 'input[type="email"]'):
+            try:
+                candidate = page.locator(selector).first
+                if candidate.count() and candidate.is_visible():
+                    box = candidate.bounding_box()
+                    if box:
+                        break
+            except Exception:
+                continue
+        if box:
+            anchor_x = box["x"] + box["width"] / 2
+            anchor_y = box["y"] + box["height"] / 2
+        else:
+            anchor_x, anchor_y = 480.0, 320.0
+        for _ in range(random.randint(3, 5)):
+            target_x = anchor_x + random.uniform(-160, 160)
+            target_y = anchor_y + random.uniform(-110, 90)
+            page.mouse.move(max(8.0, target_x), max(8.0, target_y), steps=random.randint(8, 18))
+            time.sleep(random.uniform(0.12, 0.38))
+        time.sleep(dwell_seconds if dwell_seconds is not None else random.uniform(0.8, 2.0))
+    except Exception:
+        pass
 
 
 def find_signup_input(page, field, timeout=15000):
@@ -758,7 +1953,38 @@ def _extract_text_from_message(msg):
     return "\n".join(parts)
 
 
-def fetch_verification_code_from_imap(imap_config, minutes_back=10, verbose=True, skip=()):
+def message_matches_recipient(msg, target_recipient: str | None) -> bool:
+    """Return True when the message is addressed to target_recipient (or no recipient filter/headers exist)."""
+    target = (target_recipient or "").strip().lower()
+    if not target:
+        return True
+    headers = ("To", "Cc", "Delivered-To", "X-Original-To", "Envelope-To")
+    raw_values = [val for h in headers for val in msg.get_all(h, [])]
+    recipients = {addr.strip().lower() for _, addr in getaddresses(raw_values) if addr and addr.strip()}
+    if not recipients:
+        return True
+    return target in recipients
+
+
+def reveal_position(slot_index: int = 0) -> tuple[int, int]:
+    slot = max(0, int(slot_index or 0)) % 4
+    return (100 + slot * 52, 80 + slot * 40)
+
+
+def sanitize_diag_token(task_id: str | None = None) -> str:
+    raw = str(task_id or os.getpid())
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "", raw)[:16]
+    return cleaned or str(os.getpid())
+
+
+def fetch_verification_code_from_imap(
+    imap_config,
+    minutes_back=10,
+    verbose=True,
+    skip=(),
+    target_recipient=None,
+    since_ms=0,
+):
     if not imap_config or not imap_config.get("email") or not imap_config.get("password"):
         report_status("imap_skip", "No IMAP credentials configured for auto verification code.")
         return None
@@ -774,20 +2000,30 @@ def fetch_verification_code_from_imap(imap_config, minutes_back=10, verbose=True
     try:
         mail = imaplib.IMAP4_SSL(server, port, timeout=20)
         mail.login(email_addr, password)
-        mail.select("INBOX")
+        mail.select("INBOX", readonly=True)
         since = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
-        status, data = mail.search(None, f'(UNSEEN SINCE {since})')
+        status, data = mail.search(None, f"(SINCE {since})")
         msg_ids = data[0].split() if (status == "OK" and data and data[0]) else []
         if not msg_ids:
             return None
 
         cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes_back)
+        requested_cutoff = (
+            datetime.fromtimestamp(max(0, since_ms) / 1000.0, tz=timezone.utc) - timedelta(seconds=30)
+            if since_ms
+            else None
+        )
         code = None
-        for msg_id in reversed(msg_ids):
-            status, msg_data = mail.fetch(msg_id, "(RFC822)")
+        for msg_id in reversed(msg_ids[-40:]):
+            status, msg_data = mail.fetch(msg_id, "(BODY.PEEK[])")
             if status != "OK" or not msg_data or not msg_data[0]:
                 continue
-            msg = message_from_bytes(msg_data[0][1])
+            raw_bytes = msg_data[0][1] if isinstance(msg_data[0], tuple) else None
+            if not raw_bytes:
+                continue
+            msg = message_from_bytes(raw_bytes)
+            if not message_matches_recipient(msg, target_recipient):
+                continue
             date_hdr = msg.get("Date")
             if date_hdr:
                 try:
@@ -795,6 +2031,8 @@ def fetch_verification_code_from_imap(imap_config, minutes_back=10, verbose=True
                     if msg_dt.tzinfo is None:
                         msg_dt = msg_dt.replace(tzinfo=timezone.utc)
                     if msg_dt < cutoff:
+                        continue
+                    if requested_cutoff is not None and msg_dt < requested_cutoff:
                         continue
                 except Exception:
                     pass
@@ -806,7 +2044,6 @@ def fetch_verification_code_from_imap(imap_config, minutes_back=10, verbose=True
             match = VERIFICATION_CODE_RE.search(body)
             if match and match.group(1) not in skip:
                 code = match.group(1)
-                mail.store(msg_id, "+FLAGS", "\\Seen")
                 report_status("code_found", f"Verification code retrieved from {email_addr}!")
                 break
         return code
@@ -865,7 +2102,6 @@ def solve_captcha_interactively(page, window_ctrl=None, max_wait_seconds=140):
     deadline = time.monotonic() + max_wait_seconds
     press_attempts = 0
     max_auto_attempts = 4
-    escalated = False
 
     while time.monotonic() < deadline and press_attempts < max_auto_attempts:
         if not has_challenge_frame(page):
@@ -912,23 +2148,12 @@ def solve_captcha_interactively(page, window_ctrl=None, max_wait_seconds=140):
             report_status("captcha_cleared", "CAPTCHA challenge cleared.")
             return True
 
-        # Two silent attempts are enough. Escalate to the user instead of failing the task,
-        # otherwise a solvable captcha costs a proxy rotation and a whole retry cycle.
-        if press_attempts >= 2 and not escalated and window_ctrl is not None and window_ctrl.is_hidden:
-            escalated = True
-            report_status(
-                "captcha_manual",
-                "CAPTCHA is resisting automation — showing the browser so it can be completed manually...",
-            )
-            try:
-                window_ctrl.reveal()
-            except Exception:
-                pass
-
     if not has_challenge_frame(page):
         report_status("captcha_cleared", "CAPTCHA challenge cleared.")
         return True
 
+    # Hand off to the user only after automated attempts finish so the browser never pops up
+    # while automated press-and-hold clicks are still running.
     if window_ctrl is not None and window_ctrl.is_hidden:
         try:
             window_ctrl.reveal()
@@ -1204,19 +2429,21 @@ def _click_resend_code(page) -> bool:
         return False
 
 
-def _poll_imap_for_code(imap_config, max_seconds=150, skip=()):
+def _poll_imap_for_code(imap_config, max_seconds=150, skip=(), target_recipient=None, since_ms=0):
     if not imap_config or not imap_config.get("email"):
         return None
     deadline = time.monotonic() + max_seconds
     while time.monotonic() < deadline:
-        code = fetch_verification_code_from_imap(imap_config, verbose=False, skip=skip)
+        code = fetch_verification_code_from_imap(
+            imap_config, verbose=False, skip=skip, target_recipient=target_recipient, since_ms=since_ms
+        )
         if code:
             return code
         time.sleep(6)
     return None
 
 
-def handle_verification_code_screen(page, imap_config, timeout=180):
+def handle_verification_code_screen(page, imap_config, timeout=180, target_recipient=None, since_ms=0):
     report_status("verification_code", "Waiting for verification code screen...")
     deadline = time.monotonic() + timeout
     code_fields = []
@@ -1270,7 +2497,9 @@ def handle_verification_code_screen(page, imap_config, timeout=180):
 
             poll_count += 1
             verbose = poll_count == 1 or poll_count % 5 == 0
-            code = fetch_verification_code_from_imap(imap_config, verbose=verbose)
+            code = fetch_verification_code_from_imap(
+                imap_config, verbose=verbose, target_recipient=target_recipient, since_ms=since_ms
+            )
             if code:
                 break
 
@@ -1580,11 +2809,12 @@ def send_test_email_to_backup(
 
 
 class BrowserWindowController:
-    """Parks headed Firefox off-screen & off-taskbar on Windows while hidden, with instant Show Browser reveal."""
+    """Parks headed Firefox off-screen on Windows / hidden on macOS while hidden, with instant Show Browser reveal."""
 
-    def __init__(self, hide_initially: bool, show_signal_path: str | None = None):
+    def __init__(self, hide_initially: bool, show_signal_path: str | None = None, slot_index: int = 0):
         self.is_hidden = bool(hide_initially)
         self.show_signal_path = show_signal_path
+        self.slot_index = max(0, int(slot_index or 0))
         self._stop_event = threading.Event()
         self._thread = None
         self._managed_hwnds: set[int] = set()
@@ -1592,7 +2822,7 @@ class BrowserWindowController:
         self._root_pid = os.getpid()
 
     def start(self):
-        if sys.platform != "win32":
+        if sys.platform not in ("win32", "darwin"):
             return
         self._thread = threading.Thread(target=self._watch_loop, daemon=True)
         self._thread.start()
@@ -1602,17 +2832,66 @@ class BrowserWindowController:
         if self._thread is not None:
             self._thread.join(timeout=1.5)
 
-    def reveal(self):
+    def _darwin_descendant_pids(self) -> list[int]:
+        try:
+            out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True, timeout=2)
+            children: dict[int, list[int]] = {}
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    children.setdefault(int(parts[1]), []).append(int(parts[0]))
+            found: list[int] = []
+            stack = [self._root_pid]
+            seen = {self._root_pid}
+            while stack:
+                pid = stack.pop()
+                for child in children.get(pid, ()):
+                    if child not in seen:
+                        seen.add(child)
+                        found.append(child)
+                        stack.append(child)
+            return found
+        except Exception:
+            return []
+
+    def _darwin_set_visibility(self, visible: bool):
+        pids = self._darwin_descendant_pids()
+        if not pids:
+            return
+        x, y = reveal_position(self.slot_index)
+        pid_list = ",".join(str(p) for p in pids)
+        script = (
+            f'tell application "System Events"\n'
+            f'  repeat with p in (every application process whose unix id is in {{{pid_list}}})\n'
+            + (
+                f'    set visible of p to true\n'
+                f'    set frontmost of p to true\n'
+                f'    try\n      set position of front window of p to {{{x}, {y}}}\n    end try\n'
+                if visible
+                else '    set visible of p to false\n'
+            )
+            + '  end repeat\nend tell'
+        )
+        try:
+            subprocess.run(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except Exception:
+            pass
+
+    def reveal(self, force: bool = False):
         with self._lock:
             was_hidden = self.is_hidden
             self.is_hidden = False
             hwnds = list(self._managed_hwnds)
         if sys.platform == "win32":
-            if not hwnds:
-                hwnds = self._find_child_windows()
+            if not hwnds or force:
+                found = self._find_child_windows()
+                if found:
+                    hwnds = list(dict.fromkeys([*hwnds, *found]))
             for hwnd in hwnds:
                 self._show_hwnd(hwnd)
-        if was_hidden:
+        elif sys.platform == "darwin":
+            self._darwin_set_visibility(True)
+        if was_hidden or force:
             report_status("browser_shown", "Browser window opened on screen.")
 
     def _descendant_pids(self) -> set[int]:
@@ -1708,36 +2987,55 @@ class BrowserWindowController:
         GWL_EXSTYLE = -20
         WS_EX_TOOLWINDOW = 0x00000080
         WS_EX_APPWINDOW = 0x00040000
+        SW_HIDE = 0
+        SW_SHOWNORMAL = 1
         SW_RESTORE = 9
+        HWND_TOPMOST = -1
+        HWND_NOTOPMOST = -2
         SWP_NOSIZE = 0x0001
         SWP_SHOWWINDOW = 0x0040
         SWP_FRAMECHANGED = 0x0020
 
+        x, y = reveal_position(self.slot_index)
         ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         new_style = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
         if new_style != ex_style:
+            user32.ShowWindow(hwnd, SW_HIDE)
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        user32.ShowWindow(hwnd, SW_SHOWNORMAL)
         user32.ShowWindow(hwnd, SW_RESTORE)
         user32.SetWindowPos(
-            hwnd, 0, 100, 80, 0, 0,
+            hwnd, HWND_TOPMOST, x, y, 0, 0,
             SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         )
+        user32.SetWindowPos(
+            hwnd, HWND_NOTOPMOST, x, y, 0, 0,
+            SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        )
+        user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
 
     def _watch_loop(self):
         while not self._stop_event.is_set():
             try:
-                if self.is_hidden and self.show_signal_path and Path(self.show_signal_path).exists():
-                    self.reveal()
+                if self.show_signal_path and Path(self.show_signal_path).exists():
+                    try:
+                        Path(self.show_signal_path).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    self.reveal(force=True)
                 if self.is_hidden:
-                    hwnds = self._find_child_windows()
-                    with self._lock:
-                        for hwnd in hwnds:
-                            self._managed_hwnds.add(hwnd)
-                        should_hide = self.is_hidden
-                    if should_hide:
-                        for hwnd in hwnds:
-                            self._hide_hwnd(hwnd)
+                    if sys.platform == "win32":
+                        hwnds = self._find_child_windows()
+                        with self._lock:
+                            for hwnd in hwnds:
+                                self._managed_hwnds.add(hwnd)
+                            should_hide = self.is_hidden
+                        if should_hide:
+                            for hwnd in hwnds:
+                                self._hide_hwnd(hwnd)
+                    elif sys.platform == "darwin":
+                        self._darwin_set_visibility(False)
             except Exception:
                 pass
             self._stop_event.wait(0.08 if self.is_hidden else 0.35)
@@ -1749,26 +3047,100 @@ DIAG_DIR = Path(
 )
 
 PROXY_FAILURE_RE = re.compile(
-    r"net::err_(?:proxy|tunnel|connection_(?:reset|refused|closed|aborted))|proxy|"
+    r"net::err_(?:proxy|tunnel|connection_(?:reset|refused|closed|aborted|timed_out)|timed_out)|"
+    r"ns_error_(?:proxy_|net_|connection_refused|unknown_(?:proxy_)?host)|proxy|"
     r"soft block|access denied|too many (?:requests|attempts)",
     re.IGNORECASE,
 )
 
+PROXY_LAUNCH_ERROR_RE = re.compile(
+    r"geo\s?timezone\s?error|could not discover the egress ip|refused to open the tunnel|"
+    r"http 407|407 proxy|proxy authentication|err_proxy|err_tunnel|ns_error_proxy|"
+    r"connection refused|timed out|timeout",
+    re.IGNORECASE,
+)
 
-def capture_failure_artifacts(browser_context, label="outlook"):
-    """Save a screenshot + page URL of whatever was on screen when a task failed."""
-    try:
-        pages = [p for p in browser_context.pages if not p.is_closed()]
-    except Exception:
-        return None
+
+def is_proxy_launch_error(exc) -> bool:
+    """Return True when launching through a proxy failed due to tunnel/egress/network errors."""
+    text = f"{type(exc).__name__}: {exc}"
+    return bool(PROXY_LAUNCH_ERROR_RE.search(text))
+
+
+def wrap_initial_navigation_error(exc, proxy_config, proxy_label: str):
+    """Tag first-page navigation failures over a proxy so the queue refunds & rotates immediately."""
+    if proxy_config is None:
+        return exc
+    lowered = f"{type(exc).__name__}: {exc}".lower()
+    if "browser window was closed" in lowered or "browser was closed" in lowered or "has been closed" in lowered:
+        return exc
+    return RuntimeError(f"Proxy initial site load failed ({proxy_label}): {type(exc).__name__}: {exc}")
+
+
+def _collect_open_pages(browser_or_context):
+    """Collect open pages from either a Playwright BrowserContext (.pages) or Browser (.contexts)."""
+    pages = []
+    if browser_or_context is None:
+        return pages
+    direct_pages = getattr(browser_or_context, "pages", None)
+    if direct_pages is not None:
+        try:
+            for p in direct_pages:
+                if not p.is_closed():
+                    pages.append(p)
+        except Exception:
+            pass
+    if not pages:
+        contexts = getattr(browser_or_context, "contexts", None)
+        if contexts is not None:
+            try:
+                for ctx in contexts:
+                    for p in getattr(ctx, "pages", ()):
+                        if not p.is_closed():
+                            pages.append(p)
+            except Exception:
+                pass
+    return pages
+
+
+def capture_failure_artifacts(browser_context, label="outlook", task_id=None):
+    """Save a screenshot + page URL/text/window telemetry of whatever was on screen when a task failed."""
+    pages = _collect_open_pages(browser_context)
     if not pages:
         return None
-    page = pages[-1]
+    # Prefer the signup.live.com page if multiple tabs exist, otherwise the latest tab.
+    page = next((p for p in reversed(pages) if SIGNUP_DESTINATION_RE.search(p.url or "")), pages[-1])
     try:
         DIAG_DIR.mkdir(parents=True, exist_ok=True)
-        path = DIAG_DIR / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
+        token = sanitize_diag_token(task_id)
+        path = DIAG_DIR / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{token}.png"
         page.screenshot(path=str(path), full_page=False)
-        report_status("diag", f"{path} | {sanitize_recording_url(page.url)}")
+        extras = []
+        try:
+            title = " ".join((page.title() or "").split())[:90]
+            if title:
+                extras.append(f"title={title}")
+        except Exception:
+            pass
+        try:
+            win_info = page.evaluate(
+                "() => ({ sx: window.screenX, sy: window.screenY, ow: window.outerWidth, oh: window.outerHeight, vis: document.visibilityState })"
+            )
+            if isinstance(win_info, dict):
+                extras.append(
+                    f"screen=({win_info.get('sx')},{win_info.get('sy')}) "
+                    f"outer={win_info.get('ow')}x{win_info.get('oh')} vis={win_info.get('vis')}"
+                )
+        except Exception:
+            pass
+        try:
+            body_snippet = " ".join((page.inner_text("body") or "").split())[:220]
+            if body_snippet:
+                extras.append(f"text={body_snippet}")
+        except Exception:
+            pass
+        suffix = f" | {' | '.join(extras)}" if extras else ""
+        report_status("diag", f"{path} | {sanitize_recording_url(page.url)}{suffix}")
         return str(path)
     except Exception:
         return None
@@ -1778,6 +3150,10 @@ def classify_failure(exc, stage="") -> str:
     """Map a worker exception to a stable failure code the desktop app can retry on."""
     text = f"{type(exc).__name__}: {exc} [{stage}]"
     lowered = text.lower()
+    # Checked by type, not text: the message names the proxy and the exit IP, so the regexes
+    # below would otherwise file a wrong-country exit as a `proxy` failure and pause the queue.
+    if isinstance(exc, ExitRegionError):
+        return "exit_region"
     if "browser window was closed" in lowered or "browser was closed" in lowered:
         return "closed"
     if re.search(r"already exists|already registered|already in use", lowered):
@@ -1806,8 +3182,14 @@ def run_signup_task(config: dict):
     imap_config = config.get("imap")
     hide_browser = config.get("headless", True)
     show_signal_path = config.get("showBrowserSignalPath")
-    use_win_park = sys.platform == "win32" and HAS_INVISIBLE
-    window_ctrl = BrowserWindowController(hide_initially=hide_browser, show_signal_path=show_signal_path) if use_win_park else None
+    task_id = config.get("taskId")
+    slot_index = max(0, int(config.get("slotIndex") or 0))
+    use_window_park = (sys.platform == "win32" and HAS_INVISIBLE) or sys.platform == "darwin"
+    window_ctrl = (
+        BrowserWindowController(hide_initially=hide_browser, show_signal_path=show_signal_path, slot_index=slot_index)
+        if use_window_park
+        else None
+    )
 
     month_val = birthdate.get("month", 6)
     month_name_str = MONTH_NAMES[month_val] if isinstance(month_val, int) and 1 <= month_val <= 12 else str(month_val)
@@ -1822,30 +3204,86 @@ def run_signup_task(config: dict):
         f"Starting signup for {handle}@outlook.com | Proxy: {proxy_label} | IMAP: {imap_label} | Hidden: {hide_browser}",
     )
 
-    def execute_flow(browser_context):
-        try:
-            browser_context.set_extra_http_headers({"Accept-Language": "en-US,en;q=0.9"})
-        except Exception:
-            pass
-        page = browser_context.new_page()
+    # Session identity: strict isolation (default) gives every attempt a brand-new browser
+    # context with an empty cookie jar / cache / history, while the deterministic per-account
+    # seed keeps the fingerprint the same machine across retries. The legacy warm-profile
+    # behaviour is still available with sessionIsolation: "persistent".
+    account_email = (config.get("email") or f"{handle}@outlook.com").strip().lower()
+    attempt_no = max(1, int(config.get("attempt") or 1))
+    strict_isolation = session_isolation_mode(config) != "persistent"
+    profile_dir = None
+    profile_seed = None
+    try:
+        profile_dir, profile_seed = resolve_session_identity(config, account_email, attempt_no)
+        if strict_isolation:
+            report_status(
+                "profile",
+                f"Session isolation: strict | machine seed {profile_seed} | fresh context per run "
+                f"| attempt {attempt_no}",
+            )
+        else:
+            report_status(
+                "profile",
+                f"Machine identity: profile {Path(profile_dir).name} | seed "
+                f"{profile_seed if profile_seed is not None else 'from profile record'} | attempt {attempt_no}",
+            )
+    except Exception as profile_err:
+        report_status(
+            "profile_warn",
+            f"Persistent profile unavailable ({type(profile_err).__name__}: {profile_err}); continuing without one.",
+        )
 
-        # Step 1: Proxy check if configured
+    # Which wrapper/core/engine this run actually loaded, plus a warning when it is not the build
+    # the worker was validated on: an engine bump between two runs must not look like a proxy
+    # effect.
+    report_stealth_runtime()
+
+    def execute_flow(browser_context):
+        # No `Accept-Language` override: `locale="en-US"` is the single source of the language
+        # identity (`navigator.languages`, the intl prefs and the q-valued header all derive from
+        # it). A hardcoded header or an `intl.*` pref could only disagree with one of them.
+        page = browser_context.new_page()
+        stealth_info = verify_stealth_environment(page)
+        attach_risk_watcher(page)
+
+        # Step 1: Proxy check if configured (no page load: the session's first page must be Microsoft's)
+        exit_ip = None
         if proxy_config:
             report_status("proxy_check", f"Step 1/10: Testing proxy connection ({proxy_config['server']})...")
-            try:
-                page.goto("https://httpbin.org/ip", wait_until="domcontentloaded", timeout=20000)
-                ip_text = (page.inner_text("body") or "").strip().replace("\n", " ")[:120]
-                report_status("proxy_ok", f"Proxy check succeeded: {ip_text}")
-            except Exception as proxy_err:
-                report_status("proxy_warn", f"Proxy IP check timed out/failed ({type(proxy_err).__name__}), continuing anyway...")
+            exit_ip = check_exit_ip(browser_context)
+            route = "browser request channel"
+            if not exit_ip:
+                exit_ip = check_proxy_endpoint(proxy_config)
+                route = "proxied HTTP probe"
+            if exit_ip:
+                report_status("proxy_ok", f"Proxy check succeeded: exit IP {exit_ip} ({route})")
+            else:
+                report_status(
+                    "proxy_warn",
+                    "Proxy IP check unavailable; continuing (the first navigation proves the tunnel).",
+                )
+        # Exit IP next to the clock/language the page presents: the one comparison that says
+        # whether this session looks like a visitor from where the proxy says it is.
+        report_stealth_geo(exit_ip, stealth_info)
+
+        # Hard precondition: a US signup on a non-US clock is the one incoherence the sensor can
+        # read without any interaction, and this still runs BEFORE the first Microsoft request -
+        # so refusing here costs a proxy rotation and nothing else (no MSA contact, no verdict).
+        enforce_us_exit(stealth_info, exit_ip, allow_non_us=bool(config.get("allowNonUsExit")))
 
         # Step 2: Open Outlook landing
         report_status("landing", "Step 2/10: Navigating to Microsoft Outlook login page...")
-        page.goto(
-            "https://www.microsoft.com/en-us/microsoft-365/outlook/log-in",
-            wait_until="domcontentloaded",
-            timeout=45000
-        )
+        try:
+            page.goto(
+                "https://www.microsoft.com/en-us/microsoft-365/outlook/log-in",
+                wait_until="domcontentloaded",
+                timeout=45000
+            )
+        except Exception as nav_err:
+            wrapped = wrap_initial_navigation_error(nav_err, proxy_config, proxy_label)
+            if wrapped is nav_err:
+                raise
+            raise wrapped from nav_err
         time.sleep(random.uniform(0.8, 1.5))
         human_scroll(page)
 
@@ -1856,10 +3294,15 @@ def run_signup_task(config: dict):
         report_status("signup_loaded", f"Signup page loaded: {sanitize_recording_url(signup_page.url)}")
         check_signup_blocked(signup_page, "opening")
 
+        # Let the sensor see someone reading the form before the first keystroke.
+        report_status("form_dwell", "Step 3/10: Reading the signup form before typing...")
+        prime_signup_form(signup_page)
+
         # Step 4: Email
         report_status("email", f"Step 4/10: Entering email handle ({handle}@outlook.com)...")
         email_input = find_signup_input(signup_page, "email")
         type_and_verify(signup_page, email_input, handle, "Email")
+        pause_between_fields(0.5, 1.5)
 
         human_move_and_click(signup_page, signup_page.locator('button[data-testid="primaryButton"]'))
         wait_with_block_detection(signup_page, "after_email", 4, 8)
@@ -1874,26 +3317,36 @@ def run_signup_task(config: dict):
             raise RuntimeError(f"Outlook account already exists for {handle}@outlook.com.")
 
         # Step 5: Password
+        pause_between_fields(0.5, 1.5)
         report_status("password", "Step 5/10: Entering account password...")
         password_input = find_signup_input(signup_page, "password")
         type_and_verify(signup_page, password_input, password, "Password")
+        pause_between_fields(0.5, 1.5)
 
         human_move_and_click(signup_page, signup_page.locator('button[data-testid="primaryButton"]'))
         wait_with_block_detection(signup_page, "after_password", 4, 8)
 
         # Step 6: Birthday & Name
+        pause_between_fields(0.5, 1.5)
         report_status("birthday", f"Step 6/10: Entering birth date ({month_name_str} {day_str}, {year_str})...")
-        fill_birthday(signup_page, month=month_name_str, day=day_str, year=year_str, pause_seconds=random.uniform(0.6, 1.2))
+        with stage_timer("birthday_fill", f"({month_name_str} {day_str} {year_str})"):
+            fill_birthday(signup_page, month=month_name_str, day=day_str, year=year_str, pause_seconds=random.uniform(0.6, 1.2))
+        pause_between_fields(0.5, 1.5)
         human_move_and_click(signup_page, signup_page.get_by_test_id("primaryButton"))
         wait_with_block_detection(signup_page, "after_birthday", 4, 8)
 
+        pause_between_fields(0.5, 1.5)
         report_status("name", f"Step 6/10: Entering full name ({first_name} {last_name})...")
-        fill_name_fields(signup_page, first_name, last_name)
+        with stage_timer("name_fill", f"({first_name} {last_name})"):
+            fill_name_fields(signup_page, first_name, last_name)
         opt_in = signup_page.locator("#marketingOptIn").first
         if opt_in.is_visible() and opt_in.is_checked():
             human_move_and_click(signup_page, opt_in)
+            pause_between_fields(0.35, 0.7)
         human_move_and_click(signup_page, signup_page.get_by_test_id("primaryButton"))
-        wait_with_block_detection(signup_page, "after_name", 3, 6)
+        # The risk gate answers ~6-8s after this click, and its 403 is the verdict. Wait long
+        # enough for the answer instead of falling through to the CAPTCHA step on a dead page.
+        wait_with_block_detection(signup_page, "after_name", 6, 10)
 
         # Step 7: Captcha
         time.sleep(2)
@@ -1905,6 +3358,7 @@ def run_signup_task(config: dict):
         # Step 8: Backup Email & Verification Code
         signup_page.wait_for_load_state("domcontentloaded")
         time.sleep(2)
+        code_requested_ms = int(time.time() * 1000)
         report_status("backup_email", f"Step 8/10: Handling backup email ({backup_email})...")
         backup_email_ok = handle_backup_email_screen(signup_page, backup_email)
         if not backup_email_ok:
@@ -1917,7 +3371,9 @@ def run_signup_task(config: dict):
 
         signup_page.wait_for_load_state("domcontentloaded")
         report_status("verification_code", "Step 8/10: Waiting for verification code screen & IMAP code...")
-        verified = handle_verification_code_screen(signup_page, imap_config)
+        verified = handle_verification_code_screen(
+            signup_page, imap_config, target_recipient=backup_email, since_ms=code_requested_ms
+        )
         if not verified:
             # Do not report a created account we never verified: this used to emit
             # account_created even when the code was rejected, producing dead accounts
@@ -1975,36 +3431,82 @@ def run_signup_task(config: dict):
         if sync_playwright is None:
             raise RuntimeError("Neither invisible-playwright nor playwright is installed in this Python environment.")
         report_status("browser_launch", "Launching Firefox browser...")
-        with sync_playwright() as p:
-            launch_args = {"firefox_user_prefs": BROWSER_EXTRA_PREFS}
-            if proxy_config:
-                launch_args["proxy"] = proxy_config
-            browser = p.firefox.launch(headless=bool(hide_browser), **launch_args)
-            try:
-                context = browser.new_context(
-                    locale="en-US",
-                    extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
-                )
-                try:
-                    execute_flow(context)
-                except Exception:
-                    capture_failure_artifacts(context, "outlook")
-                    raise
-            finally:
-                browser.close()
+        if window_ctrl is not None:
+            window_ctrl.start()
+        try:
+            with sync_playwright() as p:
+                launch_args = {"firefox_user_prefs": BROWSER_EXTRA_PREFS}
+                if proxy_config:
+                    launch_args["proxy"] = proxy_config
+                pw_headless = False if use_window_park else bool(hide_browser)
+                if profile_dir:
+                    # Legacy persistent opt-out: same profile as the stealth path, so a
+                    # fallback launch still returns to the machine the account uses. The
+                    # browser's native UA already matches its build, so it is left alone.
+                    _clear_stale_profile_locks(profile_dir)
+                    context = p.firefox.launch_persistent_context(
+                        str(profile_dir),
+                        headless=pw_headless,
+                        locale="en-US",
+                        viewport=dict(SIGNUP_VIEWPORT),
+                        **launch_args,
+                    )
+                    context = open_isolated_context(context, init_script=STOCK_FALLBACK_INIT_SCRIPT)
+                    try:
+                        execute_flow(context)
+                    except Exception:
+                        capture_failure_artifacts(context, "outlook", task_id=task_id)
+                        raise
+                    finally:
+                        context.close()
+                else:
+                    # Strict isolation: a fresh browser + context, empty cookie jar/cache/history.
+                    browser = p.firefox.launch(headless=pw_headless, **launch_args)
+                    try:
+                        context = open_isolated_context(
+                            browser,
+                            user_agent=firefox_user_agent(browser, prefer_engine=False),
+                            viewport=SIGNUP_VIEWPORT,
+                            init_script=STOCK_FALLBACK_INIT_SCRIPT,
+                        )
+                        try:
+                            execute_flow(context)
+                        except Exception:
+                            capture_failure_artifacts(context, "outlook", task_id=task_id)
+                            raise
+                        finally:
+                            context.close()
+                    finally:
+                        browser.close()
+        finally:
+            if window_ctrl is not None:
+                window_ctrl.stop()
 
     # Use InvisiblePlaywright if available, otherwise fall back to regular Playwright
     if HAS_INVISIBLE:
         report_status("browser_launch", "Launching browser...")
-        pw_headless = False if use_win_park else bool(hide_browser)
+        pw_headless = False if use_window_park else bool(hide_browser)
         if window_ctrl is not None:
             window_ctrl.start()
         try:
             ctx_mgr = None
             browser = None
             try:
-                ctx_mgr, browser = _enter_invisible(proxy_config, pw_headless)
+                ctx_mgr, browser = _enter_invisible(
+                    proxy_config,
+                    pw_headless,
+                    profile_dir=profile_dir,
+                    seed=profile_seed,
+                    pin=SIGNUP_SCREEN_PIN,
+                )
             except Exception as launch_err:
+                detail = f"{type(launch_err).__name__}: {launch_err}"
+                if proxy_config is not None and is_proxy_launch_error(launch_err):
+                    report_status(
+                        "browser_launch_failed",
+                        f"Proxy launch failed for {proxy_label} ({detail}).",
+                    )
+                    raise RuntimeError(f"Proxy launch failed for {proxy_label}: {detail}") from launch_err
                 if sync_playwright is not None:
                     report_status(
                         "browser_fallback",
@@ -2013,13 +3515,22 @@ def run_signup_task(config: dict):
                     run_with_standard_playwright()
                     return
                 raise
+            context = None
             try:
+                context = open_isolated_context(
+                    browser, user_agent=firefox_user_agent(browser)
+                )
                 try:
-                    execute_flow(browser)
+                    execute_flow(context)
                 except Exception:
-                    capture_failure_artifacts(browser, "outlook")
+                    capture_failure_artifacts(context, "outlook", task_id=task_id)
                     raise
             finally:
+                if context is not None and context is not browser:
+                    try:
+                        context.close()  # discard the jar/cache/history with this run
+                    except Exception:
+                        pass
                 ctx_mgr.__exit__(None, None, None)
         finally:
             if window_ctrl is not None:
@@ -2056,12 +3567,36 @@ def main():
     try:
         run_signup_task(config)
     except SignupBlockedError as exc:
-        print("RESULT: " + json.dumps({"ok": False, "code": "proxy", "message": str(exc)}), flush=True)
+        # A risk block is Microsoft's verdict on the MACHINE/session, not on the exit IP.
+        # Reporting it as "proxy" made the queue rotate the proxy and retry ~10s later on a
+        # fresh IP with the same (new-looking) device signature, which is exactly the pattern
+        # that keeps accounts blocked. "blocked_risk" cools the address down instead - and the
+        # `isolation` field tells the queue which session shape the retry would present.
+        print(
+            "RESULT: "
+            + json.dumps(
+                {
+                    "ok": False,
+                    "code": "blocked_risk",
+                    "message": str(exc),
+                    "isolation": session_isolation_mode(config),
+                }
+            ),
+            flush=True,
+        )
         report_status("blocked", str(exc))
         sys.exit(2)
     except Exception as exc:
         print(
-            "RESULT: " + json.dumps({"ok": False, "code": classify_failure(exc), "message": f"{type(exc).__name__}: {exc}"}),
+            "RESULT: "
+            + json.dumps(
+                {
+                    "ok": False,
+                    "code": classify_failure(exc),
+                    "message": f"{type(exc).__name__}: {exc}",
+                    "isolation": session_isolation_mode(config),
+                }
+            ),
             flush=True,
         )
         report_status("failed", f"{type(exc).__name__}: {exc}")

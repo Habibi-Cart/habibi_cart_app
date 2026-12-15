@@ -4,7 +4,33 @@ export const FIRST_NAMES_MASCULINE = [
   'Daniel', 'Matthew', 'Anthony', 'Mark', 'Donald', 'Steven', 'Andrew', 'Paul', 'Joshua', 'Kenneth',
   'Kevin', 'Brian', 'George', 'Timothy', 'Ronald', 'Edward', 'Jason', 'Jeffrey', 'Ryan', 'Jacob',
   'Gary', 'Nicholas', 'Eric', 'Jonathan', 'Stephen', 'Larry', 'Justin', 'Scott', 'Brandon', 'Benjamin',
-  'Samuel', 'Gregory', 'Alexander', 'Frank', 'Patrick', 'Raymond', 'Jack', 'Dennis', 'Jerry', 'Tyler'
+  'Samuel', 'Gregory', 'Alexander', 'Frank', 'Patrick', 'Raymond', 'Jack', 'Dennis', 'Jerry', 'Tyler',
+  // Expanded A–Z coverage (at least 10 masculine first names per letter)
+  'Aaron', 'Adam', 'Adrian', 'Alan', 'Albert', 'Austin', 'Arthur', 'Antonio', 'Ali',
+  'Bradley', 'Bruce', 'Bryan', 'Brett', 'Blake', 'Bryce', 'Barry', 'Bennett',
+  'Christopher', 'Carlos', 'Christian', 'Caleb', 'Carl', 'Craig', 'Curtis', 'Connor', 'Colin', 'Cole',
+  'Derek', 'Dylan', 'Dominic', 'Damian', 'Dean', 'Drew', 'Dalton', 'Dustin', 'Darren', 'Declan', 'Dave', 'Drake',
+  'Ethan', 'Evan', 'Elijah', 'Eli', 'Edwin', 'Edgar', 'Emmanuel', 'Elliott', 'Enrique',
+  'Felix', 'Fernando', 'Francis', 'Frederick', 'Franklin', 'Fabian', 'Floyd', 'Forrest', 'Francisco', 'Finn',
+  'Gabriel', 'Gavin', 'Grant', 'Garrett', 'Glenn', 'Gordon', 'Graham', 'Gustavo',
+  'Henry', 'Hunter', 'Harrison', 'Hector', 'Harold', 'Howard', 'Harvey', 'Hugh', 'Hugo', 'Heath',
+  'Ian', 'Isaac', 'Isaiah', 'Ivan', 'Idris', 'Ira', 'Irving', 'Ignacio', 'Israel', 'Ibrahim',
+  'Kenneth', 'Kyle', 'Keith', 'Kurt', 'Karl', 'Kaleb', 'Keaton', 'Kendrick', 'Kieran', 'Johnathon',
+  'Lucas', 'Liam', 'Luke', 'Lawrence', 'Leo', 'Leon', 'Leonardo', 'Louis', 'Lance', 'Landon', 'Levi',
+  'Marcus', 'Mason', 'Martin', 'Mitchell', 'Miles', 'Maxwell', 'Malcolm', 'Manuel', 'Miguel',
+  'Nathan', 'Nathaniel', 'Noah', 'Neil', 'Nelson', 'Nolan', 'Norman', 'Nash', 'Nigel', 'Noel',
+  'Oliver', 'Owen', 'Oscar', 'Omar', 'Otis', 'Orlando', 'Orion', 'Otto', 'Oswald', 'Orson',
+  'Peter', 'Philip', 'Preston', 'Pierce', 'Pedro', 'Phillip', 'Pablo', 'Porter', 'Palmer',
+  'Quentin', 'Quincy', 'Quinton', 'Quinlan', 'Quade', 'Quest', 'Quillan', 'Quigley', 'Quirino', 'Quinten',
+  'Roger', 'Russell', 'Randy', 'Ralph', 'Rafael', 'Ruben', 'Roman', 'Ross',
+  'Sean', 'Sebastian', 'Shane', 'Seth', 'Simon', 'Spencer', 'Stanley', 'Shawn', 'Sohil', 'Sal', 'Santi', 'Sanji',
+  'Trevor', 'Travis', 'Troy', 'Theodore', 'Tristan', 'Todd', 'Tony', 'Terrence', 'Tanner',
+  'Ulysses', 'Uriah', 'Umar', 'Ulises', 'Uri', 'Upton', 'Urban', 'Uriel', 'Usman', 'Ulrich',
+  'Victor', 'Vincent', 'Vance', 'Vernon', 'Vaughn', 'Valentino', 'Virgil', 'Vinnie', 'Vito', 'Vicente',
+  'Wyatt', 'Wesley', 'Walter', 'Warren', 'Wade', 'Wayne', 'Weston', 'Winston', 'Walker', 'Willis',
+  'Xavier', 'Xander', 'Xavion', 'Xavian', 'Xeno', 'Xylon', 'Ximeno', 'Xanthus', 'Xzavier', 'Xerxes',
+  'Yusuf', 'Yosef', 'Youssef', 'Yannick', 'Yves', 'Yohan', 'Yair', 'Yandel', 'Yehuda', 'Yuri',
+  'Zachary', 'Zane', 'Zion', 'Zander', 'Zeke', 'Zavier', 'Zayden', 'Zayd', 'Zephaniah', 'Zoren'
 ];
 
 export const FIRST_NAMES_FEMININE = [
@@ -12,13 +38,42 @@ export const FIRST_NAMES_FEMININE = [
   'Lisa', 'Nancy', 'Betty', 'Margaret', 'Sandra', 'Ashley', 'Kimberly', 'Emily', 'Donna', 'Michelle',
   'Carol', 'Amanda', 'Dorothy', 'Melissa', 'Deborah', 'Stephanie', 'Rebecca', 'Sharon', 'Laura', 'Cynthia',
   'Kathleen', 'Amy', 'Angela', 'Shirley', 'Anna', 'Brenda', 'Pamela', 'Emma', 'Nicole', 'Helen',
-  'Samantha', 'Katherine', 'Christine', 'Debra', 'Rachel', 'Carolyn', 'Janet', 'Maria', 'Heather', 'Diane'
+  'Samantha', 'Katherine', 'Christine', 'Debra', 'Rachel', 'Carolyn', 'Janet', 'Maria', 'Heather', 'Diane',
+  // Expanded A–Z coverage (at least 10 feminine first names per letter)
+  'Abigail', 'Alice', 'Andrea', 'Audrey', 'Amber', 'Allison', 'Alison', 'Allisandra', 'Allie', 'Ally', 'Alazama', 'Alexis', 'Ariana',
+  'Bethany', 'Beverly', 'Bianca', 'Bonnie', 'Brianna', 'Brittany', 'Brooke', 'Bridget',
+  'Catherine', 'Charlotte', 'Chloe', 'Claire', 'Christina', 'Courtney', 'Crystal', 'Carmen',
+  'Danielle', 'Denise', 'Diana', 'Dawn', 'Destiny', 'Daisy', 'Delilah', 'Daphne',
+  'Eleanor', 'Elena', 'Elaine', 'Erica', 'Erin', 'Evelyn', 'Eva', 'Esther', 'Eileen',
+  'Faith', 'Fiona', 'Felicia', 'Frances', 'Francesca', 'Faye', 'Farah', 'Flora', 'Freya', 'Fern',
+  'Grace', 'Gabriella', 'Gabrielle', 'Gina', 'Gloria', 'Gwendolyn', 'Georgia', 'Giselle', 'Gillian', 'Greta',
+  'Hannah', 'Hailey', 'Holly', 'Heidi', 'Hope', 'Haley', 'Hazel', 'Hillary', 'Helena',
+  'Isabella', 'Isabel', 'Irene', 'Iris', 'Ivy', 'Ingrid', 'Ilene', 'Imani', 'Isla', 'Irma',
+  'Julia', 'Julie', 'Jacqueline', 'Jasmine', 'Joanne', 'Joyce', 'Judith', 'Jillian', 'Jocelyn',
+  'Kayla', 'Kelly', 'Kendra', 'Kirsten', 'Kristen', 'Kristin', 'Katrina', 'Kylie',
+  'Lauren', 'Leah', 'Leslie', 'Lillian', 'Lori', 'Lucia', 'Lydia', 'Lindsay', 'Lucy',
+  'Madison', 'Megan', 'Melanie', 'Monica', 'Molly', 'Miranda', 'Madeline', 'Maya',
+  'Natalie', 'Naomi', 'Nadia', 'Natasha', 'Nina', 'Nora', 'Nadine', 'Nola', 'Noelle', 'Nawal',
+  'Olivia', 'Ophelia', 'Olga', 'Octavia', 'Opal', 'Oriana', 'Odette', 'Orla', 'Olympia', 'Odetta',
+  'Paige', 'Paula', 'Pauline', 'Penelope', 'Phoebe', 'Priscilla', 'Pearl', 'Penny', 'Pilar',
+  'Queenie', 'Quiana', 'Quinta', 'Quinley', 'Quorra', 'Quella', 'Quenby', 'Quirina', 'Quiteria', 'Quinby',
+  'Renee', 'Regina', 'Rita', 'Robin', 'Rosa', 'Rose', 'Ruby', 'Ruth', 'Rory',
+  'Sophia', 'Savannah', 'Shannon', 'Shelby', 'Sierra', 'Stacy', 'Stella', 'Summer', 'Sydney',
+  'Tamara', 'Tanya', 'Tara', 'Teresa', 'Tessa', 'Theresa', 'Tiffany', 'Tina', 'Tracy', 'Trinity',
+  'Uma', 'Ursula', 'Ulla', 'Ulani', 'Undine', 'Unity', 'Uriel', 'Ursa', 'Urvashi', 'Uta',
+  'Valerie', 'Vanessa', 'Veronica', 'Victoria', 'Violet', 'Virginia', 'Vivian', 'Vera', 'Vicki', 'Veda',
+  'Wendy', 'Whitney', 'Wanda', 'Willow', 'Winona', 'Winnie', 'Willa', 'Waverly', 'Wilma', 'Wren',
+  'Ximena', 'Xiomara', 'Xena', 'Xanthe', 'Xenia', 'Xochitl', 'Xyla', 'Xandra', 'Xavia', 'Xylia',
+  'Yasmin', 'Yolanda', 'Yvette', 'Yvonne', 'Yara', 'Yael', 'Yesenia', 'Yasmine', 'Yoko', 'Yulia',
+  'Zoe', 'Zoey', 'Zara', 'Zelda', 'Zora', 'Zaria', 'Zinnia', 'Zuri', 'Zofia', 'Zaina'
 ];
 
 export const FIRST_NAMES_NEUTRAL = [
   'Alex', 'Jordan', 'Taylor', 'Morgan', 'Casey', 'Riley', 'Avery', 'Parker', 'Quinn', 'Dakota',
   'Reese', 'Cameron', 'Skyler', 'Logan', 'Kendall', 'Rowan', 'Finley', 'Hayden', 'Sawyer', 'Emerson',
-  'Peyton', 'River', 'Dallas', 'Eden', 'Sage', 'Jesse', 'Kai', 'Harley', 'Charlie', 'Alexis'
+  'Peyton', 'River', 'Dallas', 'Eden', 'Sage', 'Jesse', 'Kai', 'Harley', 'Charlie', 'Alexis',
+  'Blair', 'Devon', 'Ellis', 'Frankie', 'Gray', 'Indigo', 'Jules', 'Kerry', 'Lane', 'Marlow',
+  'Noel', 'Oakley', 'Phoenix', 'Remy', 'Shiloh', 'Tatum', 'Val', 'Wren', 'Yael', 'Zion'
 ];
 
 export const LAST_NAMES = [

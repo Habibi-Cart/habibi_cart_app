@@ -1,4 +1,12 @@
 import type { SharedLogEntry } from '../components/emails/creationQueueShared';
+import type { CreatorSecretRecord } from '../types/desktop';
+import {
+  applySecretRecordToItem,
+  creatorSecretKey,
+  isDesktopCreatorSecretsEnabled,
+  persistCreatorSecretsForPrefix,
+  stripSecretFieldsForStorage
+} from './creatorSecrets';
 
 export const ICLOUD_HME_STORAGE_KEY = 'habibi-icloud-hme-v1';
 export const ICLOUD_HME_LABEL = 'Habibi Cart';
@@ -146,9 +154,43 @@ export function readIcloudHmeQueue(): IcloudHmeQueueState {
   }
 }
 
+export function hydrateIcloudHmeGroups(
+  groups: IcloudHmeGroup[],
+  secrets: Record<string, CreatorSecretRecord>
+): { groups: IcloudHmeGroup[]; changed: boolean; migratedLegacy: boolean } {
+  let changed = false;
+  let migratedLegacy = false;
+  const nextGroups = groups.map(group => {
+    let groupChanged = false;
+    const nextAccounts = group.accounts.map(account => {
+      if (account.password || account.proxy) {
+        migratedLegacy = true;
+      }
+      const hydrated = applySecretRecordToItem(account, secrets[creatorSecretKey('icloud', account.id)]);
+      if (hydrated !== account) {
+        groupChanged = true;
+        changed = true;
+      }
+      return hydrated;
+    });
+    return groupChanged ? { ...group, accounts: nextAccounts } : group;
+  });
+  return { groups: changed ? nextGroups : groups, changed, migratedLegacy };
+}
+
 export function saveIcloudHmeQueue(groups: IcloudHmeGroup[]): boolean {
   try {
-    localStorage.setItem(ICLOUD_HME_STORAGE_KEY, JSON.stringify(groups));
+    const stripSecrets = isDesktopCreatorSecretsEnabled();
+    if (stripSecrets) {
+      persistCreatorSecretsForPrefix('icloud', groups.flatMap(g => g.accounts));
+    }
+    const payload = stripSecrets
+      ? groups.map(group => ({
+          ...group,
+          accounts: group.accounts.map(account => stripSecretFieldsForStorage(account, true))
+        }))
+      : groups;
+    localStorage.setItem(ICLOUD_HME_STORAGE_KEY, JSON.stringify(payload));
     return true;
   } catch {
     return false;

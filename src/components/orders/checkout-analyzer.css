@@ -98,6 +98,13 @@
 .ca-facts dt { color: var(--ca-muted); font-size: 11.5px; }
 .ca-facts dd { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ca-footnote { margin-top: 10px; }
+.ca-head-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.ca-sample-banner { margin-bottom: 8px; padding: 6px 9px; border-radius: 8px; background: var(--ca-raised); color: var(--ca-muted); font-size: 11.5px; }
+.ca-finding-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ca-confidence { display: inline-block; padding: 1.5px 6px; border-radius: 6px; font-size: 10.5px; font-weight: 600; white-space: nowrap; background: var(--ca-raised); color: var(--ca-muted); }
+.ca-confidence[data-level="high"] { background: color-mix(in srgb, var(--ca-green) 14%, var(--ca-surface)); color: var(--ca-green); }
+.ca-confidence[data-level="moderate"] { background: color-mix(in srgb, var(--ca-accent) 13%, var(--ca-surface)); color: var(--ca-accent); }
+.ca-patterns td:last-child { background: transparent; color: var(--ca-muted); }
 @container (max-width: 680px) {
   .ca-grid, .ca-insights { grid-template-columns: minmax(0, 1fr); }
   .ca-reasons { border-left: 0; border-top: 1px solid var(--ca-line); padding: 8px 0 0; }

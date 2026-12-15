@@ -6,8 +6,8 @@ export type AdditionalAddressTechnique = 'prefix' | 'joinedSpacing' | 'spelling'
 export interface AddressJigOptions {
   addressType?: 'house' | 'apartment';
   allowSyntheticDescriptors?: boolean;
-  maxFloors?: 1 | 2;
-  descriptorFamilies?: Array<'floor' | 'suite' | 'room' | 'level' | 'building'>;
+  maxFloors?: 1 | 2 | 3;
+  descriptorFamilies?: Array<'floor' | 'position' | 'suite' | 'room' | 'level' | 'building'>;
   additionalMode?: 'off' | 'fallback' | 'mixed';
   /** Only verified extensions supplied by the user; never invent delivery-point ZIPs. */
   zipPlus4Extensions?: string[];

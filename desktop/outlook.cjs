@@ -6,12 +6,12 @@ const { domainToASCII } = require('node:url');
 const { isDeepStrictEqual } = require('node:util');
 const { parseImport, emailKey, isEmail, customServer } = require('./email-import.cjs');
 const { formatEmailAccounts } = require('./email-export.cjs');
-const { listImapPage, readImap, readImapProductSource, listBridgeImap, readBridgeImap, probeImapMessage, moveImapToTrash, scanImapOrders } = require('./email-imap.cjs');
+const { listImapPage, readImap, readImapProductSource, listBridgeImap, readBridgeImap, probeImapMessage, moveImapToTrash, setImapMessagesRead, scanImapOrders } = require('./email-imap.cjs');
 const { graphInboxPage, graphInboxMessage } = require('./email-inbox.cjs');
 const { readGraph, GraphReadError } = require('./graph-read.cjs');
 const { createOrders } = require('./orders.cjs');
 const { scanGraphOrders } = require('./order-mail.cjs');
-const { parseProxy, importProxies, publicProxySettings, browserProxy, migrateProxyGroups } = require('./proxy-settings.cjs');
+const { parseProxy, importProxies, publicProxySettings, browserProxy, migrateProxyGroups, formatProxyEntryLine, isSameProxyEntry } = require('./proxy-settings.cjs');
 const { createImapBridge } = require('./imap-bridge.cjs');
 const { runSignupTask } = require('./signup-task.cjs');
 const { runTargetSignupTask } = require('./target-signup-task.cjs');
@@ -22,6 +22,8 @@ const { runWalmartSignupTask } = require('./walmart-signup-task.cjs');
 const { runPokemonCenterSignupTask } = require('./pokemoncenter-signup-task.cjs');
 const { runIcloudHmeTask, clearIcloudProfileCookies } = require('./icloud-hme-task.cjs');
 const { createCreationStatsReporter } = require('./creation-stats.cjs');
+const { emitTestLog, redactProxyLine } = require('./creator-test-logger.cjs');
+const { validatePublicHttpsUrl } = require('./network-safety.cjs');
 
 const CLIENT_ID = '8d44c764-f493-4852-b1b8-beb09629be3c';
 const AUTHORITY = 'https://login.microsoftonline.com/common/oauth2/v2.0';
@@ -99,18 +101,36 @@ async function authorize(openExternal, email, signal, browserSignal, {
           return;
         }
         const authorizationCode = params.get('code');
-        const success = authorizationCode && !params.has('error');
+        const oauthError = params.get('error') || '';
+        const oauthErrorDescription = params.get('error_description') || '';
+        const oauthErrorSubcode = params.get('error_subcode') || '';
+        const success = Boolean(authorizationCode) && !oauthError;
+        emitTestLog({
+          source: 'mail-connect',
+          event: success ? 'oauth.callback_ok' : 'oauth.callback_error',
+          email: email || undefined,
+          data: {
+            hasCode: Boolean(authorizationCode),
+            error: oauthError || null,
+            errorSubcode: oauthErrorSubcode || null,
+            errorDescription: oauthErrorDescription ? oauthErrorDescription.slice(0, 300) : null
+          }
+        });
+        const callbackHtml = success
+          ? '<!doctype html><html lang="en"><meta charset="utf-8"><title>Outlook sign-in · Habibi Cart</title><p>Return to Habibi Cart to check the result of your Microsoft sign-in.</p></html>'
+          : '<!doctype html><html lang="en"><meta charset="utf-8"><title>Outlook sign-in failed · Habibi Cart</title><p>Microsoft sign-in did not complete. Return to Habibi Cart to see details and try again.</p></html>';
         response.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
           'Content-Security-Policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
           'Referrer-Policy': 'no-referrer',
           Connection: 'close'
-        }).end('<!doctype html><html lang="en"><meta charset="utf-8"><title>Outlook sign-in · Habibi Cart</title><p>Return to Habibi Cart to check the result of your Microsoft sign-in.</p></html>');
+        }).end(callbackHtml);
         if (success) resolve(authorizationCode);
         else {
-          const ErrorType = params.get('error') === 'access_denied' ? ConsentDeniedError : OutlookError;
-          reject(new ErrorType('Microsoft sign-in did not complete. Check the account and consent in your browser, then try again.'));
+          const ErrorType = oauthError === 'access_denied' ? ConsentDeniedError : OutlookError;
+          const detail = oauthError ? ` (${oauthError})` : '';
+          reject(new ErrorType(`Microsoft sign-in did not complete${detail}. Check the account and consent in your browser, then try again.`));
         }
       });
       Promise.resolve().then(() => openExternal(url.href, browserSignal, waitForOwner)).catch(error => {
@@ -202,12 +222,16 @@ const sameImapServer = (left, right) => left?.host === right?.host && left?.port
 const publicImportRow = ({ line, email, provider, backupEmail, issue, backupIssue, proxyIssue }) =>
   ({ line, email, provider, backupEmail, issue, backupIssue, proxyIssue });
 
-function createOutlook({ storePath, safeStorage, smsService, openExternal, openLoginTask, saveAccountExport, displayAccountPassword, onSignupProgress, readTrackingPage, readScrapedTracking, prepareProductPhoto, fetch = globalThis.fetch, ImapClient,
+function createOutlook({ storePath, safeStorage, smsService, openExternal, openLoginTask, saveAccountExport, saveProxyExport, copyToClipboard, displayAccountPassword, onSignupProgress, readTrackingPage, readScrapedTracking, prepareProductPhoto, fetch = globalThis.fetch, ImapClient,
   completeOutlookSetup = false,
+  maxConcurrentSignupTasks = 2,
+  signupTaskRunner,
   retainedSessionMs = RETAINED_SESSION_MS, loginTaskTimeoutMs = 480_000, ownerWaitMs = OWNER_WAIT_MS,
   testMailTimeoutMs = 20_000, messageMoveTimeoutMs = 20_000 }) {
   const proxyPath = join(dirname(storePath), 'email-proxies.enc');
   const bridgePath = join(dirname(storePath), 'email-bridge.enc');
+  const creatorSecretsPath = join(dirname(storePath), 'creator-secrets.enc');
+  const signupSlotCap = Math.max(1, Math.min(4, Number.isFinite(Number(maxConcurrentSignupTasks)) ? Math.trunc(Number(maxConcurrentSignupTasks)) : 2));
   let queue = Promise.resolve();
   let connecting;
   let mailboxConsent;
@@ -260,19 +284,32 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
   }
 
   async function checkStorage() {
+    const linuxBackend = process.platform === 'linux' && typeof safeStorage.getSelectedStorageBackend === 'function'
+      ? String(safeStorage.getSelectedStorageBackend() || '').toLowerCase()
+      : '';
     if (!await safeStorage.isAsyncEncryptionAvailable() ||
-        (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) {
+        linuxBackend === 'basic_text' ||
+        linuxBackend === 'unknown') {
       throw new OutlookError('Secure storage is unavailable on this computer. Email connections and proxies cannot be saved.');
     }
   }
+
+  const encryptedCache = new Map();
 
   async function readEncrypted(file, fallback) {
     let encrypted;
     try {
       encrypted = await readFile(file);
     } catch (error) {
-      if (error.code === 'ENOENT') return fallback;
+      if (error.code === 'ENOENT') {
+        encryptedCache.delete(file);
+        return fallback;
+      }
       throw error;
+    }
+    const cached = encryptedCache.get(file);
+    if (cached && cached.raw.length === encrypted.length && cached.raw.equals(encrypted)) {
+      return structuredClone(cached.value);
     }
     await checkStorage();
     const result = await safeStorage.decryptStringAsync(encrypted);
@@ -280,6 +317,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       throw new OutlookError('Secure storage is temporarily unavailable. Try again shortly.');
     }
     const value = JSON.parse(result.result);
+    encryptedCache.set(file, { raw: encrypted, value: structuredClone(value) });
     if (result.shouldReEncrypt) await writeEncrypted(file, value);
     return value;
   }
@@ -292,6 +330,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       await writeFile(temp, encrypted, { flag: 'wx', mode: 0o600 });
       beforeCommit?.();
       await rename(temp, file);
+      encryptedCache.set(file, { raw: encrypted, value: structuredClone(value) });
     } finally {
       await rm(temp, { force: true }).catch(() => {});
     }
@@ -327,12 +366,72 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
     return writeEncrypted(proxyPath, settings);
   };
 
+  function activeProxyIds() {
+    const ids = new Set();
+    if (connecting?.proxyId) ids.add(connecting.proxyId);
+    if (mailboxConsent?.assignedProxyId) ids.add(mailboxConsent.assignedProxyId);
+    for (const active of activeSignupTasks.values()) {
+      if (active?.proxyId) ids.add(active.proxyId);
+    }
+    return ids;
+  }
+
+  function normalizeProxyLineKey(line) {
+    return typeof line === 'string' ? line.trim().toLowerCase() : '';
+  }
+
+  function activeProxyLines() {
+    const lines = new Set();
+    for (const active of activeSignupTasks.values()) {
+      const key = normalizeProxyLineKey(active?.proxyLine);
+      if (key) lines.add(key);
+    }
+    return lines;
+  }
+
+  function allocateSignupSlot(requestedSlot) {
+    const usedSlots = new Set();
+    for (const active of activeSignupTasks.values()) {
+      if (Number.isInteger(active?.slotIndex)) usedSlots.add(active.slotIndex);
+    }
+    if (Number.isInteger(requestedSlot) && requestedSlot >= 0 && requestedSlot < signupSlotCap && !usedSlots.has(requestedSlot)) {
+      return requestedSlot;
+    }
+    for (let i = 0; i < signupSlotCap; i++) {
+      if (!usedSlots.has(i)) return i;
+    }
+    return -1;
+  }
+
+  function sanitizeCreatorSecretRecord(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const out = {};
+    for (const field of ['password', 'phone', 'proxy']) {
+      if (typeof raw[field] === 'string' && raw[field].length > 0) {
+        out[field] = raw[field].slice(0, 2000);
+      }
+    }
+    return Object.keys(out).length ? out : null;
+  }
+
+  async function readCreatorSecretsStore() {
+    const data = await readEncrypted(creatorSecretsPath, { version: 1, entries: {} });
+    const rawEntries = data && typeof data === 'object' && data.entries && typeof data.entries === 'object' ? data.entries : {};
+    const entries = {};
+    for (const [key, val] of Object.entries(rawEntries)) {
+      if (typeof key !== 'string' || !key.trim() || key.length > 200) continue;
+      const clean = sanitizeCreatorSecretRecord(val);
+      if (clean) entries[key] = clean;
+    }
+    return { version: 1, entries };
+  }
+
   async function proxyView() {
     const accounts = (await readAccounts()).map(publicAccount);
     const settings = proxySettingsCache;
     const revision = createHash('sha256').update(JSON.stringify([settings.revision,
       accounts.map(({ id, email, proxyConnection }) => ({ id, email, proxyConnection }))])).digest('hex');
-    return { ...publicProxySettings(settings, accounts, connecting?.proxyId ?? mailboxConsent?.assignedProxyId), revision };
+    return { ...publicProxySettings(settings, accounts, activeProxyIds()), revision };
   }
 
   function checkProxyChange(ids) {
@@ -392,6 +491,11 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
     }
     if (connecting?.proxyId && ids.includes(connecting.proxyId)) {
       throw new OutlookError('Stop the Login Task using this proxy before moving or removing it.');
+    }
+    for (const active of activeSignupTasks.values()) {
+      if (active?.proxyId && ids.includes(active.proxyId)) {
+        throw new OutlookError('Stop the running Creator task using this proxy before editing, moving, or removing it.');
+      }
     }
   }
 
@@ -464,7 +568,16 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
     if (typeof rawProxyLine !== 'string' || !rawProxyLine.trim()) return undefined;
     const parsed = parseProxy(rawProxyLine.trim());
     if (!parsed) return undefined;
-    return candidates.find(entry => entry.server === parsed.server && (!parsed.username || entry.username === parsed.username))
+    const exact = candidates.find(entry => entry.server === parsed.server &&
+      (entry.username ?? '') === (parsed.username ?? '') &&
+      (entry.password ?? '') === (parsed.password ?? ''));
+    if (exact) return exact;
+    const sameServerUser = candidates.find(entry => entry.server === parsed.server && (!parsed.username || entry.username === parsed.username));
+    if (sameServerUser) return sameServerUser;
+    // Fallback when a legacy scheme-stripped line matches an https:// or socks5:// entry by host:port
+    const stripScheme = s => String(s || '').replace(/^[a-z0-9]+:\/\//i, '');
+    const parsedHostPort = stripScheme(parsed.server);
+    return candidates.find(entry => stripScheme(entry.server) === parsedHostPort && (!parsed.username || entry.username === parsed.username))
       || candidates.find(entry => entry.server === parsed.server);
   }
 
@@ -1152,14 +1265,13 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
     },
     async openExternalUrl({ url } = {}) {
       if (!openExternal) throw new OutlookError('Opening external links is unavailable.');
-      if (typeof url !== 'string' || !url.trim()) throw new OutlookError('Invalid link.');
-      let parsed;
-      try { parsed = new URL(url.trim()); }
-      catch { throw new OutlookError('Invalid link.'); }
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        throw new OutlookError('Only http and https links can be opened.');
+      let safeUrl;
+      try {
+        safeUrl = validatePublicHttpsUrl(url, { label: 'External link' });
+      } catch (err) {
+        throw new OutlookError(err.message);
       }
-      await openExternal(parsed.toString());
+      await openExternal(safeUrl);
       return true;
     },
     mailboxAuthorizationStatus: () => mailboxConsent?.approval ?? null,
@@ -1223,8 +1335,16 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       const task = input?.task;
       if (!task || !task.id) throw new OutlookError('Invalid task.');
       if (activeSignupTasks.has(task.id)) throw new OutlookError('This task is already running.');
-      if (activeSignupTasks.size > 0) {
-        throw new OutlookError('Another email creation task is already running. Only one task can run at a time.');
+      if (activeSignupTasks.size >= signupSlotCap) {
+        throw new OutlookError(
+          signupSlotCap === 1
+            ? 'Another browser task is already running. Wait for it to finish or stop it first.'
+            : `All ${signupSlotCap} browser slots are currently running. Wait for a slot to finish or stop one first.`
+        );
+      }
+      const slotIndex = allocateSignupSlot(Number.isInteger(task.slotIndex) ? task.slotIndex : -1);
+      if (slotIndex < 0) {
+        throw new OutlookError(`All ${signupSlotCap} browser slots are currently busy.`);
       }
 
       let imap = null;
@@ -1327,9 +1447,8 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
               const sinceMs = Number(reqUrl.searchParams.get('since') || 0);
               const kind = reqUrl.searchParams.get('kind') || 'code';
               const retailerParam = reqUrl.searchParams.get('retailer') || task.retailer || 'target';
-              const selectFields = retailerParam === 'topps' || retailerParam === 'riot' || retailerParam === 'pbandai'
-                ? 'subject,from,receivedDateTime,bodyPreview,body'
-                : 'subject,from,receivedDateTime,bodyPreview';
+              const selectFields = 'subject,from,receivedDateTime,bodyPreview,body';
+              const pollStartedAt = Date.now();
               const payload = await withGraph(targetMailbox.id, async accessToken => graphRequest(
                 fetch,
                 '/me/messages',
@@ -1349,6 +1468,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
                 const subject = String(msg.subject || '').toLowerCase();
                 const preview = String(msg.bodyPreview || '');
                 const rawBody = String(msg.body?.content || '');
+                const strippedBody = rawBody.replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ');
                 if (retailerParam === 'topps') {
                   const hay = `${sender} ${subject} ${preview}`.toLowerCase();
                   if (!hay.includes('topps') && !hay.includes('fanatics')) continue;
@@ -1359,7 +1479,6 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
                       break;
                     }
                   } else {
-                    const strippedBody = rawBody.replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ');
                     const match = `${msg.subject || ''} ${preview} ${strippedBody}`.match(/\b(\d{6})\b/);
                     if (match) {
                       foundCode = match[1];
@@ -1369,7 +1488,6 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
                 } else if (retailerParam === 'pbandai') {
                   const hay = `${sender} ${subject} ${preview}`.toLowerCase();
                   if (!hay.includes('bandai') && !hay.includes('p-bandai')) continue;
-                  const strippedBody = rawBody.replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ');
                   const match = `${msg.subject || ''} ${preview} ${strippedBody}`.match(/\b(\d{6})\b/);
                   if (match) {
                     foundCode = match[1];
@@ -1378,31 +1496,55 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
                 } else if (retailerParam === 'riot') {
                   const hay = `${sender} ${subject} ${preview}`.toLowerCase();
                   if (!hay.includes('riot') && !hay.includes('riotgames')) continue;
-                  const strippedBody = rawBody.replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ');
                   const match = `${msg.subject || ''} ${preview} ${strippedBody}`.match(/\b(\d{6})\b/);
                   if (match) {
                     foundCode = match[1];
                     break;
                   }
                 } else if (retailerParam === 'walmart') {
-                  const hay = `${sender} ${subject} ${preview}`.toLowerCase();
+                  const hay = `${sender} ${subject} ${preview} ${strippedBody.slice(0, 400)}`.toLowerCase();
                   if (!hay.includes('walmart') && !hay.includes('wal-mart')) continue;
-                  const match = `${msg.subject || ''} ${preview}`.match(/\b(\d{6})\b/);
+                  const match = `${msg.subject || ''} ${preview} ${strippedBody}`.match(/\b(\d{6})\b/);
                   if (match) {
                     foundCode = match[1];
                     break;
                   }
                 } else {
-                  if (!sender.includes('target') && !subject.includes('target')) continue;
-                  const match = `${msg.subject || ''} ${preview}`.match(/\b(\d{6})\b/);
+                  const hay = `${sender} ${subject} ${preview} ${strippedBody.slice(0, 400)}`.toLowerCase();
+                  if (!hay.includes('target')) continue;
+                  const match = `${msg.subject || ''} ${preview} ${strippedBody}`.match(/\b(\d{6})\b/);
                   if (match) {
                     foundCode = match[1];
                     break;
                   }
                 }
               }
+              emitTestLog({
+                source: 'otp-bridge',
+                event: foundCode || foundLink ? 'otp.hit' : 'otp.poll',
+                taskId: task.id,
+                slotIndex,
+                retailer: retailerParam || 'outlook',
+                email: task.email,
+                durationMs: Date.now() - pollStartedAt,
+                data: {
+                  kind,
+                  foundCode: Boolean(foundCode),
+                  foundLink: Boolean(foundLink),
+                  scannedMessages: Array.isArray(payload?.value) ? payload.value.length : 0
+                }
+              });
               res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ code: foundCode, link: foundLink }));
-            } catch {
+            } catch (otpErr) {
+              emitTestLog({
+                source: 'otp-bridge',
+                event: 'otp.error',
+                taskId: task.id,
+                slotIndex,
+                retailer: task.retailer || 'outlook',
+                email: task.email,
+                data: { message: otpErr?.message || 'OTP poll failed' }
+              });
               res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ code: null, link: null }));
             }
           });
@@ -1432,13 +1574,17 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
             try { otpServer.close(); otpServer.closeIdleConnections?.(); } catch { /* ignore */ }
             otpServer = null;
           }
-          throw new OutlookError(smsErr?.message || 'Configure an SMS provider in Settings → SMS Providers before running Premium Bandai tasks.');
+          throw new OutlookError(smsErr?.message || `Configure an SMS provider in Settings → SMS Providers before running ${retailerLabel || 'this retailer'} tasks.`);
         }
       }
 
       const closeOtpServer = () => {
         if (otpServer) {
-          try { otpServer.close(); otpServer.closeIdleConnections?.(); } catch { /* ignore */ }
+          try {
+            otpServer.close();
+            otpServer.closeIdleConnections?.();
+            otpServer.closeAllConnections?.();
+          } catch { /* ignore */ }
           otpServer = null;
         }
         if (smsBridge) {
@@ -1466,10 +1612,28 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         if (silentMs > silenceLimitMs) {
           watchdogState.stoppedReason =
             `Signup stopped responding for ${Math.round(silentMs / 60000)} minutes. The browser was closed so the task can retry.`;
+          emitTestLog({
+            source: 'outlook-backend',
+            event: 'watchdog.abort',
+            taskId: task.id,
+            slotIndex,
+            retailer: task.retailer || (isIcloudHmeTask ? 'icloud-hme' : 'outlook'),
+            email: task.email,
+            data: { kind: 'silence', silentMs, message: watchdogState.stoppedReason }
+          });
           try { controller.abort(); } catch { /* ignore */ }
         } else if (totalMs > totalLimitMs) {
           watchdogState.stoppedReason =
             `Signup exceeded ${Math.round(totalLimitMs / 60000)} minutes. The browser was closed so the task can retry.`;
+          emitTestLog({
+            source: 'outlook-backend',
+            event: 'watchdog.abort',
+            taskId: task.id,
+            slotIndex,
+            retailer: task.retailer || (isIcloudHmeTask ? 'icloud-hme' : 'outlook'),
+            email: task.email,
+            data: { kind: 'total_limit', totalMs, message: watchdogState.stoppedReason }
+          });
           try { controller.abort(); } catch { /* ignore */ }
         }
       }, 30_000);
@@ -1479,11 +1643,125 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       // contradictory terminal event ('failed: Task was stopped by user.'), which made the
       // queue log the task as an unclassified failure and could schedule a phantom retry.
       const progressState = { terminalReported: false };
-      activeSignupTasks.set(task.id, { controller, status: 'Starting browser...', accountCreated: false, closeOtpServer, reportTaskCompletion, progressState });
+      let activeProxyId;
+      let launchProxy = typeof task.proxy === 'string' && task.proxy.trim() ? task.proxy.trim() : undefined;
+      const usedProxyIds = activeProxyIds();
+      const usedProxyLines = activeProxyLines();
+      if (launchProxy || task.proxyGroupId) {
+        let pSettings = null;
+        try {
+          // NOTE: startSignupTask is already inside serialize() — never call serialize() re-entrantly here!
+          pSettings = await readProxies();
+        } catch {
+          pSettings = proxySettingsCache;
+        }
+        const entries = Array.isArray(pSettings?.entries) ? pSettings.entries : [];
+        const scopedEntries = task.proxyGroupId
+          ? entries.filter(entry => entry.groupId === task.proxyGroupId)
+          : entries;
+        if (launchProxy) {
+          const matched = findMatchingGroupProxy(scopedEntries, launchProxy) || findMatchingGroupProxy(entries, launchProxy);
+          activeProxyId = matched?.id;
+          const lineKey = normalizeProxyLineKey(launchProxy);
+          const collides = (activeProxyId && usedProxyIds.has(activeProxyId)) || (lineKey && usedProxyLines.has(lineKey));
+          if (collides) {
+            const candidatePool = task.proxyGroupId ? scopedEntries : [];
+            const alternate = candidatePool.find(entry => {
+              if (usedProxyIds.has(entry.id)) return false;
+              const formatted = formatProxyEntryLine(entry);
+              return formatted && !usedProxyLines.has(normalizeProxyLineKey(formatted));
+            });
+            if (alternate) {
+              const previousProxy = launchProxy;
+              launchProxy = formatProxyEntryLine(alternate);
+              activeProxyId = alternate.id;
+              emitTestLog({
+                source: 'outlook-backend',
+                event: 'proxy.collision_rotated',
+                taskId: task.id,
+                slotIndex,
+                retailer: task.retailer || (isIcloudHmeTask ? 'icloud-hme' : 'outlook'),
+                email: task.email,
+                data: {
+                  requestedProxy: redactProxyLine(previousProxy),
+                  proxy: redactProxyLine(launchProxy),
+                  proxyGroupId: task.proxyGroupId
+                }
+              });
+            } else {
+              emitTestLog({
+                source: 'outlook-backend',
+                event: 'proxy.collision_blocked',
+                taskId: task.id,
+                slotIndex,
+                retailer: task.retailer || (isIcloudHmeTask ? 'icloud-hme' : 'outlook'),
+                email: task.email,
+                data: {
+                  requestedProxy: redactProxyLine(launchProxy),
+                  proxyGroupId: task.proxyGroupId || null
+                }
+              });
+              closeOtpServer();
+              clearInterval(watchdog);
+              throw new OutlookError('That proxy is currently in use by another running browser slot. Assign a different proxy or a group with at least 2 proxies.');
+            }
+          }
+        } else if (task.proxyGroupId && scopedEntries.length) {
+          const available = scopedEntries.find(entry => {
+            if (usedProxyIds.has(entry.id)) return false;
+            const formatted = formatProxyEntryLine(entry);
+            return formatted && !usedProxyLines.has(normalizeProxyLineKey(formatted));
+          });
+          if (available) {
+            launchProxy = formatProxyEntryLine(available);
+            activeProxyId = available.id;
+          } else if (activeSignupTasks.size > 0) {
+            closeOtpServer();
+            clearInterval(watchdog);
+            throw new OutlookError('All proxies in the selected proxy group are currently in use by another running browser slot.');
+          }
+        }
+      }
+
+      const launchTask = { ...task, slotIndex, ...(launchProxy !== undefined ? { proxy: launchProxy } : {}) };
+      let resolveExit;
+      const exitPromise = new Promise(resolve => { resolveExit = resolve; });
+      const activeEntry = {
+        controller,
+        slotIndex,
+        status: 'Starting browser...',
+        accountCreated: false,
+        closeOtpServer,
+        clearWatchdog: () => clearInterval(watchdog),
+        reportTaskCompletion,
+        progressState,
+        proxyId: activeProxyId,
+        proxyLine: launchProxy,
+        exitPromise
+      };
+      activeSignupTasks.set(task.id, activeEntry);
+      emitTestLog({
+        source: 'outlook-backend',
+        event: 'slot.allocated',
+        taskId: task.id,
+        slotIndex,
+        retailer: task.retailer || (isIcloudHmeTask ? 'icloud-hme' : 'outlook'),
+        email: task.email,
+        data: {
+          activeCount: activeSignupTasks.size,
+          proxy: redactProxyLine(launchProxy || ''),
+          proxyGroupId: task.proxyGroupId || null,
+          hasImap: Boolean(imap),
+          hasOtpEndpoint: Boolean(otpEndpoint),
+          hasSmsEndpoint: Boolean(smsEndpoint),
+          headless: task.headless
+        }
+      });
 
       if (onSignupProgress) {
         onSignupProgress({
           taskId: task.id,
+          slotIndex,
           stage: 'starting',
           message: isIcloudHmeTask
             ? `Starting Apple Hide My Email for ${task.email}`
@@ -1496,9 +1774,12 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         });
       }
 
-      const runner = isIcloudHmeTask ? runIcloudHmeTask : isPokemonCenterTask ? runPokemonCenterSignupTask : isPbandaiTask ? runPbandaiSignupTask : isRiotTask ? runRiotSignupTask : isToppsTask ? runToppsSignupTask : isTargetTask ? runTargetSignupTask : isWalmartTask ? runWalmartSignupTask : runSignupTask;
+      const runner = typeof signupTaskRunner === 'function'
+        ? signupTaskRunner
+        : isIcloudHmeTask ? runIcloudHmeTask : isPokemonCenterTask ? runPokemonCenterSignupTask : isPbandaiTask ? runPbandaiSignupTask : isRiotTask ? runRiotSignupTask : isToppsTask ? runToppsSignupTask : isTargetTask ? runTargetSignupTask : isWalmartTask ? runWalmartSignupTask : runSignupTask;
       void runner({
-        task,
+        task: launchTask,
+        slotIndex,
         imap,
         otpEndpoint,
         smsEndpoint,
@@ -1527,6 +1808,7 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
           if (onSignupProgress) {
             onSignupProgress({
               taskId: task.id,
+              slotIndex,
               stage: status.stage,
               message: status.message,
               timestamp: status.timestamp || new Date().toISOString(),
@@ -1540,11 +1822,13 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         closeOtpServer();
         clearInterval(watchdog);
         activeSignupTasks.delete(task.id);
+        resolveExit();
         reportTaskCompletion();
         if (onSignupProgress && !progressState.terminalReported) {
           progressState.terminalReported = true;
           onSignupProgress({
             taskId: task.id,
+            slotIndex,
             stage: isIcloudHmeTask ? 'stopped' : 'completed',
             message: isIcloudHmeTask
               ? 'Apple Hide My Email session stopped.'
@@ -1561,17 +1845,22 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         const current = activeSignupTasks.get(task.id);
         const alreadyCreated = Boolean(current?.accountCreated);
         activeSignupTasks.delete(task.id);
+        resolveExit();
         // A watchdog stop is not a user stop: report it as a retryable timeout so the queue
         // tries again instead of parking the task as terminally stopped.
         const watchedStop = watchdogState.stoppedReason;
         const failureMessage = watchedStop || err.message || 'Signup failed';
         const failureCode = watchedStop ? 'timeout' : err?.code;
+        // Which session shape the failed attempt presented ('strict' by default). The queue needs
+        // it to decide whether the next attempt would still look like the same device.
+        const failureIsolation = watchedStop ? undefined : err?.isolation;
         if (onSignupProgress && !progressState.terminalReported) {
           if (alreadyCreated) {
             reportTaskCompletion();
             progressState.terminalReported = true;
             onSignupProgress({
               taskId: task.id,
+              slotIndex,
               stage: 'completed',
               message: 'Account was created before browser closed. Marked as completed.',
               status: 'completed',
@@ -1581,50 +1870,101 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
             progressState.terminalReported = true;
             onSignupProgress({
               taskId: task.id,
+              slotIndex,
               stage: 'failed',
               message: failureMessage,
               status: 'failed',
               timestamp: new Date().toISOString(),
-              ...(failureCode ? { code: failureCode } : {})
+              ...(failureCode ? { code: failureCode } : {}),
+              ...(failureIsolation ? { isolation: failureIsolation } : {})
             });
           }
         }
       });
 
-      return { started: true, taskId: task.id };
+      return { started: true, taskId: task.id, slotIndex, ...(launchProxy ? { proxy: launchProxy } : {}) };
     }),
-    stopSignupTask: input => serialize(async () => {
+    stopSignupTask: async input => {
       const taskId = input?.taskId;
       const active = activeSignupTasks.get(taskId);
       if (active) {
+        const stopStartedAt = Date.now();
         const alreadyCreated = Boolean(active.accountCreated);
+        const slotIndex = active.slotIndex;
+        emitTestLog({
+          source: 'outlook-backend',
+          event: 'slot.stop_requested',
+          taskId,
+          slotIndex,
+          data: { alreadyCreated, remainingActive: activeSignupTasks.size }
+        });
         // Mark the terminal event as reported before aborting so the runner's then()/catch()
         // handlers do not emit a second, contradictory terminal status for this stop.
         if (active.progressState) active.progressState.terminalReported = true;
+        active.clearWatchdog?.();
         active.closeOtpServer?.();
         active.controller.abort();
+        // Await child exit / process-tree kill (bounded at 5s) before releasing the slot,
+        // proxy lock, or persistent profile cookies.
+        if (active.exitPromise) {
+          let waitTimer;
+          await Promise.race([
+            active.exitPromise,
+            new Promise(resolve => {
+              waitTimer = setTimeout(resolve, 5000);
+              if (typeof waitTimer.unref === 'function') waitTimer.unref();
+            })
+          ]);
+          clearTimeout(waitTimer);
+        }
         activeSignupTasks.delete(taskId);
+        emitTestLog({
+          source: 'outlook-backend',
+          event: 'slot.stop_completed',
+          taskId,
+          slotIndex,
+          durationMs: Date.now() - stopStartedAt,
+          data: { alreadyCreated, remainingActive: activeSignupTasks.size }
+        });
         if (alreadyCreated) active.reportTaskCompletion?.();
         if (onSignupProgress) {
           onSignupProgress(alreadyCreated
-            ? { taskId, stage: 'completed', message: 'Stopped after account creation succeeded. Marked as completed.', status: 'completed', timestamp: new Date().toISOString() }
-            : { taskId, stage: 'stopped', message: 'Task was stopped by user.', status: 'stopped', timestamp: new Date().toISOString() });
+            ? { taskId, slotIndex, stage: 'completed', message: 'Stopped after account creation succeeded. Marked as completed.', status: 'completed', timestamp: new Date().toISOString() }
+            : { taskId, slotIndex, stage: 'stopped', message: 'Task was stopped by user.', status: 'stopped', timestamp: new Date().toISOString() });
         }
         return { stopped: true };
       }
       return { stopped: false };
-    }),
+    },
     signupTaskStatus: input => {
       const taskId = input?.taskId;
       const active = activeSignupTasks.get(taskId);
-      return { running: !!active, status: active?.status };
+      if (!active) return { running: false };
+      return { running: true, status: active.status, slotIndex: active.slotIndex };
     },
     activeSignupTaskCount: () => activeSignupTasks.size,
-    stopAllSignupTasks: () => {
+    stopAllSignupTasks: async () => {
+      const pendingExits = [];
       for (const [taskId, active] of activeSignupTasks.entries()) {
+        if (active.progressState) active.progressState.terminalReported = true;
+        try { active.clearWatchdog?.(); } catch { /* ignore */ }
         try { active.closeOtpServer?.(); } catch { /* ignore */ }
         try { active.controller.abort(); } catch { /* ignore */ }
+        if (active.exitPromise) {
+          pendingExits.push(active.exitPromise.catch(() => {}));
+        }
         activeSignupTasks.delete(taskId);
+      }
+      if (pendingExits.length) {
+        let timer;
+        await Promise.race([
+          Promise.all(pendingExits),
+          new Promise(resolve => {
+            timer = setTimeout(resolve, 5000);
+            if (typeof timer.unref === 'function') timer.unref();
+          })
+        ]);
+        clearTimeout(timer);
       }
     },
     showSignupBrowser: async input => {
@@ -1656,16 +1996,156 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       }
       return clearIcloudProfileCookies(dirname(storePath), accountId);
     },
-    getGroupProxyLines: groupId => serialize(async () => {
+    getGroupProxyLines: input => serialize(async () => {
+      const groupId = typeof input === 'string' ? input : input?.groupId;
+      const excludeActive = typeof input === 'object' && input !== null && input.excludeActive === true;
       const settings = await readProxies();
-      const entries = groupId ? settings.entries.filter(e => e.groupId === groupId) : settings.entries;
-      return entries.map(entry => {
-        const cleanServer = entry.server ? entry.server.replace(/^[a-z0-9]+:\/\//i, '') : '';
-        if (entry.username && entry.password) {
-          return `${cleanServer}:${entry.username}:${entry.password}`;
+      const usedIds = excludeActive ? activeProxyIds() : null;
+      const usedLines = excludeActive ? activeProxyLines() : null;
+      const entries = (groupId ? settings.entries.filter(e => e.groupId === groupId) : settings.entries)
+        .filter(e => !usedIds || !usedIds.has(e.id));
+      return entries
+        .map(formatProxyEntryLine)
+        .filter(line => Boolean(line) && (!usedLines || !usedLines.has(normalizeProxyLineKey(line))));
+    }),
+    loadCreatorSecrets: () => serialize(async () => readCreatorSecretsStore()),
+    saveCreatorSecrets: input => serialize(async () => {
+      const store = await readCreatorSecretsStore();
+      const next = input?.replaceAll && typeof input.replaceAll === 'object' ? {} : { ...store.entries };
+      const source = input?.replaceAll && typeof input.replaceAll === 'object' ? input.replaceAll : input?.upsert;
+      if (source && typeof source === 'object') {
+        for (const [key, val] of Object.entries(source)) {
+          if (typeof key !== 'string' || !key.trim() || key.length > 200) continue;
+          const clean = sanitizeCreatorSecretRecord(val);
+          if (clean) next[key] = clean;
+          else delete next[key];
         }
-        return cleanServer;
-      });
+      }
+      if (Array.isArray(input?.removeIds)) {
+        for (const key of input.removeIds) {
+          if (typeof key === 'string') delete next[key];
+        }
+      }
+      const keys = Object.keys(next);
+      if (keys.length > 10_000) {
+        throw new OutlookError('Creator secret storage reached its safety limit.');
+      }
+      await writeEncrypted(creatorSecretsPath, { version: 1, entries: next });
+      return { count: keys.length };
+    }),
+    copyProxies: input => serialize(async () => {
+      const settings = await readProxies();
+      let entries;
+      if (Array.isArray(input?.ids) && input.ids.length) {
+        const ids = new Set(proxyIds(input.ids, settings));
+        entries = settings.entries.filter(entry => ids.has(entry.id));
+      } else if (typeof input?.groupId === 'string' && input.groupId) {
+        entries = settings.entries.filter(entry => entry.groupId === input.groupId);
+      } else {
+        entries = settings.entries;
+      }
+      if (!entries.length) throw new OutlookError('There are no saved proxies to copy.');
+      const text = entries.map(formatProxyEntryLine).filter(Boolean).join('\n');
+      if (copyToClipboard) copyToClipboard(text);
+      return { count: entries.length };
+    }),
+    exportProxies: input => serialize(async () => {
+      if (!saveProxyExport) throw new OutlookError('Proxy export is available in the desktop app.');
+      const settings = await readProxies();
+      let entries;
+      if (Array.isArray(input?.ids) && input.ids.length) {
+        const ids = new Set(proxyIds(input.ids, settings));
+        entries = settings.entries.filter(entry => ids.has(entry.id));
+      } else if (typeof input?.groupId === 'string' && input.groupId) {
+        entries = settings.entries.filter(entry => entry.groupId === input.groupId);
+      } else {
+        entries = settings.entries;
+      }
+      if (!entries.length) throw new OutlookError('There are no saved proxies to export.');
+      const text = entries.map(formatProxyEntryLine).filter(Boolean).join('\n') + '\n';
+      const saved = await saveProxyExport(text);
+      return { cancelled: !saved, count: saved ? entries.length : 0 };
+    }),
+    getProxyForEdit: input => serialize(async () => {
+      const settings = await readProxies();
+      const entry = settings.entries.find(item => item.id === input?.id);
+      if (!entry) throw new OutlookError('This saved proxy is no longer available.');
+      return { id: entry.id, line: formatProxyEntryLine(entry), groupId: entry.groupId };
+    }),
+    updateProxy: input => serialize(async () => {
+      const settings = await readProxies();
+      const id = input?.id;
+      const existing = settings.entries.find(item => item.id === id);
+      if (!existing) throw new OutlookError('This saved proxy is no longer available.');
+      protectProxies([id]);
+      const line = String(input?.line ?? '').trim();
+      const parsed = parseProxy(line);
+      if (!parsed) throw new OutlookError('Invalid proxy format or unsupported authentication.');
+      const targetGroupId = typeof input?.groupId === 'string' && input.groupId ? input.groupId : existing.groupId;
+      if (!settings.groups.some(group => group.id === targetGroupId)) {
+        throw new OutlookError('Choose a saved proxy group.');
+      }
+      const others = settings.entries.filter(item => item.id !== id);
+      if (others.some(item => isSameProxyEntry(item, parsed, targetGroupId))) {
+        throw new OutlookError('An identical proxy is already saved in that group.');
+      }
+      const assigned = Object.entries(settings.assignments || {}).filter(([, proxyId]) => proxyId === id);
+      checkProxyChange(assigned.map(([accId]) => accId));
+      const connections = { ...settings.connections };
+      if (targetGroupId !== existing.groupId) {
+        for (const [accId] of assigned) connections[accId] = { mode: 'group', groupId: targetGroupId };
+      }
+      const entries = settings.entries.map(item => item.id === id ? { ...item, ...parsed, groupId: targetGroupId } : item);
+      await saveProxies({ ...settings, entries, connections });
+      for (const [accId] of assigned) discardSession(accId);
+      for (const [accId, retained] of retainedSessions) if (retained.proxyId === id) discardSession(accId);
+      return proxyView();
+    }),
+    bulkUpdateProxies: input => serialize(async () => {
+      const settings = await readProxies();
+      const ids = proxyIds(input?.ids, settings);
+      protectProxies(ids);
+      const idSet = new Set(ids);
+      const assigned = Object.entries(settings.assignments || {}).filter(([, proxyId]) => idSet.has(proxyId));
+      checkProxyChange(assigned.map(([accId]) => accId));
+      const nextScheme = typeof input?.scheme === 'string' && input.scheme ? input.scheme.toLowerCase() : '';
+      if (nextScheme && !['http:', 'https:', 'socks5:'].includes(nextScheme)) {
+        throw new OutlookError('Choose a valid protocol (HTTP, HTTPS, or SOCKS5).');
+      }
+      const clearAuth = input?.clearAuth === true;
+      const updateAuth = !clearAuth && (typeof input?.username === 'string' || typeof input?.password === 'string') &&
+        ((input?.username ?? '').length > 0 || (input?.password ?? '').length > 0);
+      const nextUser = updateAuth ? String(input?.username ?? '') : '';
+      const nextPass = updateAuth ? String(input?.password ?? '') : '';
+      if (updateAuth && (!nextUser || !nextPass || /[\u0000-\u001f\u007f]/.test(nextUser + nextPass))) {
+        throw new OutlookError('Enter both username and password (without control characters).');
+      }
+      let updated = 0;
+      let skipped = 0;
+      const nextEntries = [...settings.entries];
+      for (let i = 0; i < nextEntries.length; i++) {
+        const entry = nextEntries[i];
+        if (!idSet.has(entry.id)) continue;
+        const server = nextScheme ? entry.server.replace(/^[a-z0-9]+:\/\//i, `${nextScheme}//`) : entry.server;
+        const username = clearAuth ? '' : updateAuth ? nextUser : entry.username;
+        const password = clearAuth ? '' : updateAuth ? nextPass : entry.password;
+        if (server.startsWith('socks5://') && username) {
+          skipped++;
+          continue;
+        }
+        const candidate = { server, username, password };
+        const duplicate = nextEntries.some((other, idx) => idx !== i && isSameProxyEntry(other, candidate, entry.groupId));
+        if (duplicate) {
+          skipped++;
+          continue;
+        }
+        nextEntries[i] = { ...entry, ...candidate };
+        updated++;
+      }
+      await saveProxies({ ...settings, entries: nextEntries });
+      for (const [accId] of assigned) discardSession(accId);
+      for (const [accId, retained] of retainedSessions) if (idSet.has(retained.proxyId)) discardSession(accId);
+      return { ...await proxyView(), updated, skipped };
     }),
     createProxyGroup: name => serialize(async () => {
       const settings = await readProxies();
@@ -2244,6 +2724,81 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       catch { throw new OutlookError('Could not read this IMAP message. Refresh the inbox and try again.'); }
       if (text === null) throw new OutlookError('This message changed or was removed. Refresh the inbox.');
       return text;
+    },
+    async sendTestEmail(input) {
+      const id = input?.id;
+      const account = await serialize(async () => accountById(await readAccounts(), id));
+      if (!isOutlook(account)) {
+        throw new OutlookError('Test email sending is currently available for connected Outlook mailboxes only.');
+      }
+      if (!account.refreshToken || account.needsSignIn) {
+        throw new OutlookError('Connect this Outlook account before sending a test email.');
+      }
+      if (!isTestRecipient(account.backupEmail)) {
+        throw new OutlookError('Add a valid backup email address under Edit account before sending a test email.');
+      }
+      if (!account.deleteAuthorization?.refreshToken || !account.deleteAuthorization.testSendApproved || account.deleteAuthorization.needsSignIn) {
+        throw new OutlookError('Finish Outlook setup first to enable Microsoft send permission for this mailbox.');
+      }
+      const recipient = account.backupEmail;
+      const attemptId = randomUUID();
+      const outcome = await withGraph(account.id, token => sendTestMail(fetch, token, recipient, testMailTimeoutMs), 'send');
+      return await serialize(async () => {
+        const accounts = await readAccounts();
+        const current = accounts.find(item => item.id === account.id);
+        if (!current) return null;
+        current.testEmail = { attemptId, recipient, ...outcome };
+        await saveAccounts(accounts);
+        return testEmailView(current);
+      });
+    },
+    async setMessagesRead(input) {
+      const id = input?.id;
+      const isRead = input?.isRead;
+      const messageIds = Array.isArray(input?.messageIds)
+        ? [...new Set(input.messageIds.filter(mid => typeof mid === 'string' && mid.length > 0 && mid.length <= 512))].slice(0, 100)
+        : [];
+      if (typeof isRead !== 'boolean' || !messageIds.length) {
+        throw new OutlookError('Choose at least one message and a read state.');
+      }
+      const account = await serialize(async () => accountById(await readAccounts(), id));
+      if (!isOutlook(account)) {
+        try {
+          return await setImapMessagesRead(account, messageIds, isRead, ImapClient);
+        } catch {
+          return { synced: false, updated: [], failed: messageIds, reason: 'imap-error' };
+        }
+      }
+      if (!account.refreshToken || account.needsSignIn) {
+        return { synced: false, updated: [], failed: messageIds, reason: 'disconnected' };
+      }
+      if (!account.deleteAuthorization?.refreshToken || account.deleteAuthorization.needsSignIn) {
+        return { synced: false, updated: [], failed: [], reason: 'local-only' };
+      }
+      const updated = [];
+      const failed = [];
+      try {
+        await withGraph(account.id, async token => {
+          for (const mid of messageIds) {
+            try {
+              const response = await fetch(`${GRAPH}/me/messages/${encodeURIComponent(mid)}`, {
+                method: 'PATCH',
+                headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...immutableIds },
+                redirect: 'error',
+                signal: AbortSignal.timeout(15_000),
+                body: JSON.stringify({ isRead })
+              });
+              if (response.ok) updated.push(mid);
+              else failed.push(mid);
+            } catch {
+              failed.push(mid);
+            }
+          }
+        }, true);
+        return { synced: true, updated, failed };
+      } catch {
+        return { synced: false, updated, failed: messageIds.filter(mid => !updated.includes(mid)), reason: 'graph-error' };
+      }
     },
     disconnect: id => serialize(async () => {
       if (movingAccounts.has(id)) throw new OutlookError('Finish the message move before removing this account.');

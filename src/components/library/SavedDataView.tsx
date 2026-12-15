@@ -14,12 +14,13 @@ import {
   Download,
   FolderOpen, LayoutGrid, List, Ellipsis, Search, Bookmark, CreditCard, ArrowLeft, Eye, EyeOff
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { AddressJigOptions, SavedAddress, SavedList } from '../../types';
 import { AddressJigSettings } from '../profiles/AddressJigSettings';
 import { addressCsvTemplate, cleanSavedAddress, emailFileText, emailLists, listAccounts, parseAddressCsv, savedAddressesCsv, uniqueAccounts, validateEmailList } from '../../utils/savedLibrary';
 import { formatAccount, parseAccounts } from '../../utils/quickGeneration';
-import { downloadFile } from '../../utils/profileExport';
+import { saveExportFile } from '../../utils/profileExport';
 import { CsvImportDialog } from '../common/CsvImportDialog';
 import { EmailListDialog } from './EmailListDialog';
 import { useContextMenu } from '../common/ContextMenu';
@@ -43,7 +44,20 @@ export const SavedDataView: React.FC = () => {
     deleteSavedList,
     openAddressJigWizard,
     showToast
-  } = useProfileStore();
+  } = useProfileStore(useShallow(s => ({
+    savedAddresses: s.savedAddresses,
+    cards: s.cards,
+    savedLists: s.savedLists,
+    addSavedAddress: s.addSavedAddress,
+    addSavedAddresses: s.addSavedAddresses,
+    updateSavedAddress: s.updateSavedAddress,
+    deleteSavedAddress: s.deleteSavedAddress,
+    addSavedList: s.addSavedList,
+    updateSavedList: s.updateSavedList,
+    deleteSavedList: s.deleteSavedList,
+    openAddressJigWizard: s.openAddressJigWizard,
+    showToast: s.showToast
+  })));
 
   const [activeTab, setActiveTab] = useState<'addresses' | 'lists'>('addresses');
   const [addressView,setAddressView]=useState<'cards'|'list'>('cards');
@@ -249,7 +263,7 @@ export const SavedDataView: React.FC = () => {
                 <Upload className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                 <span>Import</span>
               </button>
-              <button type="button" disabled={!savedAddresses.length} onClick={() => downloadFile(savedAddressesCsv(savedAddresses), 'HabibiCart_Saved_Addresses.csv', 'text/csv')} className={secondaryButton}>
+              <button type="button" disabled={!savedAddresses.length} onClick={() => { void saveExportFile(savedAddressesCsv(savedAddresses), 'HabibiCart_Saved_Addresses.csv', 'text/csv', 'Export saved addresses').then(res => { if (!res.canceled) showToast(`Exported ${savedAddresses.length} saved addresses.`); }).catch(err => showToast(err instanceof Error ? err.message : 'Export failed.')); }} className={secondaryButton}>
                 <Download className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                 <span>Export</span>
               </button>
@@ -390,7 +404,7 @@ export const SavedDataView: React.FC = () => {
           <button type="button" className="hc-icon" aria-label="Edit group" title="Edit group" onClick={()=>setRenameList({id:viewedList.id,name:viewedList.name})}><Edit2 size={15}/></button>
           <button type="button" className="hc-button" onClick={()=>copyToClipboard(listAccounts(viewedList).map(account=>account.email).join('\n'),`Copied ${viewedList.items.length} email addresses.`)}><Copy size={14}/>Copy emails</button>
           <button type="button" className="hc-button" onClick={()=>copyToClipboard(listAccounts(viewedList).map(formatAccount).join('\n'),`Copied ${viewedList.items.length} email and password lines.`)}><Copy size={14}/>Copy credentials</button>
-          <button type="button" className="hc-button" onClick={()=>downloadFile(listAccounts(viewedList).map(formatAccount).join('\r\n')+'\r\n',`${viewedList.name.replace(/[^\w -]+/g,'').trim()||'emails'}.txt`,'text/plain')}><Download size={14}/>Export all</button>
+          <button type="button" className="hc-button" onClick={()=>{const fname=`${viewedList.name.replace(/[^\w -]+/g,'').trim()||'emails'}.txt`; void saveExportFile(listAccounts(viewedList).map(formatAccount).join('\r\n')+'\r\n',fname,'text/plain','Export saved emails').then(res=>{if(!res.canceled)showToast(`Exported ${viewedList.items.length} saved emails to ${res.filename||fname}.`);}).catch(err=>showToast(err instanceof Error?err.message:'Export failed.'));}}><Download size={14}/>Export all</button>
           <button type="button" className="hc-button" onClick={()=>setOpenListId(viewedList.id)}><Upload size={14}/>Import &amp; manage</button>
           <button type="button" className="hc-primary" onClick={()=>setNewGroupEmail({listId:viewedList.id,email:'',password:'',error:''})}><Plus size={14}/>Add email</button>
         </header>

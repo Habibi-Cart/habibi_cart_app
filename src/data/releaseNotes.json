@@ -1,19 +1,23 @@
 {
-  "version": "2.9.54",
-  "label": "v2.9.54 (Beta)",
-  "intro": "This update splits the Dashboard's Delivery Tracker slot to introduce a built-in Raffle Tracker with incremental email scanning, and adds Delivered Today visibility right on the Dashboard.",
+  "version": "2.9.60",
+  "label": "v2.9.60 (Beta)",
+  "intro": "This release upgrades the New Profile wizard, smart address/name jigging, native Save-As exports, Order & Dashboard accuracy with automatic Pokémon TCG product photos, and 2-slot concurrent Creator queues.",
   "highlights": [
     [
-      "Dashboard Raffle Tracker (Past 24h + Full Viewer)",
-      "Split the Dashboard's bottom-right tracker into Delivery Tracker and Raffle Tracker. Scans all connected inboxes for wins, selections (including Target \"You were selected in the drawing!\"), and purchase invitations (including Amazon & Pokémon Center \"You're Invited:\") while filtering out entry confirmations, losses, and promo spam."
+      "New Profile Wizard, Smart Jigging & Save-As Export",
+      "Cleaner Random, Jig from Emails, and Jig by Saved Addresses workflows; out-of-the-box residential house variations with strict apartment unit preservation; Smart Name Variation combining nicknames and same-initial names across full A–Z pools; group-scoped card assignment ordering; and native Save As file exports."
     ],
     [
-      "Incremental Raffle Scanning",
-      "Saves per-inbox scan checkpoints and IMAP UID watermarks so follow-up scans only check new emails since your last scan instead of re-scanning the entire 30-day history."
+      "Orders, Dashboard & Pokémon TCG Product Photos",
+      "Automatic Email + Discord duplicate reconciliation on load, quoted mobile-forwarded Costco order parsing, accent-insensitive Pokémon/Pokemon item merging on Orders and Dashboard, US Pokémon Center USD totals, Discord Qty & multi-item support, and automatic Pokémon TCG sealed-product photo lookup."
     ],
     [
-      "Delivered Today on Dashboard",
-      "Packages delivered today now stay visible in the Dashboard Delivery Tracker with a green Done badge and \"Delivered today\" label."
+      "Creator 2-Slot Concurrency, Queue Controls & Pacing",
+      "Independent 2-browser concurrency for Create Emails and Create Accounts, split Stop Queue vs. Stop Task controls, a 100-ingredient 4-archetype Outlook handle generator, human-like typewriter pacing, strict browser session isolation, and 10s → 15s → 15m block cooldowns."
+    ],
+    [
+      "Emails, Proxies, Raffle Tracker & Analyzer Polish",
+      "Shared up-to-90-day Orders & Raffle scan lookback with inbox status, bulk inbox Mark Read/Unread/Delete actions and domain filtering, proxy row menus with Copy/Export/bulk edit, monthly vs. all-time delivery counts, and small-sample Checkout Analyzer comparisons."
     ]
   ]
 }

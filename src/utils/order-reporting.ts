@@ -109,7 +109,8 @@ export function reportSummary(orders: OrderRecord[], range: ReportRange) {
   const all = uniqueOrders(orders), cohort = all.filter(o => matchesRange(cohortDate(o)));
   const placed = cohort.filter(isConfirmedCheckout);
   const canceled = all.filter(o => matchesRange(o.canceledAt));
-  const declines = all.filter(o => matchesRange(o.declinedAt || (checkout(o) === 'declined' ? cohortDate(o) : undefined)));
+  const canceledIds = new Set(canceled.map(o => o.id));
+  const declines = all.filter(o => !canceledIds.has(o.id) && o.status !== 'canceled' && matchesRange(o.declinedAt || (checkout(o) === 'declined' ? cohortDate(o) : undefined)));
   const refunds = all.filter(o => matchesRange(o.refundedAt) && o.refund && !o.issues.some(i => /multiple refund/i.test(i)));
   const activePlaced = placed.filter(o => !['canceled', 'declined'].includes(o.status));
   return { all, cohort, placed, canceled, declines, refunds,
@@ -190,16 +191,24 @@ const months = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', '
 export function deliveryDay(value: string | undefined, reference: string | undefined) {
   const text = value?.trim().replace(/^(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?),?\s+/i, '');
   if (!text) return;
-  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}.*)?$/);
+  // ISO timestamp with explicit time + timezone offset/Z -> convert accurately to local calendar day.
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    const ts = Date.parse(text.replace(' ', 'T'));
+    if (Number.isFinite(ts)) return localDay(new Date(ts));
+  }
+  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ]\d{2}:\d{2}.*)?$/);
   const numeric = text.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?$/);
   const named = text.match(/^(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?$/i);
   const month = iso ? Number(iso[2]) - 1 : numeric ? Number(numeric[1]) - 1 : months.indexOf(named?.[1].slice(0, 3).toLowerCase() ?? '');
   const day = Number(iso?.[3] ?? numeric?.[2] ?? named?.[2]);
   const year = iso?.[1] ?? numeric?.[3] ?? named?.[3];
-  const anchor = new Date(/^\d{4}-\d{2}-\d{2}$/.test(reference ?? '') ? reference + 'T12:00:00' : reference ?? '');
+  const refTrimmed = reference?.trim() ?? '';
+  const anchor = new Date(/^\d{4}-\d{2}-\d{2}$/.test(refTrimmed) ? refTrimmed + 'T12:00:00' : refTrimmed);
   if (month < 0 || month > 11 || !Number.isInteger(day) || (!year && !Number.isFinite(anchor.getTime()))) return;
-  // A yearless January estimate in a December notice belongs to the following year.
-  const fullYear = year ? Number(year) : anchor.getFullYear() + Number(anchor.getMonth() === 11 && month === 0);
+  // Handle year-boundary rollover cleanly for yearless dates (Nov/Dec -> Jan/Feb = +1 year; Jan -> Nov/Dec = -1 year).
+  const monthDiff = year ? 0 : month - anchor.getMonth();
+  const yearAdjust = monthDiff <= -6 ? 1 : monthDiff >= 7 ? -1 : 0;
+  const fullYear = year ? Number(year) : anchor.getFullYear() + yearAdjust;
   const date = new Date(fullYear, month, day, 12);
   if (date.getMonth() === month && date.getDate() === day) return localDay(date);
 }
@@ -234,9 +243,7 @@ export function upcomingDeliveries(orders: OrderRecord[], now = new Date()) {
     if (order.status === 'delivered') {
       let matchedParcel = false;
       for (const parcel of parcels) {
-        const pDay = deliveredLocalDay(parcel.deliveredAt) ||
-          (parcel.statusSource === 'carrier' ? deliveredLocalDay(parcel.lastChecked) : undefined) ||
-          orderDeliveredDay;
+        const pDay = deliveredLocalDay(parcel.deliveredAt) || orderDeliveredDay;
         if (pDay === today) {
           deliveredToday.push({ order, tracking: parcel.tracking, carrier: parcel.carrier, day: today, deliveredToday: true });
           matchedParcel = true;
@@ -256,7 +263,6 @@ export function upcomingDeliveries(orders: OrderRecord[], now = new Date()) {
       const reference = parcel.manual ? order.manualDetails?.updatedAt : latestShipping || order.updatedAt || cohortDate(order);
       if (parcel.status === 'delivered') {
         const pDay = deliveredLocalDay(parcel.deliveredAt) ||
-          (parcel.statusSource === 'carrier' ? deliveredLocalDay(parcel.lastChecked) : undefined) ||
           (parcel.statusSource === 'manual' ? manualDeliveredDay : undefined) ||
           orderDeliveredDay;
         if (pDay === today) {
@@ -278,17 +284,30 @@ export function upcomingDeliveries(orders: OrderRecord[], now = new Date()) {
   deliveredToday.sort((a, b) => (b.order.deliveryReportedAt ?? b.order.updatedAt ?? '').localeCompare(a.order.deliveryReportedAt ?? a.order.updatedAt ?? ''));
   return { rows, estimates, deliveredToday, missing, past };
 }
+export function comparableProductName(value: string) {
+  return value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/trading card game/g, 'tcg')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
 export function dashboardProducts(orders: OrderRecord[], range: ReportRange) {
   return dashboardProductsForActive(reportSummary(orders, range).activePlaced);
 }
 function dashboardProductsForActive(active: OrderRecord[]) {
-  const groups = new Map<string, { key: string; name: string; retailer: string; sku?: string; photo?: string; quantity: number; unknownLines: number; partialOrders: Set<string>; orderIds: Set<string> }>();
+  type ProductGroup = { key: string; retailerKey: string; comparableName: string; name: string; retailer: string; sku?: string; photo?: string; quantity: number; unknownLines: number; partialOrders: Set<string>; orderIds: Set<string> };
+  const normalize = (value: string) => value.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+  const groups = new Map<string, ProductGroup>();
   for (const order of active) for (const product of order.products) {
-    const normalize = (value: string) => value.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
     const name = product.name.trim();
     if (!name) continue;
-    const key = JSON.stringify([normalize(order.retailer), product.sku ? `sku:${normalize(product.sku)}` : `name:${normalize(name)}`]);
-    const row = groups.get(key) ?? { key, name, retailer: order.retailer, sku: product.sku, photo: product.photo, quantity: 0, unknownLines: 0, partialOrders: new Set<string>(), orderIds: new Set<string>() };
+    const retailerKey = normalize(order.retailer);
+    const comparableName = comparableProductName(name) || normalize(name);
+    const key = JSON.stringify([retailerKey, product.sku ? `sku:${normalize(product.sku)}` : `name:${comparableName}`]);
+    const row = groups.get(key) ?? { key, retailerKey, comparableName, name, retailer: order.retailer, sku: product.sku, photo: product.photo, quantity: 0, unknownLines: 0, partialOrders: new Set<string>(), orderIds: new Set<string>() };
+    if (/[^\x00-\x7f]/.test(name) && !/[^\x00-\x7f]/.test(row.name)) row.name = name;
     row.photo ||= product.photo;
     const ambiguous = order.issues.some(i => /different product quantities|conflicting purchased product quantities|ambiguous.*product/i.test(i));
     if (!ambiguous && Number.isSafeInteger(product.quantity) && product.quantity! > 0) row.quantity += product.quantity!;
@@ -296,8 +315,22 @@ function dashboardProductsForActive(active: OrderRecord[]) {
     if (order.partial) row.partialOrders.add(order.id);
     row.orderIds.add(order.id); groups.set(key, row);
   }
+  const skuRows = [...groups.values()].filter(row => !!row.sku);
+  for (const [key, row] of [...groups.entries()]) {
+    if (row.sku) continue;
+    const matches = skuRows.filter(candidate => candidate.retailerKey === row.retailerKey && candidate.comparableName === row.comparableName);
+    if (matches.length !== 1) continue;
+    const target = matches[0];
+    if (/[^\x00-\x7f]/.test(row.name) && !/[^\x00-\x7f]/.test(target.name)) target.name = row.name;
+    target.photo ||= row.photo;
+    target.quantity += row.quantity;
+    target.unknownLines += row.unknownLines;
+    for (const id of row.partialOrders) target.partialOrders.add(id);
+    for (const id of row.orderIds) target.orderIds.add(id);
+    groups.delete(key);
+  }
   return { activeOrders: active.length, missingProducts: active.filter(o => !o.products.some(p => p.name.trim())).length,
-    rows: [...groups.values()].map(r => ({ ...r, partialOrders: r.partialOrders.size, orderIds: [...r.orderIds] }))
+    rows: [...groups.values()].map(({ retailerKey: _rk, comparableName: _cn, ...r }) => ({ ...r, partialOrders: r.partialOrders.size, orderIds: [...r.orderIds] }))
       .sort((a, b) => b.quantity - a.quantity || b.orderIds.length - a.orderIds.length || a.retailer.localeCompare(b.retailer) || a.name.localeCompare(b.name)) };
 }
 export function financeGroup(o: OrderRecord, dimension: FinanceDimension): { key: string; label: string } {

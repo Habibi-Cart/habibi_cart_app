@@ -4,11 +4,12 @@ import type { Profile, Template } from '../../types';
 import { completionReasons } from '../../utils/profileWorkflow';
 import { PROFILE_SEARCH_FIELDS, profileMatchesSearch, type ProfileSearchField } from '../../utils/profileSearch';
 import { isIncompleteProfile, profileNeedsAddressReview } from '../../utils/profileReadiness';
-import { reviewExport, verifyExport } from '../../utils/transferReview';
+import { exportWarningsPrompt, reviewExport, verifyExport } from '../../utils/transferReview';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { parseCsvFile, DEFAULT_TEMPLATE } from '../../utils/csvHandler';
 import { exportProfilesWithCards, importProfileRows, referenceOnlyCards, referenceOnlyWarning } from '../../utils/cardCsv';
-import { downloadFile, exportProfiles as serializeProfiles, exportExtension, exportMimeType } from '../../utils/profileExport';
+import { exportProfiles as serializeProfiles, exportExtension, exportMimeType, saveExportFile } from '../../utils/profileExport';
 import { IMPORT_FIELDS, describeImportMapping, importCoverage, parseProfileFile, resolveImportMapping, templateFromImport, type ImportMapping, type ParsedProfileFile } from '../../utils/profileImport';
 import { PRESET_COLORS } from '../groups/groupActions';
 import { BotBadge, BotPicker, OTHER_BOT } from './BotPicker';
@@ -57,7 +58,17 @@ export const ImportExportView: React.FC = () => {
 interface PendingImport { profiles: Profile[]; file: ParsedProfileFile; fileName: string; mapping: ImportMapping }
 
 function ImportFlow() {
-  const { groups, templates, filterGroupId, bulkAddProfiles, addGroup, addTemplate, showToast, setActiveTab, setFilterGroupId } = useProfileStore();
+  const { groups, templates, filterGroupId, bulkAddProfiles, addGroup, addTemplate, showToast, setActiveTab, setFilterGroupId } = useProfileStore(useShallow(s => ({
+    groups: s.groups,
+    templates: s.templates,
+    filterGroupId: s.filterGroupId,
+    bulkAddProfiles: s.bulkAddProfiles,
+    addGroup: s.addGroup,
+    addTemplate: s.addTemplate,
+    showToast: s.showToast,
+    setActiveTab: s.setActiveTab,
+    setFilterGroupId: s.setFilterGroupId
+  })));
   const [botId, setBotId] = useState('');
   const [groupId, setGroupId] = useState(groups.some(g => g.id === filterGroupId) ? filterGroupId : groups[0]?.id || '');
   const [newGroupName, setNewGroupName] = useState('');
@@ -289,7 +300,17 @@ function ImportFlow() {
 }
 
 function ExportFlow() {
-  const { profiles, groups, cards, templates, activeTemplateId, setActiveTemplateId, filterGroupId, selectedProfileIds, showToast } = useProfileStore();
+  const { profiles, groups, cards, templates, activeTemplateId, setActiveTemplateId, filterGroupId, selectedProfileIds, showToast } = useProfileStore(useShallow(s => ({
+    profiles: s.profiles,
+    groups: s.groups,
+    cards: s.cards,
+    templates: s.templates,
+    activeTemplateId: s.activeTemplateId,
+    setActiveTemplateId: s.setActiveTemplateId,
+    filterGroupId: s.filterGroupId,
+    selectedProfileIds: s.selectedProfileIds,
+    showToast: s.showToast
+  })));
   const [botId, setBotId] = useState(templates.some(t => t.id === activeTemplateId) ? activeTemplateId : DEFAULT_TEMPLATE.id);
   const [scopeGroup, setScopeGroup] = useState(groups.some(g => g.id === filterGroupId) ? filterGroupId : 'all');
   const [choose, setChoose] = useState(false);
@@ -317,6 +338,7 @@ function ExportFlow() {
     // Cards saved only by their last 4 digits export as ****1234, after asking.
     const references = referenceOnlyCards(review.profiles, template, cards);
     if (references.length && !window.confirm(referenceOnlyWarning(references))) return;
+    if (review.warnings.length && !window.confirm(exportWarningsPrompt(review.warnings))) return;
     setBusy(true); setError('');
     try {
       const output = await exportProfilesWithCards(review.profiles, template, cards, undefined, groups, { allowCardReferences: true, readVault: () => useProfileStore.getState().cards });
@@ -327,8 +349,10 @@ function ExportFlow() {
         showToast(`Copied ${review.profiles.length} profiles in ${template.name} format.`);
       } else {
         const scopeName = scopeGroup === 'all' ? 'All' : groupName(scopeGroup).replace(/\s+/g, '_');
-        downloadFile(output, `HabibiCart_${template.name.replace(/\s+/g, '')}_${scopeName}_${Date.now()}.${exportExtension(template)}`, exportMimeType(template));
-        showToast(`Exported ${review.profiles.length} profiles for ${template.name}.`);
+        const defaultFilename = `HabibiCart_${template.name.replace(/\s+/g, '')}_${scopeName}_${Date.now()}.${exportExtension(template)}`;
+        const saved = await saveExportFile(output, defaultFilename, exportMimeType(template), `Export ${review.profiles.length} profiles (${template.name})`);
+        if (saved.canceled) return;
+        showToast(`Exported ${review.profiles.length} profile${review.profiles.length === 1 ? '' : 's'} for ${template.name} to ${saved.filename || defaultFilename}.`);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Export failed. Try again.');
@@ -382,7 +406,17 @@ function ExportFlow() {
         <p className="text-xs text-slate-600 dark:text-slate-300">
           <strong className="text-slate-900 dark:text-slate-100">{review.profiles.length}</strong> profile{review.profiles.length === 1 ? '' : 's'} ready for <strong className="text-slate-900 dark:text-slate-100">{template.name}</strong> ({(template.format || 'csv').toUpperCase()})
           {excluded.length > 0 && <span className="text-amber-600 dark:text-amber-400"> · {excluded.length} left out</span>}
+          {review.warnings.length > 0 && <span className="text-amber-600 dark:text-amber-400"> · {review.warnings.length} expired card{review.warnings.length === 1 ? '' : 's'}</span>}
         </p>
+        {review.warnings.length > 0 && (
+          <details className="mt-2 text-[11px] text-amber-700 dark:text-amber-400">
+            <summary className="cursor-pointer font-medium">Review {review.warnings.length} expired card warning{review.warnings.length === 1 ? '' : 's'}</summary>
+            <ul className="mt-1 space-y-0.5 pl-4">
+              {review.warnings.slice(0, 8).map(({ profile, reasons }) => <li key={profile.id}><strong>{profile.profileName}</strong>: {reasons.join('; ')} <button type="button" className="ml-2 font-semibold text-violet-700 underline dark:text-violet-300" onClick={() => useProfileStore.getState().openEditProfile(profile.id)}>Review profile</button></li>)}
+              {review.warnings.length > 8 && <li>…and {review.warnings.length - 8} more with expired cards.</li>}
+            </ul>
+          </details>
+        )}
         {excluded.length > 0 && (
           <details className="mt-2 text-[11px] text-amber-700 dark:text-amber-400">
             <summary className="cursor-pointer">Why were {excluded.length === 1 ? 'it' : 'they'} left out?</summary>

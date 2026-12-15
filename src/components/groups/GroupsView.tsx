@@ -9,6 +9,7 @@ import {
   ArrowRight,
   Search
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { useContextMenu } from '../common/ContextMenu';
 import { deleteGroupWithConfirm, exportGroupProfiles, groupMenuItems, newGroupMenuItems, openGroup } from './groupActions';
@@ -21,10 +22,19 @@ export const GroupsView: React.FC = () => {
     profiles,
     setFilterGroupId,
     setActiveTab,
-    openGroupEditor
-  } = useProfileStore();
+    openGroupEditor,
+    searchQuery: globalSearch
+  } = useProfileStore(useShallow(s => ({
+    groups: s.groups,
+    setDupesGroupId: s.setDupesGroupId,
+    setIncompleteView: s.setIncompleteView,
+    profiles: s.profiles,
+    setFilterGroupId: s.setFilterGroupId,
+    setActiveTab: s.setActiveTab,
+    openGroupEditor: s.openGroupEditor,
+    searchQuery: s.searchQuery
+  })));
   const contextMenu = useContextMenu();
-  const globalSearch = useProfileStore(state => state.searchQuery);
 
   const [searchQuery, setSearchQuery] = useState('');
   const openAdd = () => openGroupEditor(null);
@@ -47,7 +57,7 @@ export const GroupsView: React.FC = () => {
           <div className="flex items-center gap-2">
             <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">Groups</h1>
             <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-400 border border-indigo-200/60 dark:border-indigo-800/60">
-              {groups.length} Groups
+              {groups.length} {groups.length === 1 ? 'Group' : 'Groups'}
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -78,7 +88,7 @@ export const GroupsView: React.FC = () => {
           />
         </div>
         <div className="text-xs text-slate-400 dark:text-slate-500 pr-2">
-          {groups.length} total groups
+          {groups.length} total {groups.length === 1 ? 'group' : 'groups'}
         </div>
       </div>
 
@@ -88,7 +98,8 @@ export const GroupsView: React.FC = () => {
           const groupProfiles = profiles.filter(p => p.groupId === group.id);
           const readyCount = groupProfiles.filter(p => p.status !== 'incomplete').length;
           const incompleteCount = groupProfiles.length - readyCount;
-          const percentReady = groupProfiles.length > 0 ? Math.round((readyCount / groupProfiles.length) * 100) : 100;
+          const isEmpty = groupProfiles.length === 0;
+          const percentReady = isEmpty ? 0 : Math.round((readyCount / groupProfiles.length) * 100);
 
           return (
             <div
@@ -142,8 +153,8 @@ export const GroupsView: React.FC = () => {
                 {/* Progress bar of readiness */}
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
-                    <span>{readyCount} of {groupProfiles.length} profiles ready</span>
-                    <span className="font-semibold">{percentReady}%</span>
+                    <span>{isEmpty ? 'No profiles yet' : `${readyCount} of ${groupProfiles.length} ${groupProfiles.length === 1 ? 'profile' : 'profiles'} ready`}</span>
+                    <span className="font-semibold">{isEmpty ? '—' : `${percentReady}%`}</span>
                   </div>
                   <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                     <div
@@ -163,7 +174,11 @@ export const GroupsView: React.FC = () => {
                 >
                   Find Duplicates
                 </button>
-                {incompleteCount > 0 ? (
+                {isEmpty ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-slate-400 dark:text-slate-500 font-medium px-2 py-0.5">
+                    Empty group
+                  </span>
+                ) : incompleteCount > 0 ? (
                   <button
                     type="button"
                     onClick={() => {

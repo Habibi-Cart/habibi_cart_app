@@ -167,3 +167,22 @@ test('Stop scan cancels the delivery stage of a combined scan without late write
     assert.equal(h.data().orders[0].trackingUpdates, undefined);
   } finally { h.api.closeOrders(); }
 });
+
+test('explicit single-parcel manual refresh bypasses the 30-minute bulk cooldown after a brief debounce', async () => {
+  const h = fixture();
+  try {
+    const orderId = (await h.api.ordersList()).orders[0].id;
+    await h.api.ordersRefreshTracking();
+    assert.equal(h.calls(), 1);
+    // Bulk refresh immediately is still skipped by the 30m cooldown:
+    await h.api.ordersRefreshTracking();
+    assert.equal(h.calls(), 1);
+    // Single-parcel refresh within 5s debounce is skipped:
+    await h.api.ordersRefreshTracking({ id: orderId, tracking: number });
+    assert.equal(h.calls(), 1);
+    // After 6s, explicit single-parcel manual refresh runs without waiting 30 minutes:
+    h.advance(6000);
+    await h.api.ordersRefreshTracking({ id: orderId, tracking: number });
+    assert.equal(h.calls(), 2);
+  } finally { h.api.closeOrders(); }
+});

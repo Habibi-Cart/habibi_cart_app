@@ -80,14 +80,15 @@ test('mixed imports retain only provider-appropriate credentials', () => {
 test('proxy imports validate settings, normalize endpoints and keep credentials private', () => {
   const { entries, issues, added } = importProxies([
     'proxy.example.test:8080:user:p:a:ss',
-    'http://user:other@proxy.example.test:8080',
+    'http://user:p%3Aa%3Ass@proxy.example.test:8080',
     'socks5://u:p@proxy.example.test:1080',
-    'https://second.example.test:443'
+    'https://second.example.test:443',
+    'http://user:different-session@proxy.example.test:8080'
   ].join('\n'), []);
-  assert.equal(added, 2);
+  assert.equal(added, 3);
   assert.deepEqual(issues.map(issue => issue.line), [2, 3]);
   const settings = { entries, defaultId: entries[0].id };
-  assert.doesNotMatch(JSON.stringify(publicProxySettings(settings)), /user|p:a:ss/);
+  assert.doesNotMatch(JSON.stringify(publicProxySettings(settings)), /user|p:a:ss|different-session/);
   assert.deepEqual(browserProxy(entries[0]), {
     server: 'http://proxy.example.test:8080', username: 'user', password: 'p:a:ss', bypass: 'localhost,127.0.0.1,[::1]'
   });
@@ -868,4 +869,49 @@ test('reviewed bulk removal is atomic, local, and protects the active sign-in an
   assert.deepEqual(fixture.testRequests, { authorizations: [], posts: [], tokenScopes: [] });
   assert.equal(service.cancelConnect({ attemptId: 'current' }), true);
   await running;
+});
+
+test('IMAP reader decodes non-UTF-8 charsets and falls back from text/plain HTML stubs to text/html', async () => {
+  const { readImap, setImapMessagesRead, decodePartBuffer } = require('../desktop/email-imap.cjs');
+  // Windows-1252: Pok\xe9mon \x92 smart apostrophe
+  const win1252Buf = Buffer.from([0x50, 0x6f, 0x6b, 0xe9, 0x6d, 0x6f, 0x6e, 0x20, 0x92, 0x73]);
+  assert.equal(decodePartBuffer(win1252Buf, 'iso-8859-1'), 'Pokémon ’s');
+
+  const flagOps = [];
+  class StubImap {
+    constructor() { this.mailbox = { uidValidity: 99, readOnly: false }; }
+    on() {}
+    async connect() {}
+    close() {}
+    async mailboxOpen(_path, opts) { this.mailbox.readOnly = !!opts?.readOnly; return this.mailbox; }
+    async fetchOne() {
+      return {
+        bodyStructure: {
+          childNodes: [
+            { part: '1', type: 'text/plain', parameters: { charset: 'utf-8' } },
+            { part: '2', type: 'text/html', parameters: { charset: 'iso-8859-1' } }
+          ]
+        }
+      };
+    }
+    async download(_uid, part) {
+      if (part === '1') {
+        return { content: [Buffer.from('Please view this email in an HTML viewer.')] };
+      }
+      // HTML encoded in ISO-8859-1 with é (0xe9)
+      return { content: [Buffer.concat([Buffer.from('<p>Your '), Buffer.from([0x50, 0x6f, 0x6b, 0xe9, 0x6d, 0x6f, 0x6e]), Buffer.from(' order is confirmed!</p>')])] };
+    }
+    async messageFlagsAdd(range, flags) { flagOps.push(['add', range, flags]); }
+    async messageFlagsRemove(range, flags) { flagOps.push(['remove', range, flags]); }
+  }
+
+  const account = { email: 'user@example.test', password: 'pw', server: { host: 'imap.example.test', port: 993, security: 'tls' } };
+  const text = await readImap(account, '99:42', StubImap);
+  assert.match(text, /Your Pokémon order is confirmed!/);
+
+  const readRes = await setImapMessagesRead(account, ['99:42', '99:43', '100:5'], true, StubImap);
+  assert.equal(readRes.synced, true);
+  assert.deepEqual(readRes.updated, ['99:42', '99:43']);
+  assert.deepEqual(readRes.failed, ['100:5']);
+  assert.deepEqual(flagOps, [['add', '42,43', ['\\Seen']]]);
 });

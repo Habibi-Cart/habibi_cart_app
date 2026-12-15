@@ -5,13 +5,33 @@ const textFromHtml = compile({ wordwrap: false, selectors: [
   { selector: 'a', options: { ignoreHref: true } }, { selector: 'img', format: 'skip' }
 ] });
 const digest = value => createHash('sha256').update(value).digest('hex');
-const PARSER_VERSION = 10;
+const PARSER_VERSION = 11;
 const email = value => String(value ?? '').match(/[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)?.[0]?.toLowerCase();
 const { hosts: retailers } = require('./order-retailers.cjs');
 const { sourceProductLink, sourcePhotoProduct } = require('./product-photos.cjs');
+const NAMED_HTML_ENTITIES = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+  rsquo: '\u2019', lsquo: '\u2018', rdquo: '\u201d', ldquo: '\u201c',
+  ndash: '\u2013', mdash: '\u2014', hellip: '\u2026',
+  eacute: '\u00e9', Eacute: '\u00c9', egrave: '\u00e8', aacute: '\u00e1',
+  ntilde: '\u00f1', uuml: '\u00fc', trade: '\u2122', reg: '\u00ae', copy: '\u00a9'
+};
+function decodeHtmlEntities(value) {
+  return String(value ?? '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity) => {
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const code = Number.parseInt(entity.slice(2), 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+    }
+    if (entity.startsWith('#')) {
+      const code = Number.parseInt(entity.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+    }
+    return Object.hasOwn(NAMED_HTML_ENTITIES, entity) ? NAMED_HTML_ENTITIES[entity] : match;
+  });
+}
 function cleanBody(body, html = false) {
   const source = String(body ?? '').slice(0, 150_000);
-  return (html ? textFromHtml(source) : source)
+  return (html ? textFromHtml(source) : decodeHtmlEntities(source))
     .replace(/\r/g, '')
     .replace(/[\u00a0\u202f]/g, ' ')
     .replace(/[\u00ad\u034f\u200b-\u200d\ufeff]/g, '')
@@ -44,7 +64,16 @@ function receiptDate(value) {
   if (/(?:Z|[+-]\d{2}:?\d{2}|\b(?:GMT|UTC))\s*(?:\([^)]*\))?$/i.test(raw) && Number.isFinite(Date.parse(raw))) return new Date(raw).toISOString();
   return date;
 }
-function productKey(product) { return product.sku ? `sku:${product.sku.toLowerCase()}` : `name:${product.name.toLowerCase().trim()}`; }
+function comparableProductName(value) {
+  return String(value ?? '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/trading card game/g, 'tcg')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+function productKey(product) { return product.sku ? `sku:${product.sku.toLowerCase()}` : `name:${comparableProductName(product.name)}`; }
 function fulfillmentStatus(subject, text, known) {
   const title = subject.replace(/[’‘]/g, "'");
   const body = text.replace(/[\p{Cf}\u034f\u00ad]/gu, '').replace(/[ \t\u2000-\u200a]+/g, ' ');
@@ -70,18 +99,21 @@ function productEvidence(events, issues) {
       const base = productKey(p), occurrence = occurrences.get(base) ?? 0;
       occurrences.set(base, occurrence + 1);
       let key = `${base}:${occurrence}`;
-      const named = [...products].filter(([, existing]) => existing.name.toLowerCase() === p.name.toLowerCase());
-      if (!p.sku && named.length > 1 && (named.some(([, existing]) => existing.sku) || event.products.filter(item => item.name.toLowerCase() === p.name.toLowerCase()).length < named.length)) { issues.add('Ambiguous purchased product identity — check source items'); continue; }
+      const pComparable = comparableProductName(p.name);
+      const named = [...products].filter(([, existing]) => comparableProductName(existing.name) === pComparable);
+      if (!p.sku && named.length > 1 && (named.some(([, existing]) => existing.sku) || event.products.filter(item => comparableProductName(item.name) === pComparable).length < named.length)) { issues.add('Ambiguous purchased product identity — check source items'); continue; }
       if (!products.has(key) && occurrence === 0 && named.length === 1 && (!p.sku || !named[0][1].sku)) key = named[0][0];
       const previous = products.get(key);
       if (previous?.quantity !== undefined && p.quantity !== undefined && previous.quantity !== p.quantity) issues.add('Conflicting purchased product quantities');
-      products.set(key, previous ? { ...p, ...previous, sku: previous.sku ?? p.sku, quantity: previous.quantity ?? p.quantity,
+      const preferredName = previous ? (/[^\x00-\x7f]/.test(p.name) && !/[^\x00-\x7f]/.test(previous.name) ? p.name : previous.name) : p.name;
+      products.set(key, previous ? { ...p, ...previous, name: preferredName, sku: previous.sku ?? p.sku, quantity: previous.quantity ?? p.quantity,
         unitPrice: previous.unitPrice ?? p.unitPrice, lineTotal: previous.lineTotal ?? p.lineTotal } : { ...p });
     }
   }
   for (const event of events.filter(e => !baseline.includes(e))) for (const p of event.products) {
-    let matches = [...products].filter(([, existing]) => p.sku ? existing.sku?.toLowerCase() === p.sku.toLowerCase() : existing.name.toLowerCase() === p.name.toLowerCase());
-    if (!matches.length && p.sku) matches = [...products].filter(([, existing]) => !existing.sku && existing.name.toLowerCase() === p.name.toLowerCase());
+    const pComparable = comparableProductName(p.name);
+    let matches = [...products].filter(([, existing]) => p.sku ? existing.sku?.toLowerCase() === p.sku.toLowerCase() : comparableProductName(existing.name) === pComparable);
+    if (!matches.length && p.sku) matches = [...products].filter(([, existing]) => !existing.sku && comparableProductName(existing.name) === pComparable);
     if (!matches.length) {
       const key = productKey(p);
       products.set(key, { name: p.name, sku: p.sku });
@@ -114,10 +146,15 @@ function extractForwardedHeaders(text) {
   }
   return { from, to, date };
 }
+function stripQuotedForwardLines(text) {
+  return String(text ?? '').replace(/^[ \t]*(?:>+[ \t]?)+/gm, '');
+}
 function parseOrderMessage(message) {
   const rawText = cleanBody(message.body, message.html);
-  const text = rawText.replace(/<?https?:\/\/[^\s>]+>?/gi, '');
-  const subject = String(message.subject ?? '').slice(0, 500);
+  const quotedForward = /(?:^|\n)[ \t>]*(?:-{2,}[ \t]*(?:forwarded|original) message|begin forwarded message:?)|(?:^|\n)[ \t]*>+[ \t]*from:/i.test(rawText);
+  const unquotedRaw = quotedForward ? stripQuotedForwardLines(rawText) : rawText;
+  const text = unquotedRaw.replace(/<?https?:\/\/[^\s>]+>?/gi, '');
+  const subject = decodeHtmlEntities(String(message.subject ?? '')).slice(0, 500);
   const forwarded = /(?:^|\n)\s*(?:-{2,}\s*(?:forwarded|original) message|begin forwarded message|from:)/i.test(text);
   const forwardedHeaders = forwarded ? extractForwardedHeaders(text) : {};
   const forwardedFrom = forwardedHeaders.from;
@@ -157,7 +194,8 @@ function parseOrderMessage(message) {
   if (!known) issues.push('Retailer needs confirmation');
   if (!originalRecipient) issues.push('Original recipient is uncertain');
   if (forwarded && !forwardedRecipient) issues.push('Forwarded message has no recoverable original recipient');
-  const amount = money(text, 'order total|grand total|total', target || menards || costco ? 'USD' : undefined);
+  const pokemonUs = pokemon && !/\b(?:CA\$|CAD)\b/i.test(text) && !/\b[A-Z]\d[A-Z][ -]?\d[A-Z]\d\b/.test(text);
+  const amount = money(text, 'order total|grand total|total', target || menards || costco || pokemonUs ? 'USD' : undefined);
   if (amount && !amount.currency) issues.push('Currency is not explicit');
   if (kind === 'ordered' && !amount) issues.push('Order total was not found');
   const partial = /\b(?:part(?:ial(?:ly)?)? of your order|some (?:of your )?items|partially (?:shipped|cancelled|canceled|refunded)|remaining items)\b/i.test(signal) ||
@@ -328,6 +366,7 @@ function buildEmailOrder(events, previous = {}) {
     if (event.kind === 'refunded') continue;
     if (['canceled', 'declined'].includes(status) && ['shipped', 'delivered', 'ordered'].includes(event.kind)) issues.add('Conflicting order status updates');
     if (event.kind === 'ordered' && status !== 'ordered') continue;
+    if (event.kind === 'shipped' && status === 'delivered') continue;
     status = event.kind;
   }
   const refundEvents = unique.filter(e => e.refund);
@@ -360,6 +399,9 @@ function buildOrder(events, previous = {}) {
   const base = buildEmailOrder(mail.length ? mail : discord, previous);
   const latest = [...discord].sort((a, b) => (a.occurredAt ?? '').localeCompare(b.occurredAt ?? '') || a.id.localeCompare(b.id)).at(-1);
   const issues = new Set([...base.issues, ...discord.flatMap(e => e.issues)]);
+  if (mail.length && base.originalRecipient) {
+    issues.delete('Discord recipient is uncertain; link requires review');
+  }
   const lastDiscord = field => [...discord].sort((a, b) => (a.occurredAt ?? '').localeCompare(b.occurredAt ?? '')).reverse().find(e => e[field])?.[field];
   let conflict = false;
   const addConflict = text => { issues.add(text); conflict = true; };
@@ -371,15 +413,21 @@ function buildOrder(events, previous = {}) {
   const canceledFromDiscord = discordCancellation && ['ordered', 'pending_review'].includes(base.status);
   const holdResolvedByMail = latest.kind === 'pending_review' && mail.some(event =>
     !event.partial && !event.unconfirmed && ['ordered', 'shipped', 'delivered'].includes(event.kind));
+  const discordAtOrAfterMail = (() => {
+    const d = latest.occurredAt ?? '', m = lastMail?.occurredAt ?? '';
+    if (!d || !m) return d >= m;
+    if (d.length === 10 || m.length === 10) return d.slice(0, 10) > m.slice(0, 10);
+    return d >= m;
+  })();
   if (lastMail && !holdResolvedByMail && latest.kind !== base.status &&
-      ((latest.occurredAt ?? '') >= (lastMail.occurredAt ?? '') || canceledFromDiscord)) {
+      (discordAtOrAfterMail || canceledFromDiscord)) {
     addConflict('Discord and email report different order statuses');
   }
   for (const e of discord) {
     if (e.reportedTotal && base.amount && (e.reportedTotal.cents !== base.amount.cents || e.reportedTotal.currency !== base.amount.currency)) addConflict('Discord and email report different order totals');
     if (e.issues.includes('Discord email and profile email disagree')) conflict = true;
     for (const product of e.products) {
-      const match = base.products.find(p => p.name.toLowerCase() === product.name.toLowerCase());
+      const match = base.products.find(p => p.sku && product.sku ? p.sku.toLowerCase() === product.sku.toLowerCase() : comparableProductName(p.name) === comparableProductName(product.name));
       if (mail.length && match?.quantity && product.quantity && match.quantity !== product.quantity) addConflict('Discord and email report different product quantities');
     }
   }
@@ -396,4 +444,4 @@ function buildOrder(events, previous = {}) {
     updatedAt: [...events].map(e => e.occurredAt).filter(Boolean).sort().at(-1), events
   };
 }
-module.exports = { PARSER_VERSION, cleanBody, parseOrderMessage, buildOrder };
+module.exports = { PARSER_VERSION, decodeHtmlEntities, cleanBody, comparableProductName, parseOrderMessage, buildOrder };

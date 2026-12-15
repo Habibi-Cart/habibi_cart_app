@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Check, Copy, Download, ShoppingBag } from 'lucide-react';
+import { AlertTriangle, Check, Clock, Copy, Download, Eye, FileText, Hourglass, Loader2, ShoppingBag, SkipForward, Square } from 'lucide-react';
 import { EmailDialog } from './EmailAccountEditor';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { emailLists, listAccounts, uniqueAccounts } from '../../utils/savedLibrary';
 import { formatAccount } from '../../utils/quickGeneration';
 import { formatProxyLine } from '../../utils/batchProfileGenerator';
 import { pickNextRotatedProxy } from '../../utils/creationTaskSort';
+import { formatCountdownDuration } from '../../utils/queueRateLimit';
+import type { SlotViewModel } from '../../utils/creationSlotScheduler';
 import type { RetailerId } from '../../utils/accountCreationStorage';
 import type { ProxySettings } from '../../types/desktop';
 
@@ -201,12 +204,14 @@ export function resolveTaskProxyGroupId(
 
 export async function loadProxyPoolForGroup(
   groupId: string | undefined,
-  currentProxies?: ProxySettings
+  currentProxies?: ProxySettings,
+  options?: { excludeActive?: boolean }
 ): Promise<string[]> {
   let pool: string[] = [];
   if (window.desktopApp?.outlook?.getGroupProxyLines) {
     try {
-      const res = await window.desktopApp.outlook.getGroupProxyLines(groupId);
+      const arg = options?.excludeActive ? { groupId, excludeActive: true } : groupId;
+      const res = await window.desktopApp.outlook.getGroupProxyLines(arg);
       if (res && !res.error && Array.isArray(res.value)) {
         pool = res.value.filter(Boolean);
       }
@@ -227,14 +232,16 @@ export async function resolveRotatedProxy(
   task: { proxy?: string; proxyGroupId?: string },
   tried: string[],
   currentProxies?: ProxySettings,
-  recentlyUsed: readonly string[] = []
+  recentlyUsed: readonly string[] = [],
+  excludeActiveProxies?: ReadonlySet<string>
 ): Promise<{
   nextProxy?: string;
   resolvedGroupId?: string;
   rotated: boolean;
 }> {
+  const excludeActive = Boolean(excludeActiveProxies && excludeActiveProxies.size > 0);
   let groupId = resolveTaskProxyGroupId(task, currentProxies);
-  let pool = groupId ? await loadProxyPoolForGroup(groupId, currentProxies) : [];
+  let pool = groupId ? await loadProxyPoolForGroup(groupId, currentProxies, { excludeActive }) : [];
 
   // If the stored groupId was deleted/empty or only contained 1 entry, try re-matching the proxy across all current groups
   if (pool.length <= 1 && task.proxy && currentProxies?.proxies?.length) {
@@ -244,7 +251,7 @@ export async function resolveRotatedProxy(
       return cleanTaskProxy === cleanServer || cleanTaskProxy.startsWith(`${cleanServer}:`);
     });
     if (matched?.groupId && matched.groupId !== groupId) {
-      const rematchedPool = await loadProxyPoolForGroup(matched.groupId, currentProxies);
+      const rematchedPool = await loadProxyPoolForGroup(matched.groupId, currentProxies, { excludeActive });
       if (rematchedPool.length > pool.length) {
         groupId = matched.groupId;
         pool = rematchedPool;
@@ -255,7 +262,11 @@ export async function resolveRotatedProxy(
   // If no specific group could be resolved at all (legacy custom proxy without groupId), fall back to all saved proxies.
   // Never assign a proxy to a task that was intentionally configured as Direct (no proxy).
   if (pool.length === 0 && !groupId && task.proxy) {
-    pool = await loadProxyPoolForGroup(undefined, currentProxies);
+    pool = await loadProxyPoolForGroup(undefined, currentProxies, { excludeActive });
+  }
+
+  if (excludeActiveProxies && excludeActiveProxies.size > 0) {
+    pool = pool.filter(line => !excludeActiveProxies.has(line.trim()));
   }
 
   if (pool.length === 0) {
@@ -360,7 +371,12 @@ export function SaveToSavedEmailsDialog({
   onClose: () => void;
   onSaved: (message: string) => void;
 }) {
-  const { savedLists, addSavedList, updateSavedList, showToast } = useProfileStore();
+  const { savedLists, addSavedList, updateSavedList, showToast } = useProfileStore(useShallow(s => ({
+    savedLists: s.savedLists,
+    addSavedList: s.addSavedList,
+    updateSavedList: s.updateSavedList,
+    showToast: s.showToast
+  })));
   const savedEmailGroups = emailLists(savedLists);
   const [mode, setMode] = useState<'existing' | 'new'>(savedEmailGroups.length > 0 ? 'existing' : 'new');
   const [targetListId, setTargetListId] = useState<string>(savedEmailGroups[0]?.id ?? '');
@@ -876,5 +892,211 @@ export function MoveTasksToGroupDialog({
         </div>
       </form>
     </EmailDialog>
+  );
+}
+
+export function CreationSlotStrip<TTask extends { id: string; email: string }>({
+  slots,
+  actionRequiredCount,
+  waitingCount,
+  staggerCountdown,
+  staggerSeconds,
+  nextQueuedEmail,
+  pauseCountdown,
+  pauseLabel,
+  pauseReason,
+  getTaskBadge,
+  onShowBrowser,
+  onStopTask,
+  onViewLogs,
+  onSkipStagger,
+  onResumePause
+}: {
+  slots: readonly SlotViewModel<TTask>[];
+  actionRequiredCount: number;
+  waitingCount: number;
+  staggerCountdown: number;
+  staggerSeconds: number;
+  nextQueuedEmail?: string;
+  pauseCountdown?: number;
+  pauseLabel?: string;
+  pauseReason?: string;
+  getTaskBadge?: (task: TTask) => string | undefined;
+  onShowBrowser: (taskId: string) => void;
+  onStopTask: (taskId: string) => void;
+  onViewLogs: (taskId: string) => void;
+  onSkipStagger: () => void;
+  onResumePause?: () => void;
+}) {
+  const occupiedCount = slots.filter(s => s.state !== 'idle').length;
+
+  return (
+    <div className="creation-slot-strip" role="status" aria-live="polite" aria-label="Active creation slots">
+      <div className="creation-slot-strip-header">
+        <div className="creation-slot-summary">
+          <span className="creation-summary-pill" data-tone={occupiedCount > 0 ? 'active' : 'neutral'}>
+            {occupiedCount > 0 && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
+            <span>{occupiedCount}/{slots.length} slots active</span>
+          </span>
+          {actionRequiredCount > 0 && (
+            <span className="creation-summary-pill" data-tone="warning">
+              <AlertTriangle size={12} aria-hidden="true" />
+              <span>
+                {actionRequiredCount} {actionRequiredCount === 1 ? 'needs' : 'need'} attention
+              </span>
+            </span>
+          )}
+          <span className="creation-summary-pill" data-tone={waitingCount > 0 ? 'neutral' : 'muted'}>
+            <Clock size={12} aria-hidden="true" />
+            <span>
+              {waitingCount > 0
+                ? `${waitingCount} waiting${staggerSeconds > 0 ? ` (${staggerSeconds}s stagger)` : ''}`
+                : 'Queue empty'}
+            </span>
+          </span>
+          {(pauseCountdown ?? 0) > 0 && (
+            <span className="creation-summary-pill" data-tone="warning" title={pauseReason || undefined}>
+              <Hourglass size={12} aria-hidden="true" />
+              <span>
+                {pauseLabel ? `${pauseLabel} paused` : 'Rate-limit pause'} ({formatCountdownDuration(pauseCountdown ?? 0)})
+              </span>
+            </span>
+          )}
+          {staggerCountdown > 0 && (
+            <span className="creation-summary-pill" data-tone="active" title={nextQueuedEmail || undefined}>
+              <Clock size={12} aria-hidden="true" />
+              <span className="truncate max-w-[220px]">
+                Next in {staggerCountdown}s{nextQueuedEmail ? `: ${nextQueuedEmail}` : ''}
+              </span>
+            </span>
+          )}
+        </div>
+        {((pauseCountdown ?? 0) > 0 && onResumePause) || staggerCountdown > 0 ? (
+          <div className="creation-slot-strip-controls">
+            {(pauseCountdown ?? 0) > 0 && onResumePause && (
+              <button
+                type="button"
+                className="email-control email-control-sm flex items-center gap-1"
+                onClick={onResumePause}
+              >
+                <SkipForward size={12} aria-hidden="true" />
+                <span>Resume now</span>
+              </button>
+            )}
+            {staggerCountdown > 0 && (
+              <button
+                type="button"
+                className="email-control email-control-sm flex items-center gap-1"
+                onClick={onSkipStagger}
+              >
+                <SkipForward size={12} aria-hidden="true" />
+                <span>Start Now</span>
+              </button>
+            )}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="creation-slot-grid">
+        {slots.map(slot => {
+          const badge = slot.task && getTaskBadge ? getTaskBadge(slot.task) : undefined;
+          const stateLabel =
+            slot.state === 'action_required'
+              ? 'Action required'
+              : slot.state === 'retrying'
+                ? `Retrying (${slot.retryingEntry?.attempt ?? 2})`
+                : slot.state === 'running'
+                  ? 'Running'
+                  : 'Idle';
+          const badgeTone =
+            slot.state === 'action_required'
+              ? 'warning'
+              : slot.state === 'running'
+                ? 'active'
+                : slot.state === 'retrying'
+                  ? 'warning'
+                  : 'neutral';
+
+          return (
+            <div
+              key={slot.slotIndex}
+              className="creation-slot-card"
+              data-state={slot.state}
+              data-slot-index={slot.slotIndex}
+            >
+              <div className="creation-slot-card-top">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="creation-slot-label">{slot.label}</span>
+                  {badge && <span className="creation-slot-retailer">{badge}</span>}
+                </div>
+                <span className="email-badge creation-slot-badge" data-tone={badgeTone}>
+                  {stateLabel}
+                </span>
+              </div>
+
+              {slot.task ? (
+                <>
+                  <div className="creation-slot-card-body">
+                    <div className="creation-slot-email" title={slot.task.email}>
+                      {slot.task.email}
+                    </div>
+                    <div className="creation-slot-message" title={slot.statusMessage || undefined}>
+                      {slot.state === 'action_required' ? (
+                        <button
+                          type="button"
+                          className="creation-slot-action-link"
+                          onClick={() => onShowBrowser(slot.task!.id)}
+                        >
+                          <AlertTriangle size={12} className="flex-none" aria-hidden="true" />
+                          <span className="truncate">{slot.statusMessage || 'Manual action required in browser'}</span>
+                        </button>
+                      ) : (
+                        <span className="truncate">{slot.statusMessage || (slot.state === 'retrying' ? 'Waiting to retry…' : 'Starting…')}</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="creation-slot-actions">
+                    {slot.activeEntry && (
+                      <button
+                        type="button"
+                        className={`email-control email-control-sm flex items-center gap-1 ${
+                          slot.state === 'action_required' ? 'email-primary' : ''
+                        }`}
+                        onClick={() => onShowBrowser(slot.task!.id)}
+                      >
+                        <Eye size={12} aria-hidden="true" />
+                        <span>Show Browser</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      title={`Stop only ${slot.label} (${slot.task.email})`}
+                      className="email-control email-control-sm text-red-600 dark:text-red-400 flex items-center gap-1"
+                      onClick={() => onStopTask(slot.task!.id)}
+                    >
+                      <Square size={11} aria-hidden="true" />
+                      <span>Stop Task</span>
+                    </button>
+                    <button
+                      type="button"
+                      title={`View logs for ${slot.task.email}`}
+                      aria-label={`View logs for ${slot.task.email}`}
+                      className="email-quiet email-icon-control creation-slot-logs-btn"
+                      onClick={() => onViewLogs(slot.task!.id)}
+                    >
+                      <FileText size={13} aria-hidden="true" />
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="creation-slot-idle">
+                  Ready — {waitingCount > 0 ? 'waiting for stagger or rate-limit timer' : 'no task assigned'}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 }

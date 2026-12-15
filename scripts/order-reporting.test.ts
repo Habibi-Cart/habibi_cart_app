@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createRequire } from 'node:module';
 import type { OrderRecord } from '../src/types/orders';
-import { checkout, cohortDate, dashboardProducts, dashboardProgress, financeRows, inRange, isActiveConfirmedCheckout, isConfirmedCheckout, orderCategory, parseSavedReportRange, presetRange, reportSummary, scanSummary, stickRateTrend, upcomingDeliveries, usableAmount, validRange } from '../src/utils/order-reporting';
+import { checkout, cohortDate, dashboardProducts, dashboardProgress, deliveryDay, financeRows, inRange, isActiveConfirmedCheckout, isConfirmedCheckout, orderCategory, parseSavedReportRange, presetRange, reportSummary, scanSummary, stickRateTrend, upcomingDeliveries, usableAmount, validRange } from '../src/utils/order-reporting';
 import type { OrderSource, OrderWorkspace } from '../src/types/orders';
-import { checkoutFailure, checkoutPools, compareCheckouts, randomCheckouts } from '../src/utils/checkout-analysis';
+import { checkoutFailure, checkoutPools, compareCheckouts, fisherExactP, randomCheckouts } from '../src/utils/checkout-analysis';
 import { approvedCardActivity, spendingCurrency, spendingReport } from '../src/utils/spending-report';
 import { profileSnapshot, withOrderCard } from '../src/utils/order-assignments';
 import { linkedOrderIds, orderEmailVisit, resolveOrderInbox } from '../src/utils/order-email';
@@ -320,8 +320,14 @@ test('Analyzer groups completed, canceled and declined outcomes once and draws f
   assert.deepEqual(chosen, [ids[7], ids[0], ids[1], ids[2], ids[3]]);
   assert.equal(new Set(chosen).size, 5);
   assert.deepEqual(pools.successful.map(order => order.id), ids);
-  assert.deepEqual(randomCheckouts(pools.failed), []);
-  assert.equal(compareCheckouts(pools.successful.slice(0, 5), pools.failed), undefined);
+  assert.deepEqual(pools.declined.map(order => order.id), ['decline']);
+  assert.deepEqual(pools.canceled.map(order => order.id), ['canceled']);
+  // Small samples (< 5) are allowed: randomCheckouts draws all available records, and compareCheckouts reports sampleSize.
+  assert.equal(randomCheckouts(pools.failed).length, 2);
+  const smallComparison = compareCheckouts(pools.successful.slice(0, 5), pools.failed);
+  assert.ok(smallComparison);
+  assert.deepEqual(smallComparison.sampleSize, { successful: 5, failed: 2, total: 7, cohortSize: 7 });
+  assert.equal(compareCheckouts([], pools.failed), undefined);
   assert.equal(compareCheckouts(Array(5).fill(active[0]), Array(5).fill(canceled)), undefined);
 });
 
@@ -378,8 +384,52 @@ test('Analyzer leaves incomplete fields unknown and keeps source reasons distinc
   assert.equal(result.findings.length, 0);
   assert.ok(result.traits.every(row => !row.successful.known && !row.failed.known));
   assert.deepEqual(result.reasons, [
-    { label: 'Payment declined', count: 2 }, { label: 'Reason unknown', count: 2 }, { label: 'Quantity limit', count: 1 },
+    { label: 'Payment declined', count: 2, kind: 'declined' }, { label: 'Reason unknown', count: 2, kind: 'canceled' }, { label: 'Quantity limit', count: 1, kind: 'canceled' },
   ]);
+});
+
+test('Analyzer computes Fisher exact confidence, directional advice, and cohort-scoped repeat flags', () => {
+  // Exact 2x2 Fisher test sanity checks:
+  assert.equal(fisherExactP(0, 0, 0, 0), 1);
+  assert.ok(fisherExactP(10, 0, 0, 10) < 0.001, '10/10 vs 0/10 is highly significant');
+  assert.ok(fisherExactP(1, 1, 0, 2) > 0.4, 'Small 2 vs 2 sample is not statistically significant');
+
+  // Cohort-scoped repetition: 100 Oak Rd appears once in sample but twice in cohortPool.
+  const addr1 = '100 Oak Rd, Austin, TX, 78701, US';
+  const addr2 = '200 Pine Ave, Austin, TX, 78701, US';
+  const s1 = order('s1', { assignment: { kind: 'profile', profileId: 'p1', shippingAddress: addr1, billingAddress: addr1, shippingAddressType: 'house' } });
+  const s2 = order('s2', { assignment: { kind: 'profile', profileId: 'p2', shippingAddress: addr2, billingAddress: addr2, shippingAddressType: 'house' } });
+  const extraSameAddr = order('s3', { assignment: { kind: 'profile', profileId: 'p3', shippingAddress: addr1, billingAddress: addr1, shippingAddressType: 'house' } });
+  const f1 = order('f1', { status: 'declined', checkoutOutcome: 'declined', assignment: { kind: 'profile', profileId: 'p4', shippingAddress: '300 Elm St, Austin, TX, 78701, US', billingAddress: '400 Cedar Ln, Austin, TX, 78701, US', shippingAddressType: 'apartment' } });
+  const result = compareCheckouts([s1, s2], [f1], [], { cohortPool: [s1, s2, extraSameAddr, f1] })!;
+  const repShip = result.traits.find(t => t.label === 'Repeated shipping address')!;
+  assert.equal(repShip.successful.count, 1, 's1 is marked repeated because s3 shares its address in the cohortPool');
+  assert.equal(repShip.failed.count, 0);
+  assert.deepEqual(result.sampleSize, { successful: 2, failed: 1, total: 3, cohortSize: 4 });
+  // Directional advice: Shipping and billing match is higher in successful (2/2 vs 0/1) -> should recommend keeping match rather than warning against it.
+  const matchTrait = result.traits.find(t => t.label === 'Shipping and billing match')!;
+  assert.equal(matchTrait.direction, 'higher_in_successful');
+  assert.match(matchTrait.review, /Successful checkouts had matching shipping\/billing more often/i);
+  assert.equal(matchTrait.confidence.level, 'low');
+});
+
+test('deliveryDay handles UTC timestamps and Nov->Feb / Jan->Nov year rollovers, and reportSummary never double-counts cancels as declines', () => {
+  // General +/-6 month year rollover for undated month-day estimates:
+  assert.equal(deliveryDay('Feb 5', '2026-11-28T12:00:00Z'), '2027-02-05');
+  assert.equal(deliveryDay('Nov 29', '2027-01-03T12:00:00Z'), '2026-11-29');
+  // ISO timestamp converts to local calendar day (verify matches local Date components):
+  const utcStamp = '2026-12-01T02:00:00Z';
+  const expectedLocal = new Date(utcStamp);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  assert.equal(
+    deliveryDay(utcStamp, '2026-11-28T12:00:00Z'),
+    `${expectedLocal.getFullYear()}-${pad(expectedLocal.getMonth() + 1)}-${pad(expectedLocal.getDate())}`,
+  );
+  // Canceled order with stale declinedAt/attempt must not be counted in both canceled and declines:
+  const mixed = order('canceled-after-decline', { status: 'canceled', checkoutOutcome: 'declined', attempt: true, canceledAt: day, declinedAt: day });
+  const summary = reportSummary([mixed], range);
+  assert.equal(summary.canceled.length, 1);
+  assert.equal(summary.declines.length, 0);
 });
 test('a later source update does not move a purchase into another checkout day', () => {
   const o = order('a', { updatedAt: '2026-12-01T12:00:00Z' }); assert.equal(cohortDate(o), day);
@@ -618,9 +668,18 @@ test('share recap uses actual unit prices, descending quantities and ceiling tot
   assert.equal(JSON.stringify(values), original);
   assert.equal(shareRoundedMoney({ currency: 'USD', cents: 142469 }), '$1,425');
   assert.equal(shareRoundedMoney({ currency: 'USD', cents: 10000 }), '$100');
-  assert.equal(shareRoundedMoney({ currency: 'EUR', cents: 1 }), '€1');
-  assert.equal(shareRoundedMoney({ currency: 'CAD', cents: 1234 }), 'CA$13');
+  assert.equal(shareRoundedMoney({ currency: 'EUR', cents: 1 }), '€0');
+  assert.equal(shareRoundedMoney({ currency: 'CAD', cents: 1234 }), 'CA$12');
+  assert.equal(shareRoundedMoney({ currency: 'CAD', cents: 1250 }), 'CA$13');
   assert.equal(shareDisplayName('  KING\u200bHABIBI\n  Test  '), 'KINGHABIBI Test');
+  // Broadened PII stripping: inline Order # / UPS / USPS tracking tokens are removed without mangling SKUs.
+  const stripped = dashboardShareData([
+    order('o-pii', {
+      products: [{ name: 'Collector Box Order #987654321 1Z999AA10123456784 9400115901047177598206', quantity: 1 }],
+    })
+  ], range, '');
+  assert.doesNotMatch(stripped.items[0].name, /987654321|1Z999AA10123456784|9400115901047177598206/);
+  assert.match(stripped.items[0].name, /^Collector Box /);
 });
 
 test('recap does not invent unit prices from order totals or mix conflicting currencies and prices', () => {
@@ -729,4 +788,24 @@ test('saved dashboard date range restores relative presets freshly and keeps val
   assert.deepEqual(restoredInvalid, presetRange('last30', dec5));
   const restoredCorrupt = parseSavedReportRange('not-json', 'last30', dec5);
   assert.deepEqual(restoredCorrupt, presetRange('last30', dec5));
+});
+
+test('dashboard products merge accented SKU rows with unaccented no-SKU Discord rows on the same retailer while keeping distinct SKUs separate', () => {
+  const records = [
+    order('pkc-1', {
+      retailer: 'Pokémon Center',
+      products: [{ name: 'Pokémon TCG: Mega Evolution-Flowing Fists Booster Bundle (6 Packs)', sku: '10-10740-108', quantity: 3, photo: 'data:image/png;base64,AAA' }]
+    }),
+    order('pkc-2', {
+      retailer: 'Pokémon Center',
+      products: [{ name: 'Pokemon TCG: Mega Evolution-Flowing Fists Booster Bundle (6 Packs)', quantity: 3 }]
+    }),
+  ];
+  const result = dashboardProducts(records, range);
+  assert.equal(result.rows.length, 1);
+  assert.equal(result.rows[0].name, 'Pokémon TCG: Mega Evolution-Flowing Fists Booster Bundle (6 Packs)');
+  assert.equal(result.rows[0].sku, '10-10740-108');
+  assert.equal(result.rows[0].quantity, 6);
+  assert.equal(result.rows[0].photo, 'data:image/png;base64,AAA');
+  assert.deepEqual(result.rows[0].orderIds, ['pkc-1', 'pkc-2']);
 });

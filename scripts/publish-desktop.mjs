@@ -78,8 +78,9 @@ if (dryRun) {
   const mac = windowsOnly ? null : await verifyMacRelease(path.join(root, 'release/mac'), version);
   const npm = process.env.npm_execpath;
   if (!npm) throw new Error('Run this through npm run desktop:publish.');
-  await runNode(npm, 'run', 'lint');
+  await runNode(npm, 'run', 'check:unused');
   await runNode(npm, 'test');
+  await runNode(npm, 'run', 'test:desktop');
   await runNode(npm, 'run', 'desktop:installer');
   const windows = await verifyRelease(output, version);
   // Every file was verified above; only the installers and the update manifest are published.

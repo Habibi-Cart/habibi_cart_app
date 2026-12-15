@@ -3,7 +3,7 @@ import { OrderModal as Modal } from './OrderModal';
 import { ArrowLeft, ScanSearch, UserRoundPlus, ShoppingBag, ChevronLeft, ChevronRight, Ellipsis, Eye, Pencil, Clipboard, FileText, Truck, RefreshCw, Mail, CreditCard, CalendarDays, List, CircleX, CircleCheck, Trash2 } from 'lucide-react';
 import { useProfileStore } from '../../store/useProfileStore';
 import { useContextMenu, type ContextMenuItem } from '../common/ContextMenu';
-import type { EmailResult } from '../../types/desktop';
+import type { EmailAccount, EmailResult } from '../../types/desktop';
 import type { OrderAssignment, OrderBulkAmountEdit, OrderBulkAssignment, OrderManualDetails, OrderMoney, OrderProgress, OrderRecord, OrderWorkspace } from '../../types/orders';
 import { planAssignments, profileSnapshot } from '../../utils/order-assignments';
 import { isActiveConfirmedCheckout, localDay, orderParcels, presetRange, reportRangeMatcher, scanSummary, type ReportRange } from '../../utils/order-reporting';
@@ -19,6 +19,7 @@ import { RetailerMark } from './RetailerMark';
 import { OrderDetailPanel, parcelStatusLabels } from './OrderDetailPanel';
 import { ProductPhotoEditor } from './ProductPhoto';
 import { OrderCardAssignment } from './OrderCardAssignment';
+import { ScanSettingsDialog } from './ScanSettingsDialog';
 import { orderEmailVisit } from '../../utils/order-email';
 import './orders.css';
 
@@ -124,6 +125,8 @@ export function OrdersView({ sharedRange, onRangeChange, includeAllDates, initia
   const [bulkPrice, setBulkPrice] = useState<OrderRecord[]>();
   const [deleteTargets, setDeleteTargets] = useState<OrderRecord[]>();
   const [photoEdit, setPhotoEdit] = useState<{ order: OrderRecord; index: number }>();
+  const [scanSettingsOpen, setScanSettingsOpen] = useState(false);
+  const [scanAccounts, setScanAccounts] = useState<EmailAccount[]>([]);
   const context = useContextMenu('orders-context-menu');
   const tableScroll = useRef<HTMLDivElement>(null);
   const [tableViewportWidth, setTableViewportWidth] = useState(0);
@@ -150,28 +153,60 @@ export function OrdersView({ sharedRange, onRangeChange, includeAllDates, initia
     return () => { observer.disconnect(); if (columnFrame.current !== undefined) cancelAnimationFrame(columnFrame.current); };
   }, [view, listStyle]);
   const refresh = useCallback(async () => {
-    if (!api) return;
+    if (!api) return false;
     const request = ++sequence.current;
     const [data, status] = await Promise.all([unwrap(api.ordersList()), unwrap(api.ordersStatus())]);
     if (alive.current && request === sequence.current) { setWorkspace(previous => reuseOrderData(previous, data)); setProgress(previous => reuseOrderData(previous, status)); }
+    return Boolean(status?.running || data?.tracking?.running || data?.raffleScan?.running);
   }, [api]);
   useEffect(() => {
+    let mounted = true;
     let polling = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = 15_000;
+    const schedule = () => {
+      if (!mounted) return;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!document.hidden) poll();
+        else schedule();
+      }, delay);
+    };
     const poll = () => {
       if (!api || polling) return;
       polling = true;
-      void refresh().catch(e => { if (alive.current) setError(e.message); }).finally(() => { polling = false; });
+      void refresh()
+        .then(active => { delay = active ? 5000 : 15_000; })
+        .catch(e => { if (alive.current) setError(e.message); })
+        .finally(() => { polling = false; schedule(); });
     };
+    const onVisibility = () => { if (!document.hidden) poll(); };
+    document.addEventListener('visibilitychange', onVisibility);
     poll();
-    const timer = setInterval(poll, 5000);
-    return () => clearInterval(timer);
-  }, [refresh]);
+    return () => {
+      mounted = false;
+      if (timer !== undefined) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [api, refresh]);
   async function action(operation: () => Promise<unknown>) {
     setBusy(true); setError('');
     try { await operation(); await refresh(); } catch (e) { setError(e instanceof Error ? e.message : 'Could not complete this action.'); }
     finally { setBusy(false); }
   }
-  function openScanSettings() { try { sessionStorage.setItem('habibi-settings-category','orders'); } catch {} useProfileStore.getState().setActiveTab('settings'); }
+  async function openScanSettings() {
+    if (!api) return;
+    setError('');
+    try {
+      const list = await unwrap(api.list());
+      if (alive.current) {
+        setScanAccounts(list);
+        setScanSettingsOpen(true);
+      }
+    } catch (e) {
+      if (alive.current) setError(e instanceof Error ? e.message : 'Could not load connected email accounts.');
+    }
+  }
   async function scanAll() {
     if (api) await unwrap(api.ordersScan({ withTracking: true }));
   }
@@ -446,7 +481,7 @@ export function OrdersView({ sharedRange, onRangeChange, includeAllDates, initia
     {view === 'orders' && reportScope && <div className="ord-report-scope"><p>From report: {reportScope.label} · {reportScope.ids.length} saved {reportScope.ids.length === 1 ? 'order' : 'orders'}</p><button className={button} onClick={() => { setReportScope(undefined); resetList(); }}>Show all orders</button></div>}
     {!!sourceConflicts.length && <details className="mb-3 rounded-lg border border-amber-300 p-3 text-xs" open><summary>{sourceConflicts.length} changed source notifications need review</summary><p className="my-2">Their original orders and assignments were kept. Other notifications continue scanning.</p>{sourceConflicts.map(c => <div key={c.sourceId} className="mb-2 border-t py-2"><p>{c.source.subject} · proposed order {c.proposedOrderNumber || 'unknown'} · {c.proposedRecipient || 'recipient unknown'}</p><details className="my-2"><summary>Changed notification evidence</summary><pre className="whitespace-pre-wrap break-words font-sans">{c.source.text}</pre></details><button className={button + ' mr-2'} onClick={() => { const target=orders.find(item=>item.id===c.orderId);if(target){resetOrderFilters();setReportScope({ids:[target.id],label:'Source review',includeAllDates:true});setAllShipmentDates(false);setReportRange(allDateRange);setFilter(orderRouteFilter(target));setView('orders');openOrder(target,'evidence');} }}>View original order</button><button className={button} disabled={busy} onClick={() => void action(() => unwrap(api!.ordersDismissSourceConflict({ sourceId: c.sourceId, revision: c.revision })))}>Keep original order and acknowledge</button></div>)}</details>}
     {!api && <p role="alert">Email scanning is available in the desktop app.</p>}
-    {error && !assign && !assignCard && !bulkAssign && !bulkPrice && !editDetails && !deleteTargets && <p role="alert" className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">{error}</p>}
+    {error && !assign && !assignCard && !bulkAssign && !bulkPrice && !editDetails && !deleteTargets && !scanSettingsOpen && <p role="alert" className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">{error}</p>}
     {progress && !progress.running && progress.errors.length > 0 && <details className="ord-scan-errors">
       <summary>Scan {progress.canceled ? 'stopped' : 'finished'} with {progress.errors.length} {progress.errors.length === 1 ? 'issue' : 'issues'}</summary>
       <ul>{progress.errors.map((e, i) => <li key={i}>{e.accountId?.startsWith('discord') ? `Discord ${workspace?.discord?.channels.find(c => `discord:${c.id}` === e.accountId)?.name ?? ''}` : workspace?.scanCoverage?.find(source => source.id === e.accountId)?.label ?? 'Inbox'}: {e.message}</li>)}</ul>
@@ -592,6 +627,14 @@ export function OrdersView({ sharedRange, onRangeChange, includeAllDates, initia
     {deleteTargets && <DeleteOrdersDialog targets={deleteTargets} busy={busy} error={error}
       onClose={() => { setDeleteTargets(undefined); setError(''); }} onDelete={() => deleteOrders(deleteTargets)}/>}
     {photoEdit && <ProductPhotoEditor order={photoEdit.order} index={photoEdit.index} onClose={() => setPhotoEdit(undefined)} onSaved={setWorkspace}/>}
+    {scanSettingsOpen && workspace && <ScanSettingsDialog accounts={scanAccounts} settings={workspace.settings} busy={busy} error={error}
+      onClose={() => { setScanSettingsOpen(false); setError(''); }}
+      onSave={settings => void action(async () => {
+        const next = await unwrap(api!.ordersConfigure(settings));
+        setWorkspace(next);
+        setScanSettingsOpen(false);
+        showToast('Saved scan settings.');
+      })}/>}
     {context.menu}
   </section>;
 }

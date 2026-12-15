@@ -2,11 +2,13 @@ import { FolderOpen, FolderPlus, Edit2, Trash2, Download, Zap, ScanSearch, Arrow
 import { useProfileStore } from '../../store/useProfileStore';
 import type { Group } from '../../types';
 import { exportProfilesWithCards, referenceOnlyCards, referenceOnlyWarning } from '../../utils/cardCsv';
-import { downloadFile, exportExtension, exportMimeType } from '../../utils/profileExport';
-import { reviewExport, verifyExport } from '../../utils/transferReview';
+import { exportExtension, exportMimeType, saveExportFile, summarizeExportIssues } from '../../utils/profileExport';
+import { exportWarningsPrompt, reviewExport, verifyExport } from '../../utils/transferReview';
 import { DEFAULT_TEMPLATE } from '../../utils/csvHandler';
 import type { ContextMenuItem } from '../common/ContextMenu';
 import { linkedCardIssues } from '../../utils/cardConsistency';
+import { recheckCardAssignment } from '../../utils/profileWorkflow';
+import { bindPaymentCard } from '../../utils/profileIdentity';
 
 export const PRESET_COLORS = [
   '#6366f1', '#8b5cf6', '#ec4899', '#f43f5e',
@@ -18,12 +20,30 @@ export async function exportGroupProfiles(groupId: string) {
   const state = useProfileStore.getState();
   const group = state.groups.find(g => g.id === groupId);
   if (!group) return;
-  const target = state.profiles.filter(p => p.groupId === groupId);
-  const cardProblems = target.flatMap(p => linkedCardIssues(p, state.cards).map(reason => `${p.profileName}: ${reason}`));
-  if (cardProblems.length) { state.showToast(`${cardProblems.join(' ')} No profiles exported. Review these profiles or explicitly select unaffected profiles.`); return; }
+  let target = state.profiles.filter(p => p.groupId === groupId);
+
+  const canPromptConfirm = typeof window !== 'undefined' && typeof window.confirm === 'function';
+  const refreshable = canPromptConfirm ? target.filter(p => linkedCardIssues(p, state.cards).length > 0 && !!p.cardId && state.cards.some(c => c.id === p.cardId)) : [];
+  if (refreshable.length) {
+    const ok = window.confirm(`${refreshable.length} profile${refreshable.length === 1 ? '' : 's'} in "${group.name}" link to a Card Vault card that was updated since they were saved.\n\nRefresh their card and billing details from Card Vault and export now?`);
+    if (ok) {
+      const updatedMap = new Map(refreshable.map(p => {
+        const vaultCard = state.cards.find(c => c.id === p.cardId)!;
+        return [p.id, recheckCardAssignment(p, bindPaymentCard(p, vaultCard, true), state.cards, target)];
+      }));
+      state.bulkUpdateProfiles([...updatedMap.keys()], p => updatedMap.get(p.id) ?? p);
+      target = target.map(p => updatedMap.get(p.id) ?? p);
+    }
+  }
+
+  const cardProblems = target.flatMap(p => linkedCardIssues(p, state.cards).map(reason => ({ label: p.profileName, reason })));
+  if (cardProblems.length) {
+    state.showToast(`${summarizeExportIssues(cardProblems)} No profiles exported.`);
+    return;
+  }
   const review = reviewExport(target, false, state.cards);
   if (!review.profiles.length) {
-    state.showToast(review.omitted.map(({ profile, reasons }) => `${profile.profileName}: ${reasons.join(' ') || 'Marked Incomplete.'}`).join(' ') || 'No ready profiles in this group to export.');
+    state.showToast(summarizeExportIssues(review.omitted.map(({ profile, reasons }) => ({ label: profile.profileName, reason: reasons[0] || 'Marked Incomplete.' }))));
     return;
   }
   const template = state.templates.find(template => template.id === state.activeTemplateId) || DEFAULT_TEMPLATE;
@@ -31,12 +51,16 @@ export async function exportGroupProfiles(groupId: string) {
     // Cards saved only by their last 4 digits export as ****1234, after asking.
     const references = referenceOnlyCards(review.profiles, template, state.cards);
     if (references.length && !window.confirm(referenceOnlyWarning(references))) return;
+    if (review.warnings.length && !window.confirm(exportWarningsPrompt(review.warnings))) return;
     const output = await exportProfilesWithCards(review.profiles, template, state.cards, undefined, state.groups, { allowCardReferences: true, readVault: () => useProfileStore.getState().cards });
     verifyExport(output, review.profiles, template);
-    downloadFile(output, `HabibiCart_${group.name.replace(/\s+/g, '_')}_${Date.now()}.${exportExtension(template)}`, exportMimeType(template));
-    state.showToast(`Exported ${review.profiles.length} profiles from "${group.name}".`);
+    const defaultFilename = `HabibiCart_${group.name.replace(/\s+/g, '_')}_${Date.now()}.${exportExtension(template)}`;
+    const saved = await saveExportFile(output, defaultFilename, exportMimeType(template), `Export "${group.name}" (${template.name})`);
+    if (saved.canceled) return;
+    state.showToast(`Exported ${review.profiles.length} profile${review.profiles.length === 1 ? '' : 's'} from "${group.name}" to ${saved.filename || defaultFilename}.`);
   } catch (error) {
-    state.showToast(error instanceof Error ? error.message : 'Export failed.');
+    const msg = error instanceof Error ? error.message : 'Export failed.';
+    state.showToast(msg.length > 220 ? `${msg.slice(0, 220)}…` : msg);
   }
 }
 

@@ -1,7 +1,7 @@
 const { randomUUID, createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { orderSummary, orderParcels } = require('./order-summary.cjs');
-const { retailerName } = require('./order-retailers.cjs');
+const { retailerName, orderMatchKey } = require('./order-retailers.cjs');
 const { productIdentity, productPage, productName, sourcePhotoProduct, validatePhoto, findProductPhoto, catalogName, searchableProduct, findCatalogProductPhoto, cachedCatalogPhoto, approvedUrl } = require('./product-photos.cjs');
 const { trackingUrl } = require('./tracking-pages.cjs');
 const { createShip24Client, Ship24Error, validKey, clientId, accountId } = require('./tracking-ship24.cjs');
@@ -12,7 +12,10 @@ const { PARSER_VERSION, parseOrderMessage, buildOrder } = require('./order-parse
 const { RAFFLE_PARSER_VERSION, parseRaffleMessage } = require('./raffle-parser.cjs');
 const { DISCORD_EVIDENCE_VERSION, parseDiscordMessages, repairSavedDiscordEvent, createDiscordReader, DiscordOrdersError, snowflake, beforeTime } = require('./order-discord.cjs');
 
-const empty = () => ({ version: 1, parserVersion: PARSER_VERSION, raffleParserVersion: RAFFLE_PARSER_VERSION, discordEvidenceVersion: DISCORD_EVIDENCE_VERSION,
+const ORDER_DEDUP_VERSION = 2;
+const ALLOWED_SCAN_DAYS = [1, 7, 14, 30, 90];
+const recipientsCompatible = (a, b) => !a || !b || a.toLowerCase() === b.toLowerCase();
+const empty = () => ({ version: 1, parserVersion: PARSER_VERSION, raffleParserVersion: RAFFLE_PARSER_VERSION, discordEvidenceVersion: DISCORD_EVIDENCE_VERSION, orderDedupVersion: ORDER_DEDUP_VERSION,
   settings: { accountIds: [], days: 30, automatic: false }, checkpoints: {}, raffleCheckpoints: {}, orders: [], raffles: [], clearedRaffleIds: [] });
 class OrdersError extends Error {}
 
@@ -154,8 +157,86 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
       value.raffleParserVersion = RAFFLE_PARSER_VERSION;
       repaired = true;
     }
+    if (!ALLOWED_SCAN_DAYS.includes(value.settings.days)) {
+      value.settings.days = value.settings.days > 90 ? 90 : 30;
+      repaired = true;
+    }
+    if (value.discord && !ALLOWED_SCAN_DAYS.includes(value.discord.days)) {
+      value.discord.days = value.discord.days > 90 ? 90 : 30;
+      repaired = true;
+    }
+    if (reconcileSavedOrders(value)) repaired = true;
+    if (value.orderDedupVersion !== ORDER_DEDUP_VERSION) {
+      value.orderDedupVersion = ORDER_DEDUP_VERSION;
+      repaired = true;
+    }
     if (repaired) await save(value);
     return value;
+  }
+  function reconcileSavedOrders(value) {
+    const groups = new Map();
+    for (const order of value.orders) {
+      if (order.attempt || !order.orderNumber) continue;
+      const matchKey = orderMatchKey(order.retailer, order.orderNumber);
+      if (!matchKey) continue;
+      const list = groups.get(matchKey) ?? [];
+      list.push(order);
+      groups.set(matchKey, list);
+    }
+    const mergedById = new Map();
+    const removedIds = new Set();
+    const replacedIds = new Map();
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const hasMail = o => o.events.some(e => e.source.type !== 'discord');
+      const ordered = [...group].sort((a, b) =>
+        Number(hasMail(b)) - Number(hasMail(a)) ||
+        Number(!!b.originalRecipient) - Number(!!a.originalRecipient)
+      );
+      const buckets = [];
+      for (const order of ordered) {
+        const compatible = buckets.filter(bucket =>
+          bucket.every(existing =>
+            existing.key !== order.key &&
+            recipientsCompatible(existing.originalRecipient, order.originalRecipient) &&
+            (hasMail(existing) !== hasMail(order) || !existing.originalRecipient || !order.originalRecipient)
+          )
+        );
+        if (compatible.length === 1) compatible[0].push(order);
+        else buckets.push([order]);
+      }
+      for (const bucket of buckets) {
+        if (bucket.length < 2) continue;
+        const primary = bucket[0];
+        let combinedEvents = [...primary.events];
+        let prefs = primary;
+        for (const dup of bucket.slice(1)) {
+          combinedEvents = [...new Map([...combinedEvents, ...dup.events].map(e => [e.id, e])).values()];
+          prefs = mergePreferences(prefs, dup);
+          removedIds.add(dup.id);
+          replacedIds.set(dup.id, primary.id);
+        }
+        const rebuilt = { ...buildOrder(combinedEvents, prefs), id: primary.id };
+        for (const src of bucket) {
+          for (const product of src.products) {
+            const oldPhoto = value.productPhotos?.[productIdentity(src.retailer, product)];
+            const match = rebuilt.products.find(p => productName(p.name) === productName(product.name) && (!p.sku || !product.sku || p.sku === product.sku));
+            if (oldPhoto && match) value.productPhotos[productIdentity(rebuilt.retailer, match)] ??= oldPhoto;
+          }
+        }
+        mergedById.set(primary.id, rebuilt);
+      }
+    }
+    if (!removedIds.size) return false;
+    value.orders = value.orders
+      .filter(o => !removedIds.has(o.id))
+      .map(o => mergedById.get(o.id) ?? o);
+    if (value.sourceConflicts && replacedIds.size) {
+      value.sourceConflicts = value.sourceConflicts.map(conflict =>
+        replacedIds.has(conflict.orderId) ? { ...conflict, orderId: replacedIds.get(conflict.orderId) } : conflict
+      );
+    }
+    return true;
   }
   function mergePreferences(preferred, other) {
     const a = preferred.manualDetails, b = other.manualDetails;
@@ -171,9 +252,13 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
   function reparseSavedEvent(event) {
     if (event.source.type === 'discord') return event;
     const source = event.source;
-    const reparsed = parseOrderMessage({ ...source, id: source.messageId, body: source.text, to: source.originalRecipient ? [source.originalRecipient] : [] });
-    const pokemonAlias = retailerName(event.retailer) === 'Pokémon Center' && reparsed?.retailer === 'Pokémon Center' && reparsed.orderNumber === event.orderNumber && reparsed.originalRecipient === event.originalRecipient;
-    if (!reparsed || !(reparsed.key === event.key || pokemonAlias)) return event;
+    const missingForwardRecipient = Array.isArray(event.issues) && event.issues.includes('Forwarded message has no recoverable original recipient');
+    const to = !missingForwardRecipient && source.originalRecipient ? [source.originalRecipient] : source.accountEmail ? [source.accountEmail] : [];
+    const reparsed = parseOrderMessage({ ...source, id: source.messageId, body: source.text, to });
+    const sameNumberedOrder = reparsed && retailerName(event.retailer) === reparsed.retailer && reparsed.orderNumber === event.orderNumber;
+    const pokemonAlias = sameNumberedOrder && reparsed.retailer === 'Pokémon Center' && reparsed.originalRecipient === event.originalRecipient;
+    const recoveredForwardRecipient = sameNumberedOrder && missingForwardRecipient && !!reparsed.originalRecipient;
+    if (!reparsed || !(reparsed.key === event.key || pokemonAlias || recoveredForwardRecipient)) return event;
     for (const product of reparsed.products) {
       const matches = event.products.filter(p => productName(p.name) === productName(product.name) && (!product.sku || !p.sku || product.sku === p.sku));
       if (matches.length !== 1) continue;
@@ -190,9 +275,23 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     if (Buffer.byteLength(JSON.stringify(value)) > 64 * 1024 * 1024) throw new OrdersError('Order storage reached its 64 MB limit. Saved orders were kept; scanning has stopped.');
     await writeEncrypted(path, value, () => signal?.throwIfAborted());
   }
+  const fallbackRetailerPhoto = (value, retailer, product) => {
+    const targetName = productName(product.name);
+    if (!targetName || !value.productPhotos) return undefined;
+    for (const previous of value.orders) {
+      if (previous.retailer !== retailer) continue;
+      for (const item of previous.products) {
+        if (productName(item.name) !== targetName) continue;
+        if (item.sku && product.sku && item.sku !== product.sku) continue;
+        const saved = value.productPhotos[productIdentity(previous.retailer, item)];
+        if (saved?.data) return saved;
+      }
+    }
+  };
   const publicView = value => ({ orders: value.orders.map(({ events, ...order }) => ({ ...order, ...orderSummary({ ...order, events }),
     products: order.products.map(product => {
-      const photo = value.productPhotos?.[productIdentity(order.retailer, product)];
+      const directPhoto = value.productPhotos?.[productIdentity(order.retailer, product)];
+      const photo = directPhoto?.data || directPhoto?.removed ? directPhoto : fallbackRetailerPhoto(value, order.retailer, product);
       const cached = !photo && cachedCatalogPhoto(order.retailer, product), image = photo?.data || cached?.photo;
       const manual = order.manualDetails?.itemPrices?.find(p => p.identity === productIdentity(order.retailer, product));
       return { ...product, ...(manual && { unitPrice: manual.amount, lineTotal: undefined, priceSource: 'manual' }), photoIdentity: productIdentity(order.retailer, product), photoError: image ? undefined : value.photoFailures?.[productIdentity(order.retailer, product)], ...(image && { photo: image, photoSource: photo?.source || cached?.source }) };
@@ -202,7 +301,13 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
       occurredAt: e.occurredAt, reportedReason: !e.partial && !e.unconfirmed ? e.cancellationReason : undefined }))
   })),
   raffles: [...(value.raffles ?? [])].sort((a, b) => (Date.parse(b.receivedAt ?? '') || 0) - (Date.parse(a.receivedAt ?? '') || 0)),
-  raffleScan: { lastScan: value.raffleLastScan, running: !!raffleRun },
+  raffleScan: {
+    lastScan: value.raffleLastScan,
+    running: !!raffleRun || !!run,
+    failedInboxes: Object.entries({ ...(value.checkpoints ?? {}), ...(value.raffleCheckpoints ?? {}) })
+      .filter(([id, cp]) => !id.startsWith('discord:') && cp?.error)
+      .map(([accountId, cp]) => ({ accountId, message: cp.error }))
+  },
   tracking: { provider: providerOf(value),
     connected: providerOf(value) === 'scraper' ? !!readScrapedTracking && readScrapedTracking.status?.().available !== false : value.trackingProvider === 'usps' ? validUSPSCredentials(value.usps) : value.trackingProvider === 'fedex' ? validCredentials(value.fedex) : value.trackingProvider === 'ship24' ? !!value.ship24?.apiKey : !!readTrackingPage,
     scraper: readScrapedTracking?.status?.(),
@@ -252,12 +357,30 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
           source: event.source, proposedOrderNumber: event.orderNumber, proposedRecipient: event.originalRecipient };
         const index = value.sourceConflicts.findIndex(c => c.sourceId === event.id);
         if (index >= 0) { if (value.sourceConflicts[index].revision !== conflict.revision) value.sourceConflicts[index] = conflict; }
-        else if (value.sourceConflicts.length < 1000) value.sourceConflicts.push(conflict);
-        else throw new OrdersError('Source review limit reached. Review changed notifications before scanning again.');
+        else {
+          const activeConflicts = value.sourceConflicts.filter(c => !c.acknowledged).length;
+          if (activeConflicts >= 1000) throw new OrdersError('Source review limit reached. Review changed notifications before scanning again.');
+          while (value.sourceConflicts.length >= 1000) {
+            const ackIdx = value.sourceConflicts.findIndex(c => c.acknowledged);
+            if (ackIdx < 0) break;
+            value.sourceConflicts.splice(ackIdx, 1);
+          }
+          value.sourceConflicts.push(conflict);
+        }
         continue;
       }
       if (value.sourceConflicts) value.sourceConflicts = value.sourceConflicts.filter(c => c.sourceId !== event.id);
-      const index = value.orders.findIndex(order => order.key === event.key), previous = value.orders[index];
+      let index = value.orders.findIndex(order => order.key === event.key);
+      if (index < 0 && event.orderNumber && !event.attempt) {
+        const matchKey = orderMatchKey(event.retailer, event.orderNumber);
+        if (matchKey) {
+          const matches = value.orders
+            .map((order, idx) => ({ order, idx }))
+            .filter(({ order }) => !order.attempt && orderMatchKey(order.retailer, order.orderNumber) === matchKey && recipientsCompatible(order.originalRecipient, event.originalRecipient));
+          if (matches.length === 1) index = matches[0].idx;
+        }
+      }
+      const previous = value.orders[index];
       const events = previous?.events ?? [], eventIndex = events.findIndex(e => e.id === event.id);
       if (eventIndex >= 0 && events[eventIndex].parserVersion === event.parserVersion && events[eventIndex].revision === event.revision) continue;
       if ((eventIndex < 0 && events.length >= 300) || (index < 0 && value.orders.length >= 10_000)) throw new OrdersError('Order storage limit reached. Scanning stopped without discarding existing orders.');
@@ -360,6 +483,7 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
           // source evidence and assignments; idempotent event upgrades follow.
           value.parserVersion = PARSER_VERSION; value.checkpoints = {};
           value.orders = value.orders.map(order => ({ ...buildOrder(order.events.map(reparseSavedEvent), order), id: order.id }));
+          reconcileSavedOrders(value);
           await save(value, signal);
         }
         return { state: value, savedCheckpoints };
@@ -488,7 +612,11 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     try {
       const state = await serialize(read);
       const days = current.days ?? state.settings.days ?? 30;
-      const accounts = (await listAccounts()).filter(account => account.connected);
+      const connectedAccounts = (await listAccounts()).filter(account => account.connected);
+      const configuredIds = new Set(state.settings.accountIds ?? []);
+      const accounts = configuredIds.size > 0
+        ? connectedAccounts.filter(account => configuredIds.has(account.id))
+        : connectedAccounts;
       if (!accounts.length) {
         raffleProgress.errors.push({ message: 'No connected email inboxes found. Connect an inbox in Inboxes first.' });
         return;
@@ -630,9 +758,11 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
         for (const parcel of parcels) {
           if (!['USPS', 'UPS', 'FedEx'].includes(parcel.carrier) || (useFedEx && parcel.carrier !== 'FedEx') || (useUSPS && parcel.carrier !== 'USPS') || parcel.status === 'delivered' || (input.tracking && parcel.tracking !== input.tracking)) continue;
           const saved = order.trackingUpdates?.[parcel.carrier + ':' + parcel.tracking];
-          const minimum = useScraper ? (saved?.error ? 60 : 30) : 1;
+          // Explicit single-parcel manual clicks must not silently skip for 30-60 minutes.
+          const isSingleManual = Boolean(input.id && input.tracking && !input.automatic);
+          const minimum = isSingleManual ? 0 : (useScraper ? (saved?.error ? 60 : 30) : 1);
           const scheduled = [30, 60, 120, 360].includes(snapshot.trackingRefreshMinutes) ? snapshot.trackingRefreshMinutes : 30;
-          const interval = Math.max(minimum, input.automatic ? scheduled : 0) * 60_000;
+          const interval = isSingleManual ? 5_000 : Math.max(minimum, input.automatic ? scheduled : 0) * 60_000;
           if (saved?.status === 'delivered' || (saved?.provider === provider && now() - Date.parse(saved?.lastChecked ?? '') < interval)) continue;
           const key = parcel.carrier + ':' + parcel.tracking;
           const entry = pending.get(key) ?? { parcel, owners: [] }; entry.owners.push(order.id); pending.set(key, entry);
@@ -731,6 +861,7 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     try { return await ship24.results({ ...args, trackerId: entry?.account === scope ? entry.id : undefined }); }
     catch (error) { if (error.code !== 'SHIP24_NOT_FOUND') throw error; }
     if (quotaReached) throw new Ship24Error('Ship24’s shipment quota is used up. Saved tracking details were kept.', 'SHIP24_QUOTA');
+    let reservedInMonth = null;
     await serialize(async () => {
       signal.throwIfAborted(); const value = await read();
       if (value.ship24?.apiKey !== key) throw new OrdersError('Delivery settings changed. Refresh again.');
@@ -744,9 +875,31 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
         value.ship24.trackers[identity] = { account: scope, clientId: clientId(parcel.carrier, parcel.tracking), reservedMonth: month };
         // Reserve before sending: a timed-out registration must not silently spend another slot.
         await save(value, signal);
+        reservedInMonth = month;
       }
     });
-    const id = await ship24.register(args);
+    let id;
+    try {
+      id = await ship24.register(args);
+    } catch (error) {
+      // Deterministic non-creation rejections never created a Ship24 tracker; refund the local quota slot.
+      const deterministicNonCreation = new Set(['SHIP24_INPUT', 'SHIP24_KEY', 'SHIP24_QUOTA', 'SHIP24_PLAN', 'SHIP24_RATE', 'SHIP24_UNAVAILABLE']);
+      if (reservedInMonth && deterministicNonCreation.has(error?.code)) {
+        await serialize(async () => {
+          const value = await read();
+          if (value.ship24?.apiKey !== key) return;
+          const savedTracker = value.ship24.trackers?.[identity];
+          if (savedTracker && !savedTracker.id && savedTracker.reservedMonth === reservedInMonth) {
+            delete value.ship24.trackers[identity];
+            if (value.trackingUsage?.[reservedInMonth]) {
+              value.trackingUsage[reservedInMonth] = Math.max(0, value.trackingUsage[reservedInMonth] - 1);
+            }
+            await save(value);
+          }
+        }).catch(() => {});
+      }
+      throw error;
+    }
     await serialize(async () => { signal.throwIfAborted(); const value = await read();
       if (value.ship24?.apiKey !== key) throw new OrdersError('Delivery settings changed. Refresh again.');
       value.ship24.trackers[identity].id = id; await save(value, signal); });
@@ -809,10 +962,11 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     try {
       const snapshot = await serialize(async () => {
         const value = await read();
-        if (value.photoLookupVersion !== 5) { value.photoLookupVersion = 5; value.photoAttempts = {}; value.photoFailures = {}; await save(value, controller.signal); }
+        if (value.photoLookupVersion !== 6) { value.photoLookupVersion = 6; value.photoAttempts = {}; value.photoFailures = {}; await save(value, controller.signal); }
         return value;
       }), candidates = new Map();
-      for (const order of snapshot.orders) for (const product of order.products) {
+      const prioritizedOrders = [...snapshot.orders].sort((a, b) => Number(!!a.attempt) - Number(!!b.attempt) || (b.orderedAt || b.updatedAt || '').localeCompare(a.orderedAt || a.updatedAt || ''));
+      for (const order of prioritizedOrders) for (const product of order.products) {
         const key = productIdentity(order.retailer, product);
         if (!snapshot.productPhotos?.[key] && (searchableProduct(product) || product.imageUrl || productPage(order.retailer, product) || readProductSource || snapshot.discord?.enabled) &&
             !(now() - (snapshot.photoAttempts?.[key] ?? 0) < 86400_000)) {
@@ -821,7 +975,7 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
           else candidates.set(key, { order, product });
         }
       }
-      for (const [key, item] of [...candidates].slice(0, 15)) {
+      for (const [key, item] of [...candidates].slice(0, 25)) {
         if (closed || controller.signal.aborted) break;
         let photo;
         try { const match = await resolveProductPhoto(snapshot, item.order, item.product, AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)])); if (match.exact) photo = { ...match, photo: await prepareProductPhoto(match.photo) }; } catch { /* Source failures remain separate from scan coverage. */ }
@@ -971,7 +1125,7 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     ordersScanRaffles(input) {
       let days;
       if (input !== undefined) {
-        if (!input || typeof input !== 'object' || (input.days !== undefined && ![7, 30, 90, 365].includes(input.days))) {
+        if (!input || typeof input !== 'object' || (input.days !== undefined && !ALLOWED_SCAN_DAYS.includes(input.days))) {
           throw new OrdersError('Choose a valid raffle scan period.');
         }
         days = input.days;
@@ -1026,7 +1180,7 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     async ordersDiscordConfigure(input) {
       if (closed || run || configuring) throw new OrdersError('Stop scanning and finish any pending settings save first.');
       if (!Array.isArray(input?.channelIds) || input.channelIds.length > 20 || input.channelIds.some(id => !snowflake(id)) ||
-        typeof input.enabled !== 'boolean' || typeof input.automatic !== 'boolean' || ![7, 30, 90, 365].includes(input.days) ||
+        typeof input.enabled !== 'boolean' || typeof input.automatic !== 'boolean' || !ALLOWED_SCAN_DAYS.includes(input.days) ||
         (input.token !== undefined && (typeof input.token !== 'string' || !/^[A-Za-z0-9._-]{20,300}$/.test(input.token)))) throw new OrdersError('Enter a bot token and up to 20 channel IDs. Choose a history period.');
       const controller = new AbortController(); configuring = controller;
       const timeout = setTimeout(() => controller.abort(), 45000);
@@ -1054,7 +1208,7 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     async ordersConfigure(input) {
       if (run) throw new OrdersError('Stop the current scan before changing its settings.');
       if (!Array.isArray(input?.accountIds) || input.accountIds.length > 1000 || input.accountIds.some(id => typeof id !== 'string') ||
-        ![7, 30, 90, 365].includes(input.days) || typeof input.automatic !== 'boolean') throw new OrdersError('Choose inboxes and a scan period.');
+        !ALLOWED_SCAN_DAYS.includes(input.days) || typeof input.automatic !== 'boolean') throw new OrdersError('Choose inboxes and a scan period.');
       const connected = new Set((await listAccounts()).filter(account => account.connected).map(account => account.id));
       return serialize(async () => {
         if (run) throw new OrdersError('Stop the current scan before changing its settings.');
@@ -1066,8 +1220,20 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
         const excluded = new Set(value.excludedAccountIds ?? []);
         for (const id of nextIds) excluded.delete(id);
         for (const id of connected) if (!nextSet.has(id)) excluded.add(id);
-        if (input.days !== value.settings.days) for (const id of Object.keys(value.checkpoints)) if (!id.startsWith('discord:')) delete value.checkpoints[id];
-        if (input.rescan === true) for (const id of nextIds) delete value.checkpoints[id];
+        if (input.days !== value.settings.days) {
+          for (const id of Object.keys(value.checkpoints)) if (!id.startsWith('discord:')) delete value.checkpoints[id];
+          if (value.raffleCheckpoints) {
+            for (const id of Object.keys(value.raffleCheckpoints)) {
+              if (input.days > (value.raffleCheckpoints[id]?.days ?? 0)) delete value.raffleCheckpoints[id];
+            }
+          }
+        }
+        if (input.rescan === true) {
+          for (const id of nextIds) {
+            delete value.checkpoints[id];
+            if (value.raffleCheckpoints) delete value.raffleCheckpoints[id];
+          }
+        }
         value.settings = { accountIds: nextIds, days: input.days, automatic: input.automatic };
         value.excludedAccountIds = [...excluded];
         await save(value);

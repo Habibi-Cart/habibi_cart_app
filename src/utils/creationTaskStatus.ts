@@ -30,6 +30,8 @@ const SILENT_STATUS_STAGES = new Set<string>([
   'proxy_reputation',
   'proxy_ok',
   'proxy_warn',
+  'profile',
+  'profile_warn',
   'browser_shown',
   'browser_hidden',
   'signup_locale',
@@ -45,7 +47,17 @@ const SILENT_STATUS_STAGES = new Set<string>([
   'code_resend_warn',
   'challenge_click_warn',
   'imap_skip',
-  'kmsi_clicked'
+  'kmsi_clicked',
+  // Signup diagnostics added with the strict-isolation work: a fingerprint line, the per-step
+  // timings that name a stalled step, the birthday dropdown scan, and the exit/clock check. They
+  // belong in `View logs`, not in the inline row status.
+  'timing',
+  'stealth',
+  'stealth_warn',
+  'stealth_geo',
+  'stealth_geo_warn',
+  'birthday_scan',
+  'birthday_warn'
 ]);
 
 const CLEAN_OUTCOME_PREFIX_RE =
@@ -238,8 +250,11 @@ export function formatLiveTaskStage(
     // Blocks & terminal warnings before retry handler takes over
     case 'proxy_blocked':
     case 'auth_denied':
-    case 'blocked':
       return 'Proxy Blocked';
+    case 'blocked':
+    case 'blocked_risk':
+      // Microsoft's risk engine refused the signup: the machine/session, not the exit, was scored.
+      return 'Blocked by Microsoft';
     case 'stopped':
       return 'Stopped';
     case 'parked':
@@ -266,10 +281,19 @@ export function formatRetryTaskStatus(options: {
   maxAttempts: number;
   rotateProxy: boolean;
   refunded?: boolean;
+  failureCode?: string | null;
 }): string {
-  const { nextAttempt, maxAttempts, rotateProxy, refunded } = options;
+  const { nextAttempt, maxAttempts, rotateProxy, refunded, failureCode } = options;
   if (refunded) {
     return `Proxy Error · Retrying (${nextAttempt}/${maxAttempts})`;
+  }
+  if (normalizeSignupFailureCode(failureCode) === 'blocked_risk') {
+    // Under strict isolation the retry is a brand-new device, so the exit rotates too; with a warm
+    // profile nothing rotates and the cooldown is minutes long. Say which one this row is doing or
+    // the row looks stuck while it hops exits.
+    return rotateProxy
+      ? `Blocked by Microsoft · Rotating Proxy (${nextAttempt}/${maxAttempts})`
+      : `Blocked by Microsoft · Cooling Down (${nextAttempt}/${maxAttempts})`;
   }
   if (rotateProxy) {
     return `Rotating Proxy · Retrying (${nextAttempt}/${maxAttempts})`;
@@ -300,6 +324,13 @@ export function classifyHighLevelFailure(
     /already exists|already registered|rejected the email handle|email.*taken|someone already has this email/i.test(text)
   ) {
     return kind === 'email' ? 'Failed · Email Taken' : 'Failed · Already Exists';
+  }
+
+  if (
+    normalizedCode === 'blocked_risk' ||
+    /account creation (?:has been|is) blocked|unusual activity and (?:have )?blocked/i.test(text)
+  ) {
+    return 'Failed · Blocked by Microsoft';
   }
 
   if (

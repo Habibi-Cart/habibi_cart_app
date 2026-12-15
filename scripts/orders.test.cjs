@@ -876,3 +876,159 @@ New Releases`;
   assert.equal(partialShip.partial, true);
   assert.equal(orderSummary(buildOrder([partialShip])).checkoutOutcome, 'unknown');
 });
+
+test('quoted iPhone-forwarded Costco confirmations recover original recipient, product SKU, and multi-line USD total, and reconcile with recipient-less Discord rows even after orderDedupVersion is already set', async () => {
+  const { parseDiscordMessages } = require('../desktop/order-discord.cjs');
+  const channel = { id: '1560325496758075392', name: 'costco-checkouts', guildId: '1560325496758075390' };
+  const quotedBody = `Sent from my iPhone
+
+Begin forwarded message:
+
+> From: Costco Orders <Costco@orders.costco.com>
+> Date: December 14, 2026 at 7:38:51 PM EST
+> To: Jaiihatab@yahoo.com
+> Subject: Your Costco.com order 1343591919 is confirmed!
+>
+> Your Order
+>
+> View order details for detailed shipping info.
+>
+> Pokémon TCG: 30th Celebration Elite Trainer Box and Booster Bundle, 2-pack
+>
+> Item 2007497
+>
+> Price $125.99
+>
+> Quantity 1
+>
+> ORDER PLACED
+>
+> 12/14/2026
+>
+> Subtotal
+>
+> $125.99
+>
+> Estimated Tax
+>
+> $8.35
+>
+> Total
+>
+> $134.34`;
+
+  const freshMail = parseOrderMessage({
+    id: 'icloud-fwd-1', accountId: 'icloud', accountEmail: 'habibirips30@icloud.com',
+    from: 'habibirips30@icloud.com', to: ['habibirips30@icloud.com'],
+    receivedAt: '2026-12-15T00:41:45.000Z',
+    subject: 'Fwd: Your Costco.com order 1343591919 is confirmed!',
+    body: quotedBody
+  });
+  assert.equal(freshMail.retailer, 'Costco');
+  assert.equal(freshMail.orderNumber, '1343591919');
+  assert.equal(freshMail.originalRecipient, 'jaiihatab@yahoo.com');
+  assert.deepEqual(freshMail.amount, { cents: 13434, currency: 'USD' });
+  assert.equal(freshMail.products.length, 1);
+  assert.equal(freshMail.products[0].sku, '2007497');
+  assert.equal(freshMail.products[0].quantity, 1);
+  assert.deepEqual(freshMail.issues, []);
+
+  // Simulate pre-existing v10 saved state where the quoted forward had failed to recover recipient/products
+  // AND an older build had added an unmerged Discord row while orderDedupVersion was already set.
+  const staleMailEvent = {
+    ...freshMail,
+    parserVersion: 10,
+    key: 'costco|1343591919|habibirips30@icloud.com',
+    originalRecipient: 'habibirips30@icloud.com',
+    amount: undefined,
+    products: [],
+    issues: ['Forwarded message has no recoverable original recipient', 'Order total was not found'],
+    source: { ...freshMail.source, originalRecipient: 'habibirips30@icloud.com' }
+  };
+  const [discordEvent] = parseDiscordMessages({
+    id: '1582196083528835094', channel_id: channel.id, timestamp: '2026-12-15T00:42:22.095Z',
+    author: { bot: true, username: 'CheckoutBot' }, webhook_id: '100000000000000004',
+    embeds: [{
+      title: 'Successful Checkout',
+      fields: [
+        { name: 'Site', value: 'Costco' },
+        { name: 'Order ID', value: '1343591919' },
+        { name: 'Product', value: 'Pokemon TCG: 30th Celebration Elite Trainer Box and Booster Bundle, 2-pack' }
+      ]
+    }]
+  }, channel);
+
+  let stored = {
+    version: 1,
+    parserVersion: 10,
+    evidenceVersion: 10,
+    orderDedupVersion: 2, // Already current! Must still reconcile unmerged pairs.
+    settings: { accountIds: [], days: 30, automatic: false },
+    checkpoints: {},
+    orders: [buildOrder([staleMailEvent]), buildOrder([discordEvent])]
+  };
+  const api = createOrders({
+    path: 'fixture',
+    readEncrypted: async () => structuredClone(stored),
+    writeEncrypted: async (_p, value) => { stored = structuredClone(value); },
+    listAccounts: async () => [],
+    scanPage: async () => ({ messages: [], nextCursor: null }),
+    openExternal: async () => {}
+  });
+  const view = await api.ordersList();
+  assert.equal(view.orders.length, 1, 'Duplicate Email + Discord Costco rows reconcile into 1 order');
+  assert.equal(view.orders[0].coverage, 'matched');
+  assert.equal(view.orders[0].originalRecipient, 'jaiihatab@yahoo.com');
+  assert.deepEqual(view.orders[0].amount, { cents: 13434, currency: 'USD' });
+  assert.equal(view.orders[0].products.length, 1, 'Pokémon (email) and Pokemon (Discord) merge into 1 product');
+  assert.equal(view.orders[0].products[0].sku, '2007497');
+  assert.equal(view.orders[0].products[0].quantity, 1);
+  api.closeOrders();
+});
+
+test('Pokémon Center confirmations default US totals to USD and merge accented email items with unaccented Discord items', () => {
+  const { parseDiscordMessages } = require('../desktop/order-discord.cjs');
+  const channel = { id: '1560326569447268513', name: 'pkc', guildId: '1560326569447268510' };
+  const pkcMail = parseOrderMessage({
+    id: 'pkc-confirm', accountId: 'a', accountEmail: 'jessica.taylor765548@outlook.com',
+    from: 'info@em.pokemon.com', to: ['jessica.taylor765548@outlook.com'],
+    receivedAt: '2026-12-14T20:42:29.000Z',
+    subject: 'Thank you for shopping at PokemonCenter.com!',
+    body: `Order Details Order Number: P0043827664\nDate Ordered: December 14, 2026\nShipping Address:\nDaniel Zellers\n1455 Valley Road # 320\nWayne, Nj 07470\nUS\nOrder Summary\nPokémon TCG: Mega Evolution-Flowing Fists Booster Bundle (6 Packs) SKU #: 10-10740-108\nQty: 3\nPrice: $26.94\nOrder Total $86.17`
+  });
+  assert.deepEqual(pkcMail.amount, { cents: 8617, currency: 'USD' });
+  assert.deepEqual(pkcMail.issues, []);
+
+  const [pkcDiscord] = parseDiscordMessages({
+    id: '1582135657323831500', channel_id: channel.id, timestamp: '2026-12-14T20:42:15.365Z',
+    author: { bot: true, username: 'Stellar' }, webhook_id: '100000000000000004',
+    embeds: [{
+      title: '**Successful Checkout!**',
+      fields: [
+        { name: 'Site', value: 'Pokemon Center US' },
+        { name: 'Product', value: 'Pokemon TCG: Mega Evolution-Flowing Fists Booster Bundle (6 Packs)' },
+        { name: 'Price', value: '26.94' },
+        { name: 'Quantity', value: '3' },
+        { name: 'Email', value: '||jessica.taylor765548@outlook.com||' },
+        { name: 'Order ID', value: '||P0043827664||' }
+      ]
+    }]
+  }, channel);
+
+  const merged = buildOrder([pkcMail, pkcDiscord]);
+  assert.equal(merged.products.length, 1, 'Accented email item and unaccented Discord item must not double-count');
+  assert.equal(merged.products[0].name, 'Pokémon TCG: Mega Evolution-Flowing Fists Booster Bundle (6 Packs)');
+  assert.equal(merged.products[0].sku, '10-10740-108');
+  assert.equal(merged.products[0].quantity, 3);
+  assert.deepEqual(merged.issues, []);
+
+  // Canadian address with bare '$' remains unconfirmed rather than mislabeled USD
+  const pkcCa = parseOrderMessage({
+    id: 'pkc-ca', accountId: 'a', accountEmail: 'buyer@example.test',
+    from: 'info@em.pokemon.com', to: ['buyer@example.test'],
+    receivedAt: '2026-12-14T20:42:29.000Z',
+    subject: 'Thank you for shopping at PokemonCenter.com!',
+    body: `Order Number: P0043827999\nShipping Address:\n100 King St W\nToronto, ON M5X 1A9\nOrder Total $119.99`
+  });
+  assert.equal(pkcCa.amount.currency, undefined);
+});

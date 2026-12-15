@@ -34,7 +34,19 @@ export function OrderReports(props: ReportProps) {
   useEffect(() => {
     if (!visible) return;
     let alive = true, pending = false;
-    async function refresh() { if (!api || pending) return; pending = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let nextDelay = 15_000;
+    const schedule = () => {
+      if (!alive) return;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!document.hidden) void refresh();
+        else schedule();
+      }, nextDelay);
+    };
+    async function refresh() {
+      if (!api || pending) return;
+      pending = true;
       try {
         const result = await api.ordersList();
         if (result.error) throw new Error(result.error);
@@ -43,13 +55,21 @@ export function OrderReports(props: ReportProps) {
           setToday(localDay(new Date()));
           setError('');
           if (page !== 'dashboard') setReportRange(currentReportRange);
+          const active = Boolean(result.value?.tracking?.running || result.value?.raffleScan?.running);
+          nextDelay = active ? 5000 : 15_000;
         }
       }
       catch (e) { if (alive) setError(e instanceof Error ? e.message : 'Could not load saved orders.'); }
-      finally { pending = false; }
+      finally { pending = false; schedule(); }
     }
-    void refresh(); const timer = setInterval(() => void refresh(), 5000);
-    return () => { alive = false; clearInterval(timer); };
+    const onVisibility = () => { if (!document.hidden) void refresh(); };
+    document.addEventListener('visibilitychange', onVisibility);
+    void refresh();
+    return () => {
+      alive = false;
+      if (timer !== undefined) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [api, visible, page]);
   const all = workspace?.orders ?? noOrders;
   const scoped = useMemo(() => page === 'finance' ? uniqueOrders(all).filter(o => (retailer === 'all' || o.retailer === retailer) && [o.orderNumber, o.originalRecipient, o.assignment?.profileName, ...o.products.map(p => p.name)].join(' ').toLowerCase().includes(search.toLowerCase())) : noOrders, [all, retailer, search, page]);

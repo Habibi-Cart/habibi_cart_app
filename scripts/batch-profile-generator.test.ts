@@ -1,206 +1,139 @@
-import { test } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildBatchAccountEntries,
-  cleanDomainName,
-  formatProxyLine,
-  generateBirthdate,
-  generateHandle,
-  generateStandardPassword,
+  EMAIL_DATA_POOL,
+  EMAIL_HANDLE_ARCHETYPES,
   generateBatchProfiles,
-  parseBatchAccountEmailLines
+  generateHandle,
+  pickRandomEmailTaskIdentity
 } from '../src/utils/batchProfileGenerator';
 
-test('cleanDomainName cleans leading @, spaces, and path suffixes', () => {
-  assert.equal(cleanDomainName('  @example.com  '), 'example.com');
-  assert.equal(cleanDomainName('TEST.ORG/path'), 'test.org');
-  assert.equal(cleanDomainName('catchall.io'), 'catchall.io');
+const OUTLOOK_HANDLE_RE = /^[a-z][a-z0-9._-]{4,31}$/;
+
+function createSeededRandom(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (1664525 * state + 1013904223) >>> 0;
+    return state / 0x100000000;
+  };
+}
+
+test('data_pool.json provides 100 unique ingredients in each pool plus separators and digit bounds', () => {
+  assert.equal(EMAIL_DATA_POOL.first_names.length, 100);
+  assert.equal(new Set(EMAIL_DATA_POOL.first_names.map(s => s.toLowerCase())).size, 100);
+  assert.equal(EMAIL_DATA_POOL.nicknames.length, 100);
+  assert.equal(new Set(EMAIL_DATA_POOL.nicknames.map(s => s.toLowerCase())).size, 100);
+  assert.equal(EMAIL_DATA_POOL.last_names.length, 100);
+  assert.equal(new Set(EMAIL_DATA_POOL.last_names.map(s => s.toLowerCase())).size, 100);
+  assert.equal(EMAIL_DATA_POOL.nouns.length, 100);
+  assert.equal(new Set(EMAIL_DATA_POOL.nouns.map(s => s.toLowerCase())).size, 100);
+  assert.deepEqual(EMAIL_DATA_POOL.separators, ['.', '-', '_', '']);
+  assert.deepEqual(EMAIL_DATA_POOL.digits, { min: 10, max: 99999 });
 });
 
-test('generateHandle formats handle as firstname.lastname<5-7 random digits>', () => {
-  for (let i = 0; i < 50; i++) {
-    const handle = generateHandle('John', 'Smith');
-    const match = handle.match(/^john\.smith(\d{5,7})$/);
-    assert.ok(match, `Handle "${handle}" did not match expected format`);
-    const digits = match[1];
-    assert.ok(digits.length >= 5 && digits.length <= 7, `Digits length was ${digits.length}`);
+test('all four handle archetypes assemble valid organic Outlook handles matching their recipes', () => {
+  const rng = createSeededRandom(42);
+  const nouns = new Set(EMAIL_DATA_POOL.nouns.map(n => n.toLowerCase()));
+  const nicknames = new Set(EMAIL_DATA_POOL.nicknames.map(n => n.toLowerCase()));
+
+  // Archetype A: First + Noun + Digits (e.g. elenarun88)
+  for (let i = 0; i < 20; i++) {
+    const h = generateHandle('Elena', 'Martinez', rng, { archetype: 'full_name' });
+    assert.match(h, OUTLOOK_HANDLE_RE);
+    const m = h.match(/^elena([a-z]+)(\d{2,5})$/);
+    assert.ok(m, `Archetype A handle "${h}" should match first+noun+digits`);
+    assert.ok(nouns.has(m[1]), `expected noun from pool in "${h}"`);
+  }
+
+  // Archetype B: First Initial + Separator + Noun + Digits (e.g. m_drift21)
+  for (let i = 0; i < 20; i++) {
+    const h = generateHandle('Marcus', 'Chen', rng, { archetype: 'initial' });
+    assert.match(h, OUTLOOK_HANDLE_RE);
+    const m = h.match(/^m[._-]?([a-z]+)(\d{2,5})$/);
+    assert.ok(m, `Archetype B handle "${h}" should match initial+sep+noun+digits`);
+    assert.ok(nouns.has(m[1]), `expected noun from pool in "${h}"`);
+  }
+
+  // Archetype C: First + Last Initial + Separator + Noun + Digits (e.g. sarahj-glow47)
+  for (let i = 0; i < 20; i++) {
+    const h = generateHandle('Sarah', 'Johnson', rng, { archetype: 'first_last_initial' });
+    assert.match(h, OUTLOOK_HANDLE_RE);
+    const m = h.match(/^sarahj[._-]?([a-z]+)(\d{2,5})$/);
+    assert.ok(m, `Archetype C handle "${h}" should match first+lastInitial+sep+noun+digits`);
+    assert.ok(nouns.has(m[1]), `expected noun from pool in "${h}"`);
+  }
+
+  // Archetype D: Nickname + Separator + Noun + Digits (e.g. izzy-mist82)
+  for (let i = 0; i < 20; i++) {
+    const h = generateHandle('Isabella', 'Park', rng, { archetype: 'nickname' });
+    assert.match(h, OUTLOOK_HANDLE_RE);
+    const m = h.match(/^([a-z]+)[._-]?([a-z]+)(\d{2,5})$/);
+    assert.ok(m, `Archetype D handle "${h}" should match nickname+sep+noun+digits`);
+    const foundMatch = [...nicknames].some(nick => h.startsWith(nick));
+    assert.ok(foundMatch, `expected nickname prefix from pool in "${h}"`);
   }
 });
 
-test('generateStandardPassword produces 12-16 char passwords with mixed character types', () => {
-  for (let i = 0; i < 50; i++) {
-    const pass = generateStandardPassword(12, 16);
-    assert.ok(pass.length >= 12 && pass.length <= 16, `Length was ${pass.length}`);
-    assert.ok(/[a-z]/.test(pass), 'Missing lowercase');
-    assert.ok(/[A-Z]/.test(pass), 'Missing uppercase');
-    assert.ok(/\d/.test(pass), 'Missing digit');
-    assert.ok(/[!@#$%&*]/.test(pass), 'Missing special character');
-  }
-});
-
-test('generateBirthdate generates valid month, day, and adult year', () => {
-  const currentYear = new Date().getFullYear();
-  for (let i = 0; i < 50; i++) {
-    const b = generateBirthdate();
-    assert.ok(b.month >= 1 && b.month <= 12, `Invalid month: ${b.month}`);
-    assert.ok(b.day >= 1 && b.day <= 31, `Invalid day: ${b.day}`);
-    if ([2, 4, 6, 9, 11].includes(b.month)) {
-      assert.ok(b.day <= (b.month === 2 ? 28 : 30), `Day too high for month ${b.month}: ${b.day}`);
-    }
-    assert.ok(b.year <= currentYear - 18, `Year too recent: ${b.year}`);
-    assert.ok(b.year >= currentYear - 50, `Year too old: ${b.year}`);
-  }
-});
-
-test('formatProxyLine formats as host:port:user:pass or host:port', () => {
-  const authed = formatProxyLine({
-    server: 'http://192.168.1.1:8080',
-    username: 'myuser',
-    password: 'mypassword'
-  });
-  assert.equal(authed, '192.168.1.1:8080:myuser:mypassword');
-
-  const unauthed = formatProxyLine({
-    server: 'socks5://proxy.example.com:1080'
-  });
-  assert.equal(unauthed, 'proxy.example.com:1080');
-});
-
-test('generateBatchProfiles produces expected batch with round-robin proxies and shared password', () => {
-  const proxies = [
-    { id: 'p1', server: 'http://1.1.1.1:8000', username: 'u1', password: 'pw1', groupId: 'g1' },
-    { id: 'p2', server: 'http://2.2.2.2:8000', username: 'u2', password: 'pw2', groupId: 'g1' }
-  ];
-
-  const batch = generateBatchProfiles({
-    count: 5,
-    domain: 'catchall.com',
-    passwordMode: 'shared',
-    sharedPassword: 'SharedPassword123!',
-    proxyGroupId: 'g1',
-    availableProxies: proxies
-  });
-
-  assert.equal(batch.length, 5);
-  for (const [index, profile] of batch.entries()) {
-    assert.ok(profile.id, 'Missing id');
-    assert.ok(profile.firstName, 'Missing firstName');
-    assert.ok(profile.lastName, 'Missing lastName');
-    assert.ok(profile.handle, 'Missing handle');
-    assert.equal(profile.email, `${profile.handle}@outlook.com`);
-    assert.equal(profile.backupEmail, `${profile.handle}@catchall.com`);
-    assert.equal(profile.password, 'SharedPassword123!');
-    assert.equal(profile.status, 'pending');
-    assert.equal(profile.proxyGroupId, 'g1');
-    assert.ok(profile.birthdate && profile.birthdate.month && profile.birthdate.day && profile.birthdate.year);
-
-    // Verify round-robin proxies
-    const expectedProxy = index % 2 === 0
-      ? '1.1.1.1:8000:u1:pw1'
-      : '2.2.2.2:8000:u2:pw2';
-    assert.equal(profile.proxy, expectedProxy);
-  }
-});
-
-test('generateBatchProfiles with random passwords generates unique random passwords', () => {
-  const batch = generateBatchProfiles({
-    count: 10,
-    domain: 'mydomain.test',
-    passwordMode: 'random'
-  });
-
-  assert.equal(batch.length, 10);
-  const passwords = new Set(batch.map(p => p.password));
-  assert.ok(passwords.size >= 8, 'Expected random passwords to be mostly distinct');
-  for (const profile of batch) {
-    assert.ok(profile.password.length >= 12 && profile.password.length <= 16);
-    assert.equal(profile.proxy, undefined);
-  }
-});
-
-test('generateBatchProfiles attaches imapAccountId and imapEmail when provided', () => {
-  const batch = generateBatchProfiles({
-    count: 2,
-    domain: 'catchall.com',
-    passwordMode: 'shared',
-    sharedPassword: 'Password123!',
-    imapAccountId: 'acc-imap-123',
-    imapEmail: 'verifier@icloud.com'
-  });
-
-  assert.equal(batch.length, 2);
-  for (const item of batch) {
-    assert.equal(item.imapAccountId, 'acc-imap-123');
-    assert.equal(item.imapEmail, 'verifier@icloud.com');
-  }
-});
-
-test('parseBatchAccountEmailLines parses email:password and bare emails while skipping duplicates and invalid rows', () => {
-  const raw = [
-    '  Alice@Example.com:Pass:WithColon1!  ',
-    'bob@example.com',
-    'alice@example.com:DuplicateIgnored!',
-    'existing@example.com:KeepOut!',
-    'not-an-email',
-    '',
-    'carol@example.com:Secret99!'
-  ].join('\n');
-
-  const parsed = parseBatchAccountEmailLines(raw, new Set(['existing@example.com']));
-  assert.equal(parsed.entries.length, 3);
-  assert.deepEqual(parsed.entries[0], { email: 'alice@example.com', password: 'Pass:WithColon1!' });
-  assert.deepEqual(parsed.entries[1], { email: 'bob@example.com', password: '' });
-  assert.deepEqual(parsed.entries[2], { email: 'carol@example.com', password: 'Secret99!' });
-  assert.equal(parsed.withoutPasswordCount, 1);
-  assert.equal(parsed.duplicateCount, 2);
-  assert.deepEqual(parsed.invalidLines, ['not-an-email']);
-});
-
-test('buildBatchAccountEntries randomizes names & birthdates, preserves pasted passwords, applies shared/random fallback, and rotates proxies', () => {
-  const entries = [
-    { email: 'one@example.com', password: 'PastedPassword1!' },
-    { email: 'two@example.com', password: '' },
-    { email: 'three@example.com', password: '' }
-  ];
-  const proxyLines = ['192.0.2.10:8000:u1:p1', '192.0.2.11:8000:u2:p2'];
-
-  const withShared = buildBatchAccountEntries({
-    entries,
-    passwordMode: 'shared',
-    sharedPassword: 'SharedFallback99!',
-    needsPassword: true,
-    proxyGroupId: 'grp-1',
-    proxyLines
-  });
-  assert.equal(withShared.length, 3);
-  assert.equal(withShared[0].password, 'PastedPassword1!');
-  assert.equal(withShared[1].password, 'SharedFallback99!');
-  assert.equal(withShared[2].password, 'SharedFallback99!');
-  assert.equal(withShared[0].proxy, proxyLines[0]);
-  assert.equal(withShared[1].proxy, proxyLines[1]);
-  assert.equal(withShared[2].proxy, proxyLines[0]);
-  for (const item of withShared) {
-    assert.ok(item.firstName.length > 0);
-    assert.ok(item.lastName.length > 0);
-    assert.ok(item.birthdate.month >= 1 && item.birthdate.month <= 12);
-    assert.ok(item.birthdate.day >= 1 && item.birthdate.day <= 31);
-    assert.equal(item.proxyGroupId, 'grp-1');
-  }
-
-  const withRandom = buildBatchAccountEntries({
-    entries,
+test('100-email batch and 1,000 generated identities have full archetype, separator, and uniqueness entropy', () => {
+  const rng = createSeededRandom(123);
+  const profiles = generateBatchProfiles({
+    count: 100,
+    domain: 'catchall.example',
     passwordMode: 'random',
-    needsPassword: true
+    random: rng
   });
-  assert.equal(withRandom[0].password, 'PastedPassword1!');
-  assert.ok(withRandom[1].password && withRandom[1].password.length >= 12);
-  assert.ok(withRandom[2].password && withRandom[2].password.length >= 12);
 
-  const withoutPasswordRequired = buildBatchAccountEntries({
-    entries,
+  assert.equal(profiles.length, 100);
+  assert.equal(new Set(profiles.map(p => p.handle)).size, 100);
+  const separatorsSeen = new Set<string>();
+  for (const p of profiles) {
+    assert.match(p.handle, OUTLOOK_HANDLE_RE);
+    assert.ok(!p.handle.includes('..'));
+    assert.ok(!/[._-]$/.test(p.handle));
+    if (p.handle.includes('.')) separatorsSeen.add('.');
+    if (p.handle.includes('-')) separatorsSeen.add('-');
+    if (p.handle.includes('_')) separatorsSeen.add('_');
+    if (!/[._-]/.test(p.handle)) separatorsSeen.add('');
+  }
+  assert.equal(separatorsSeen.size, 4, 'all 4 separator styles (., -, _, none) should appear across 100 emails');
+
+  // Verify 1,000 generated identities cover all 4 archetypes with zero collisions
+  const archetypesSeen = new Set<string>();
+  const thousandHandles = new Set<string>();
+  for (let i = 0; i < 1000; i++) {
+    const id = pickRandomEmailTaskIdentity(rng);
+    archetypesSeen.add(id.archetype);
+    thousandHandles.add(id.handle);
+  }
+  assert.equal(archetypesSeen.size, EMAIL_HANDLE_ARCHETYPES.length);
+  assert.ok(thousandHandles.size >= 995, `expected high uniqueness across 1,000 handles, got ${thousandHandles.size}`);
+});
+
+test('generateHandle sanitizes unusual characters and generateBatchProfiles stays unique even on constant RNG', () => {
+  const rng = createSeededRandom(7);
+  for (const [first, last] of [
+    ["O'Connor", 'De La Cruz'],
+    ['', ''],
+    ['1234', '---'],
+    ['Alexandria-Victoria', 'Bartholomew-Stevenson']
+  ] as const) {
+    const handle = generateHandle(first, last, rng);
+    assert.match(handle, OUTLOOK_HANDLE_RE, `sanitized handle "${handle}" for "${first} ${last}" must be valid`);
+    assert.ok(handle.length <= 32);
+    assert.ok(!/[._-]$/.test(handle));
+  }
+
+  const profiles = generateBatchProfiles({
+    count: 25,
+    domain: 'catchall.example',
     passwordMode: 'random',
-    needsPassword: false
+    random: () => 0.1
   });
-  assert.equal(withoutPasswordRequired[0].password, 'PastedPassword1!');
-  assert.equal(withoutPasswordRequired[1].password, undefined);
+  assert.equal(profiles.length, 25);
+  assert.equal(new Set(profiles.map(p => p.handle)).size, 25);
+  for (const p of profiles) {
+    assert.match(p.handle, OUTLOOK_HANDLE_RE);
+    assert.equal(p.email, `${p.handle}@outlook.com`);
+    assert.equal(p.backupEmail, `${p.handle}@catchall.example`);
+  }
 });

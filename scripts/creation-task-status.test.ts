@@ -116,3 +116,44 @@ test('formatTaskOutcomeStatus, classifyHighLevelFailure, and formatSavedTaskStat
     'Proxy Error · Retrying (1/3)'
   );
 });
+
+test('a Microsoft risk block is labelled as the retailer blocking the machine, not the proxy', () => {
+  assert.equal(formatLiveTaskStage('blocked', 'Account creation has been blocked.'), 'Blocked by Microsoft');
+  assert.equal(formatLiveTaskStage('blocked_risk', 'blocked at stage: after_name'), 'Blocked by Microsoft');
+  assert.equal(
+    classifyHighLevelFailure('Account creation blocked at stage: after_name', 'blocked_risk', 'account'),
+    'Failed · Blocked by Microsoft'
+  );
+  assert.equal(
+    classifyHighLevelFailure('We detected some unusual activity and blocked the creation of this account', undefined, 'email'),
+    'Failed · Blocked by Microsoft'
+  );
+  // A warm-profile retry keeps the exit and says so instead of looking stuck...
+  assert.equal(
+    formatRetryTaskStatus({ nextAttempt: 2, maxAttempts: 3, rotateProxy: false, failureCode: 'blocked_risk' }),
+    'Blocked by Microsoft · Cooling Down (2/3)'
+  );
+  // ...while a strict-isolation retry is a new device on a new exit, and the row says that.
+  assert.equal(
+    formatRetryTaskStatus({ nextAttempt: 2, maxAttempts: 3, rotateProxy: true, failureCode: 'blocked_risk' }),
+    'Blocked by Microsoft · Rotating Proxy (2/3)'
+  );
+  assert.equal(
+    formatRetryTaskStatus({ nextAttempt: 2, maxAttempts: 3, rotateProxy: true, failureCode: 'captcha' }),
+    'Rotating Proxy · Retrying (2/3)'
+  );
+});
+
+test('signup diagnostics stay in the log viewer instead of the inline row status', () => {
+  for (const stage of [
+    'timing',
+    'stealth',
+    'stealth_warn',
+    'stealth_geo',
+    'stealth_geo_warn',
+    'birthday_scan',
+    'birthday_warn'
+  ]) {
+    assert.equal(formatLiveTaskStage(stage, 'whatever'), null, stage);
+  }
+});

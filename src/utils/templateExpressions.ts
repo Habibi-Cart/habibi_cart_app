@@ -70,18 +70,145 @@ export function evaluateExpression(expression: string, values: Readonly<Record<s
   return filled ? parsed.parts.map(p => typeof p === 'string' ? p : encodeReference(p, values)).join('') : '';
 }
 
+const isSpace = (ch: string) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v' || /\s/.test(ch);
+
+function skipSpacesForward(text: string, pos: number, end: number): number {
+  while (pos < end && isSpace(text[pos])) pos++;
+  return pos;
+}
+
+function skipSpacesBackward(text: string, start: number, pos: number): number {
+  while (pos > start && isSpace(text[pos - 1])) pos--;
+  return pos;
+}
+
+/** Match a literal prefix at `pos` (whitespace runs in literal match 0+ spaces). Returns end index or -1. */
+function matchLiteralAt(text: string, pos: number, end: number, literal: string): number {
+  let cursor = pos;
+  const tokens = literal.trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return skipSpacesForward(text, cursor, end);
+  if (isSpace(literal[0])) cursor = skipSpacesForward(text, cursor, end);
+  for (let i = 0; i < tokens.length; i++) {
+    if (i > 0) cursor = skipSpacesForward(text, cursor, end);
+    const token = tokens[i];
+    if (cursor + token.length > end || text.slice(cursor, cursor + token.length) !== token) return -1;
+    cursor += token.length;
+  }
+  if (isSpace(literal[literal.length - 1])) cursor = skipSpacesForward(text, cursor, end);
+  return cursor;
+}
+
+/** Match a literal suffix ending at `end` (whitespace runs in literal match 0+ spaces). Returns start index or -1. */
+function matchLiteralAtEnd(text: string, start: number, end: number, literal: string): number {
+  let cursor = end;
+  const tokens = literal.trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return skipSpacesBackward(text, start, cursor);
+  if (isSpace(literal[literal.length - 1])) cursor = skipSpacesBackward(text, start, cursor);
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    if (i < tokens.length - 1) cursor = skipSpacesBackward(text, start, cursor);
+    const token = tokens[i];
+    if (cursor - token.length < start || text.slice(cursor - token.length, cursor) !== token) return -1;
+    cursor -= token.length;
+  }
+  if (isSpace(literal[0])) cursor = skipSpacesBackward(text, start, cursor);
+  return cursor;
+}
+
+/** Find earliest occurrence of a separator literal inside `text[pos..end]`. Linear-time, zero backtracking ReDoS. */
+function findSeparator(text: string, pos: number, end: number, separator: string): { captureEnd: number; nextPos: number } | null {
+  const tokens = separator.trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) {
+    // Pure whitespace separator (e.g. "{first} {last}"): consume first non-empty token, then split on 1+ spaces.
+    const tokenStart = skipSpacesForward(text, pos, end);
+    let wsStart = tokenStart;
+    while (wsStart < end && !isSpace(text[wsStart])) wsStart++;
+    if (wsStart === tokenStart || wsStart >= end) return null;
+    const nextPos = skipSpacesForward(text, wsStart, end);
+    return { captureEnd: wsStart, nextPos };
+  }
+  const hasLeadingSpace = isSpace(separator[0]);
+  const hasTrailingSpace = isSpace(separator[separator.length - 1]);
+  const first = tokens[0];
+  let searchFrom = pos;
+  while (searchFrom <= end - first.length) {
+    const idx = text.indexOf(first, searchFrom);
+    if (idx === -1 || idx + first.length > end) return null;
+    let cursor = idx + first.length;
+    let ok = true;
+    for (let i = 1; i < tokens.length; i++) {
+      cursor = skipSpacesForward(text, cursor, end);
+      const token = tokens[i];
+      if (cursor + token.length > end || text.slice(cursor, cursor + token.length) !== token) {
+        ok = false;
+        break;
+      }
+      cursor += token.length;
+    }
+    if (ok) {
+      const captureEnd = hasLeadingSpace ? skipSpacesBackward(text, pos, idx) : idx;
+      const nextPos = hasTrailingSpace ? skipSpacesForward(text, cursor, end) : cursor;
+      return { captureEnd, nextPos };
+    }
+    searchFrom = idx + 1;
+  }
+  return null;
+}
+
 /** Field values read back from a column value. Generated fields and fixed values give nothing. */
 export function decodeExpression(expression: string, raw: string, preserveWhitespace = false): Array<[string, string]> {
   const parsed = parse(expression);
   const value = preserveWhitespace ? raw : raw.trim();
   if (parsed.kind === 'literal' || !value.trim()) return [];
   if (parsed.kind === 'reference') return GENERATED_FIELDS.has(parsed.reference.field) ? [] : [[parsed.reference.field, decodeReference(parsed.reference, value)]];
-  const refs = parsed.parts.filter((p): p is Reference => typeof p !== 'string');
-  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s*');
-  const regex = new RegExp(`^${parsed.parts.map(p => typeof p === 'string' ? escape(p) : '(.*?)').join('')}$`);
-  const match = value.match(regex);
-  if (!match) return [];
-  return refs.flatMap((ref, i) => GENERATED_FIELDS.has(ref.field) || !match[i + 1]?.trim() ? [] : [[ref.field, decodeReference(ref, preserveWhitespace ? match[i + 1] : match[i + 1].trim())] as [string, string]]);
+
+  const parts = parsed.parts;
+  let startIndex = 0;
+  let endIndex = parts.length;
+  let pos = 0;
+  let end = value.length;
+
+  if (startIndex < endIndex && typeof parts[startIndex] === 'string') {
+    const afterPrefix = matchLiteralAt(value, pos, end, parts[startIndex] as string);
+    if (afterPrefix < 0) return [];
+    pos = afterPrefix;
+    startIndex++;
+  }
+  if (endIndex > startIndex && typeof parts[endIndex - 1] === 'string') {
+    const beforeSuffix = matchLiteralAtEnd(value, pos, end, parts[endIndex - 1] as string);
+    if (beforeSuffix < 0) return [];
+    end = beforeSuffix;
+    endIndex--;
+  }
+
+  const refs: Reference[] = [];
+  const separators: string[] = [];
+  for (let i = startIndex; i < endIndex; i++) {
+    const part = parts[i];
+    if (typeof part === 'string') {
+      if (separators.length !== refs.length - 1) return [];
+      separators.push(part);
+    } else {
+      // Adjacent references without a separator cannot be unambiguously split.
+      if (refs.length > separators.length) return [];
+      refs.push(part);
+    }
+  }
+  if (!refs.length || separators.length !== refs.length - 1) return [];
+
+  const captures: string[] = [];
+  for (let i = 0; i < separators.length; i++) {
+    const found = findSeparator(value, pos, end, separators[i]);
+    if (!found) return [];
+    captures.push(value.slice(pos, found.captureEnd));
+    pos = found.nextPos;
+  }
+  captures.push(value.slice(pos, end));
+
+  return refs.flatMap((ref, i) => {
+    const captured = captures[i];
+    if (GENERATED_FIELDS.has(ref.field) || !captured?.trim()) return [];
+    return [[ref.field, decodeReference(ref, preserveWhitespace ? captured : captured.trim())] as [string, string]];
+  });
 }
 
 /** Profile fields an expression reads, for detecting card columns and coverage. */

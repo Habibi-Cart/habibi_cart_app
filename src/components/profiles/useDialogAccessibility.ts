@@ -1,23 +1,82 @@
 import { useEffect, useRef } from 'react';
+
+const FOCUSABLE_SELECTOR =
+  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])';
+
+const openDialogStack: HTMLDivElement[] = [];
+
+function focusDialogInitial(el: HTMLDivElement | null) {
+  if (!el) return;
+  const explicit = el.querySelector<HTMLElement>('[data-dialog-focus]');
+  if (explicit) {
+    explicit.focus();
+    return;
+  }
+  const first = [...el.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].find(
+    node => node.getClientRects().length > 0
+  );
+  if (first) {
+    first.focus();
+    return;
+  }
+  if (!el.hasAttribute('tabindex')) el.tabIndex = -1;
+  el.focus();
+}
+
 export function useDialogAccessibility(onClose: () => void, step?: number | string) {
   const ref = useRef<HTMLDivElement>(null);
-  const close = useRef(onClose); close.current = onClose;
+  const close = useRef(onClose);
+  close.current = onClose;
+
   useEffect(() => {
+    const current = ref.current;
+    if (!current) return;
     const previous = document.activeElement as HTMLElement | null;
-    ref.current?.querySelector<HTMLElement>('[data-dialog-focus]')?.focus();
+    openDialogStack.push(current);
+    focusDialogInitial(current);
+
     const handle = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { event.preventDefault(); close.current(); }
+      if (openDialogStack[openDialogStack.length - 1] !== current) return;
+      if (event.key === 'Escape') {
+        if (event.defaultPrevented) return;
+        event.preventDefault();
+        close.current();
+        return;
+      }
       if (event.key === 'Tab') {
-        const controls = [...(ref.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]') ?? [])].filter(el => el.getClientRects().length);
-        const first = controls[0], last = controls.at(-1);
-        if (event.shiftKey && (document.activeElement === first || !controls.includes(document.activeElement as HTMLElement))) { event.preventDefault(); last?.focus(); }
-        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+        const controls = [...current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+          el => el.getClientRects().length > 0
+        );
+        if (!controls.length) {
+          event.preventDefault();
+          current.focus();
+          return;
+        }
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (event.shiftKey && (active === first || !active || !controls.includes(active))) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && (active === last || !active || !controls.includes(active))) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
-    ref.current?.addEventListener('keydown', handle);
-    const current = ref.current;
-    return () => { current?.removeEventListener('keydown', handle); previous?.focus(); };
+
+    document.addEventListener('keydown', handle);
+    return () => {
+      document.removeEventListener('keydown', handle);
+      const idx = openDialogStack.lastIndexOf(current);
+      if (idx !== -1) openDialogStack.splice(idx, 1);
+      previous?.focus();
+    };
   }, []);
-  useEffect(() => { ref.current?.querySelector<HTMLElement>('[data-dialog-focus]')?.focus(); }, [step]);
+
+  useEffect(() => {
+    focusDialogInitial(ref.current);
+  }, [step]);
+
   return ref;
 }

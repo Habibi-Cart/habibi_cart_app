@@ -43,12 +43,51 @@ async function track({ carrier, tracking }) {
   await context.clearPermissions();
   const page = await context.newPage();
   page.on('popup', popup => void popup.close());
+  const net = require('node:net');
+  const isPrivateIp = ip => {
+    if (net.isIPv4(ip)) {
+      const p = ip.split('.').map(Number);
+      return p[0] === 0 || p[0] === 10 || p[0] === 127 || (p[0] === 100 && p[1] >= 64 && p[1] <= 127)
+        || (p[0] === 169 && p[1] === 254) || (p[0] === 172 && p[1] >= 16 && p[1] <= 31)
+        || (p[0] === 192 && p[1] === 168) || p[0] >= 224;
+    }
+    if (net.isIPv6(ip)) {
+      const lower = ip.toLowerCase().split('%')[0];
+      if (lower === '::' || lower === '::1') return true;
+      if (lower.startsWith('::ffff:')) {
+        const tail = lower.slice(7);
+        if (net.isIPv4(tail)) return isPrivateIp(tail);
+        const m = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+        if (!m) return true;
+        const hi = parseInt(m[1], 16), lo = parseInt(m[2], 16);
+        return isPrivateIp(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+      }
+      const first = parseInt(lower.split(':')[0] || '0', 16);
+      return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xff00) === 0xff00;
+    }
+    return false;
+  };
+  const isSafeSubresource = (raw, resourceType) => {
+    let u;
+    try { u = new URL(raw); } catch { return false; }
+    if ((u.protocol === 'data:' || u.protocol === 'blob:') && resourceType !== 'document') return true;
+    if (u.protocol !== 'https:' && u.protocol !== 'wss:') return false;
+    if (u.username || u.password) return false;
+    const host = u.hostname.toLowerCase().replace(/\.+$/, '');
+    const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+    if (!bare || bare === 'localhost' || bare.endsWith('.localhost') || bare.endsWith('.local') || bare.endsWith('.internal') || bare.endsWith('.lan') || !bare.includes('.')) return false;
+    if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(bare)) return false;
+    if (net.isIP(bare) && isPrivateIp(bare)) return false;
+    return true;
+  };
   await context.route('**/*', route => {
     const request = route.request();
     if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
-      try { const u = new URL(request.url()); if (u.protocol !== 'https:' || !hosts[carrier].includes(u.hostname)) return route.abort(); }
+      try { const u = new URL(request.url()); if (u.protocol !== 'https:' || u.username || u.password || !hosts[carrier].includes(u.hostname)) return route.abort(); }
       catch { return route.abort(); }
+      return route.continue();
     }
+    if (!isSafeSubresource(request.url(), request.resourceType())) return route.abort();
     return route.continue();
   });
   let latest, apiRefused = false, release;

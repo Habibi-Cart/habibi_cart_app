@@ -10,9 +10,10 @@ export function validSecondaryAddress(line: string, unitConfirmed = false): bool
   if (!line.trim()) return true;
   if (unitConfirmed && isBareUnitIdentifier(line)) return true;
   const label = '(?:Apt|Apartment|Unit|#|Ste|Suite|Lvl|Level|Fl|Floor|Bldg|Building|Rm|Room|Dept|Department)';
+  const standalone = '(?:Front|Frnt|Rear|Side|Upper|Uppr|Lower|Lowr|Basement|Bsmt|Lobby|Lbby|Penthouse|Ph)\\.?(?=[\\s,;]|$)';
   const unit = `${label}\\.?\\s*(?:[:,-]\\s*)?[a-z0-9][a-z0-9\\/-]*(?=[\\s,;]|$)`;
   const careOf = `(?:C\\s*/\\s*O|Care\\s+of)\\s+[\\p{L}\\p{M}][\\p{L}\\p{M}\\s.'’\\-]*?(?=$|[,;]|\\s+${label}\\.?\\s*[a-z0-9])`;
-  const token = new RegExp(`^(?:${unit}|${careOf})`, 'iu');
+  const token = new RegExp(`^(?:${unit}|${standalone}|${careOf})`, 'iu');
   let rest = line.trim();
   while (rest) {
     const match = rest.match(token);

@@ -278,12 +278,13 @@ export function assessPreview(drafts: readonly Profile[], existing: readonly Pro
 export function draftCommitErrors(drafts: readonly Profile[], existing: readonly Profile[], groupId: string, cards: readonly CardReference[], before: readonly Profile[] = existing): string[] {
   const errors: string[] = [];
   const ids = new Set(drafts.map(p => p.id));
-  try { assertUniqueGeneratedAddresses(drafts.filter(p => p.status !== 'incomplete'), existing.filter(p => !ids.has(p.id)), { allowConfirmedManualDuplicates: true }); } catch (e) { errors.push((e as Error).message); }
-  if (ids.size !== drafts.length) errors.push('Draft profile identifiers must be unique.');
   const others = existing.filter(p => !ids.has(p.id));
-  const seenNames = new Set(others.filter(p => p.groupId === groupId).map(p => p.profileName.trim().toLowerCase()));
+  const groupOthers = others.filter(p => p.groupId === groupId);
+  try { assertUniqueGeneratedAddresses(drafts.filter(p => p.status !== 'incomplete'), drafts.every(p => !!p.sourceAddressId) ? groupOthers : others, { allowConfirmedManualDuplicates: true }); } catch (e) { errors.push((e as Error).message); }
+  if (ids.size !== drafts.length) errors.push('Draft profile identifiers must be unique.');
+  const seenNames = new Set(groupOthers.map(p => p.profileName.trim().toLowerCase()));
   for (const p of drafts) {
-    if (p.status !== 'incomplete') errors.push(...addressCardReuseIssues(p, [...others, ...drafts], existing.find(original => original.id === p.id)).map(reason => `${p.profileName || 'Unnamed profile'}: ${reason}`));
+    if (p.status !== 'incomplete') errors.push(...addressCardReuseIssues(p, [...groupOthers, ...drafts], existing.find(original => original.id === p.id)).map(reason => `${p.profileName || 'Unnamed profile'}: ${reason}`));
     errors.push(...prepareProfileSave(p, cards, before.find(original => original.id === p.id)).errors.map(reason => `${p.profileName || 'Unnamed profile'}: ${reason}`));
     const name = p.profileName.trim().toLowerCase();
     if (name && seenNames.has(name)) errors.push(`Profile name "${p.profileName}" is already used in this group. Rename the draft and try again.`);

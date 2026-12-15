@@ -92,3 +92,17 @@ test('a successful exit can be cleared and bad payloads degrade to empty', () =>
   assert.equal(normalizeProxyKey(null), '');
   assert.equal(recordProxyDenial('', storage), 0);
 });
+
+test('per-retailer scope keeps denied exit proxies isolated between retailers', () => {
+  const storage = new MemoryStorage();
+  const second = '203.0.113.44:9001:user:pass';
+  recordProxyDenial(line, storage, 'target');
+  recordProxyDenial(second, storage, 'walmart');
+  assert.equal(isProxyDeniedToday(line, storage, 'target'), true);
+  assert.equal(isProxyDeniedToday(line, storage, 'walmart'), false);
+  assert.deepEqual(recentlyDeniedProxies(storage, Date.now(), 'target'), [line]);
+  assert.deepEqual(recentlyDeniedProxies(storage, Date.now(), 'walmart'), [second]);
+  clearProxyDenial(line, storage, 'target');
+  assert.equal(isProxyDeniedToday(line, storage, 'target'), false);
+  assert.equal(isProxyDeniedToday(second, storage, 'walmart'), true);
+});

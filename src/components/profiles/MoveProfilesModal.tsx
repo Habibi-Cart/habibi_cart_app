@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { X, FolderInput, CopyPlus, AlertTriangle, WandSparkles, FolderPlus } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { autoRenames, firstLastName, moveNameConflicts, moveNameErrors } from '../../utils/profileMove';
 import { PRESET_COLORS } from '../groups/groupActions';
@@ -14,7 +15,15 @@ export const MoveProfilesModal: React.FC = () => {
 
 /** Move or copy profiles to another group, resolving profile names already used there. */
 const TransferForm: React.FC<{ ids: string[]; mode: 'move' | 'copy'; sourceGroupId: string }> = ({ ids, mode: initialMode, sourceGroupId }) => {
-  const { profiles, groups, moveProfilesToGroup, copyProfilesToGroup, addGroup, showToast, setProfileTransfer } = useProfileStore();
+  const { profiles, groups, moveProfilesToGroup, copyProfilesToGroup, addGroup, showToast, setProfileTransfer } = useProfileStore(useShallow(s => ({
+    profiles: s.profiles,
+    groups: s.groups,
+    moveProfilesToGroup: s.moveProfilesToGroup,
+    copyProfilesToGroup: s.copyProfilesToGroup,
+    addGroup: s.addGroup,
+    showToast: s.showToast,
+    setProfileTransfer: s.setProfileTransfer
+  })));
   const onClose = () => setProfileTransfer(null);
   const [mode, setMode] = useState(initialMode);
   const destinations = groups.filter(g => g.id !== sourceGroupId);

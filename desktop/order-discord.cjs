@@ -2,7 +2,7 @@ const { createHash } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { sourceProductLink, approvedUrl } = require('./product-photos.cjs');
 const { retailerName } = require('./order-retailers.cjs');
-const DISCORD_EVIDENCE_VERSION = 10;
+const DISCORD_EVIDENCE_VERSION = 11;
 const uncertainRecipient = 'Discord recipient is uncertain; link requires review';
 const hash = value => createHash('sha256').update(value).digest('hex');
 const snowflake = value => typeof value === 'string' && /^[0-9]{17,20}$/.test(value);
@@ -11,11 +11,11 @@ class DiscordOrdersError extends Error {}
 const clean = value => String(value ?? '').replace(/\|\||\*\*|__/g, '').replace(/\[([^\]]+)\]\(https?:\/\/[^\s)]+\)/g, '$1')
   .replace(/https?:\/\/\S+/gi, '[link omitted]').replace(/\b[^\s:]+:\d{2,5}:[^\s:]+:[^\s]+/g, '[credentials omitted]')
   .replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 500);
-const email = value => clean(value).match(/^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i)?.[0]?.toLowerCase();
+const email = value => clean(value).replace(/^<([^<>]+)>$/, '$1').match(/^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i)?.[0]?.toLowerCase();
 function profileRecipient(value) {
   const profile = clean(value);
   // Shikari includes the account label after the address, e.g. buyer@example.test (Joseph).
-  const labeled = profile.match(/^(\S+)\s+\([^@]+\)$/);
+  const labeled = profile.match(/^<?(\S+?)>?\s+\([^@]+\)$/);
   return email(labeled?.[1] ?? profile);
 }
 
@@ -42,19 +42,27 @@ function parseDiscordMessages(message, channel) {
   if (!embeds.length && plain) {
     const lines = plain.split(/\r?\n/), fields = [];
     for (let i = 0; i < lines.length; i++) {
-      const m = lines[i].trim().match(/^(Site|Profile|Email|Order ID|Quantity(?: \(\d+\))?|Product(?: \(\d+\))?|Price(?: \(\d+\))?|Order Total|Reason)\s*:\s*(.*)$/i);
+      const m = lines[i].trim().match(/^(Site|Profile|Email|Account|Order ID|Order (?:Number|#)|(?:Quantity|Qty)(?: \(\d+\))?|Product(?: \(\d+\))?|Price(?: \(\d+\))?|Order Total|Reason)\s*:\s*(.*)$/i);
       if (m) fields.push({ name: m[1], value: m[2] || lines[++i] });
-      else if (/^(Site|Profile|Email|Order ID|Quantity(?: \(\d+\))?|Product(?: \(\d+\))?|Price(?: \(\d+\))?|Order Total|Reason)$/i.test(lines[i].trim())) fields.push({ name: lines[i].trim(), value: lines[++i] });
+      else if (/^(Site|Profile|Email|Account|Order ID|Order (?:Number|#)|(?:Quantity|Qty)(?: \(\d+\))?|Product(?: \(\d+\))?|Price(?: \(\d+\))?|Order Total|Reason)$/i.test(lines[i].trim())) fields.push({ name: lines[i].trim(), value: lines[++i] });
     }
     embeds.push({ title: lines.find(line => line.trim()) || '', fields });
   }
   return embeds.map((embed, index) => {
     const title = clean(embed.title), fields = new Map();
     for (const field of (Array.isArray(embed.fields) ? embed.fields : []).slice(0, 100)) {
-      const name = clean(field.name).toLowerCase().replace(/^order (?:number|#)$/, 'order id');
-      if (/^(site|status|profile|email|order id|order total|reason|quantity(?: \(\d+\))?|product(?: \(\d+\))?|price(?: \(\d+\))?)$/.test(name)) fields.set(name, clean(field.value));
+      const rawName = clean(field.name).toLowerCase();
+      const name = rawName
+        .replace(/^order (?:number|#)$/, 'order id')
+        .replace(/^qty((?: \(\d+\))?)$/, 'quantity$1')
+        .replace(/^(?:account|checkout|customer|buyer) email$|^mail$/, 'email');
+      if (/^(site|status|profile|email|order id|order total|reason|quantity(?: \(\d+\))?|product(?: \(\d+\))?|price(?: \(\d+\))?)$/.test(name)) {
+        if (name !== 'email' || !fields.has('email')) fields.set(name, clean(field.value));
+      } else if (rawName === 'account' && !fields.has('email') && email(field.value)) {
+        fields.set('email', clean(field.value));
+      }
     }
-    const site = fields.get('site') || '', rawNumber = fields.get('order id');
+    const site = fields.get('site') || '', rawNumber = fields.get('order id')?.replace(/^#+\s*/, '');
     const orderNumber = rawNumber && /^[A-Z0-9][A-Z0-9-]{3,59}$/i.test(rawNumber) && /\d/.test(rawNumber) ? rawNumber : '';
     const statusText = [title, clean(message.content), clean(fields.get('status'))].join('\n');
     const kind = /cancel(?:ed|led)/i.test(statusText) ? 'canceled' : /declin(?:ed|e)|payment failed|card rejected/i.test(statusText) ? 'declined'
@@ -80,6 +88,25 @@ function parseDiscordMessages(message, channel) {
       const suffix = key.slice(7), qty = fields.get('quantity' + suffix), unitPrice = price(fields.get('price' + suffix));
       return { name, quantity: /^[1-9]\d{0,4}$/.test(qty ?? '') ? Number(qty) : undefined, unitPrice };
     });
+    // Multi-item bot embeds often list lines under a plural "Products" field (e.g. "2x Item Name - 59.99").
+    if (!products.length) {
+      const multiField = (Array.isArray(embed.fields) ? embed.fields : []).find(f => clean(f.name).toLowerCase() === 'products');
+      if (multiField && typeof multiField.value === 'string') {
+        for (const rawLine of multiField.value.slice(0, 6000).split(/\r?\n/).slice(0, 30)) {
+          const line = clean(rawLine);
+          if (!line) continue;
+          const m = line.match(/^(?:([1-9]\d{0,3})\s*x\s+)?(.+?)(?:\s+-\s+((?:USD|CAD|GBP|EUR|AUD|\$)?\s*\d{1,8}(?:\.\d{1,2})?))?$/i);
+          const itemName = m?.[2]?.trim();
+          if (itemName && /[a-z]/i.test(itemName)) {
+            products.push({
+              name: itemName,
+              quantity: m?.[1] ? Number(m[1]) : undefined,
+              unitPrice: m?.[3] ? price(m[3].trim()) : undefined
+            });
+          }
+        }
+      }
+    }
     // Shikari puts the product link in the description, outside the labelled fields.
     if (!products.length) {
       const product = String(embed.description ?? '').match(/\[([^\]]{2,300})\]\(https?:\/\//)?.[1];
@@ -87,10 +114,11 @@ function parseDiscordMessages(message, channel) {
     }
     for (const product of products) {
       const field = (embed.fields ?? []).find(f => /^product(?: \(\d+\))?$/i.test(f.name ?? '') && clean(f.value) === product.name);
-      const link = sourceProductLink(field?.value || (products.length === 1 ? embed.description : ''), retailer);
+      const link = sourceProductLink(field?.value || (products.length === 1 ? `${embed.description ?? ''}\n${embed.url ?? ''}` : ''), retailer);
       if (link) Object.assign(product, link);
-      if (products.length === 1 && link && embed.image?.url) {
-        try { product.imageUrl = approvedUrl(embed.image.url, true).href; } catch { /* Only public retailer images are retained. */ }
+      const mediaUrl = embed.image?.url || embed.thumbnail?.url;
+      if (products.length === 1 && mediaUrl) {
+        try { product.imageUrl = approvedUrl(mediaUrl, true).href; } catch { /* Only public retailer images are retained. */ }
       }
     }
     const currencies = new Set(products.map(p => p.unitPrice?.currency));

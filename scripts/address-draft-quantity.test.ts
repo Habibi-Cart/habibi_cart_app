@@ -30,11 +30,14 @@ for(const [label,addresses,perAddress] of [
 const input=(apartment=false)=>source('source',apartment);
 function config(apartment=false,count=30){const c=withWizardNameControls(createAddressJigConfiguration(group.id,17),true);c.addressJigs={...c.addressJigs!,addresses:[input(apartment)],perAddress:count,allowAdvanced:true};c.quantity=count;return c;}
 const generate=(c=config(),existing:any[]=[])=>generateConfiguredProfiles(c,[group],[],existing,seededRandom(22));
-test('advanced house families contain every approved descriptor without claiming verification',()=>{
+test('advanced house families contain residential descriptors by default and allow opt-in commercial tags without claiming verification',()=>{
  const pool=addressDraftFormats(input(),{},true).candidates;
- for(const label of ['Floor 1','Floor 2','Floor A','Floor B','FL 1','FL 2','FL A','FL B','Level 1','Level A','Level B','Building A','Building B','BLDG A','Suite 1','Suite A','STE 1']){
-  assert.ok(pool.some(a=>a.address2===label));assert.ok(pool.some(a=>a.address1.endsWith(' '+label)&&!a.address2));
+ for(const label of ['Floor 1','Floor 2','Floor 3','Floor A','Floor B','Floor C','FL 1','FL 2','FL 3','FL A','FL B','FL C','Rear','Front','Side','Upper','Lower','Basement','Building A','Building B','BLDG A','Room A','Room B','RM A']){
+  assert.ok(pool.some(a=>a.address2===label),`expected Line 2 label ${label}`);assert.ok(pool.some(a=>a.address1.endsWith(' '+label)&&!a.address2),`expected Line 1 label ${label}`);
  }
+ assert.ok(!pool.some(a=>/Suite|STE|Level/.test(a.address2)),'commercial Suite and non-USPS Level stay off by default for houses');
+ const optIn=addressDraftFormats(input(),{descriptorFamilies:['floor','level','building','suite','room']},true).candidates;
+ for(const label of ['Level 1','Level A','Level B','Suite 1','Suite A','STE 1'])assert.ok(optIn.some(a=>a.address2===label));
  assert.ok(pool.filter(a=>a.synthetic).every(a=>a.mode==='advanced'&&/Hypothetical.*not confirmed/.test(a.description)));
  const rows=generate();assert.ok(new Set(rows.filter(p=>p.syntheticAddressDescriptor).map(p=>p.addressJigDescription)).size>15);
  assert.ok(rows.filter(p=>p.syntheticAddressDescriptor).every(p=>p.addressAdvancedConfirmed&&p.unverifiedFields?.includes('address')));
@@ -43,7 +46,7 @@ test('advanced generation is configurable and never applied to supplied secondar
  assert.ok(addressDraftFormats(input(),{},false).candidates.every(a=>!a.synthetic));
  assert.ok(addressDraftFormats(input(),{allowSyntheticDescriptors:false},true).candidates.every(a=>!a.synthetic));
  const restricted=addressDraftFormats(input(),{descriptorFamilies:['floor'],maxFloors:1,addUnitToLine1:false},true).candidates.filter(a=>a.synthetic);
- assert.ok(restricted.length);assert.ok(restricted.every(a=>/^(Floor|FL) (1|A|B)$/.test(a.address2)));
+ assert.ok(restricted.length);assert.ok(restricted.every(a=>/^(Floor|FL) (1|A|B|C)$/.test(a.address2)));
  for(const secondary of ['Floor A','Suite 7','Building B Apartment 320','Leave at blue door'])assert.ok(addressDraftFormats({...input(),address2:secondary},{},true).candidates.every(a=>!a.synthetic));
 });
 for(const unit of ['320','00320A','4B'])test('apartment identifier, type context and leading zeros survive every supported format: '+unit,()=>{
@@ -55,16 +58,16 @@ for(const unit of ['320','00320A','4B'])test('apartment identifier, type context
 });
 test('apartments use distinct representations first, then explicit reuse to fill every slot',()=>{
  const c=config(true),plan=planSavedAddressJigs(c.addressJigs!,[]),keys=plan.rows.map(r=>r.jig.representation!.key),capacity=plan.distinct!;
- assert.equal(capacity,16);assert.equal(new Set(keys.slice(0,capacity)).size,capacity);
+ assert.equal(capacity,20);assert.equal(new Set(keys.slice(0,capacity)).size,capacity);
  assert.ok(plan.rows.slice(0,capacity).every(r=>!r.jig.representation?.reused));assert.ok(plan.rows.slice(capacity).every(r=>r.jig.representation?.reused));
- assert.equal(plan.reused,14);assert.equal(new Set(keys).size,16);assert.equal(plan.total,30);
+ assert.equal(plan.reused,10);assert.equal(new Set(keys).size,20);assert.equal(plan.total,30);
  const rows=generate(c);assert.deepEqual(draftCommitErrors(rows,[],group.id,[]),[]);assert.ok(assessPreview(rows,[],group.id).exact.length);
  assert.ok(assessPreview(rows,[],group.id).exact.some(m=>m.field==='address'));
 });
 test('saved representations are deferred until all unused formats are consumed, including across groups',()=>{
  const first=generate(config(true,5));const plan=planSavedAddressJigs(config(true).addressJigs!,first.map(p=>({...p,groupId:'other'})));
- const used=new Set(first.map(shippingVariantKey));assert.ok(plan.rows.slice(0,11).every(r=>!used.has(r.jig.representation!.key)));
- assert.ok(plan.rows.slice(11).every(r=>r.jig.representation?.reused));assert.equal(plan.total,30);
+ const used=new Set(first.map(shippingVariantKey));assert.ok(plan.rows.slice(0,15).every(r=>!used.has(r.jig.representation!.key)));
+ assert.ok(plan.rows.slice(15).every(r=>r.jig.representation?.reused));assert.equal(plan.total,30);
  const all=generate(config(true));assert.equal(planSavedAddressJigs(config(true).addressJigs!,all).reused,30);
 });
 test('reused formats never authorize a different apartment, street or forged advanced consent',()=>{
@@ -123,7 +126,7 @@ test('manual correction and cancel preserve the new provenance without editing t
 });
 test('overlapping saved sources report global formatting availability without losing source associations',()=>{
  const c=config(true);c.addressJigs!.addresses.push({...input(true),id:'overlap'});c.quantity=60;
- const plan=planSavedAddressJigs(c.addressJigs!,[]);assert.equal(plan.total,60);assert.equal(plan.distinct,16);assert.equal(plan.reused,44);
+ const plan=planSavedAddressJigs(c.addressJigs!,[]);assert.equal(plan.total,60);assert.equal(plan.distinct,20);assert.equal(plan.reused,40);
  const rows=generate(c);assert.equal(rows.filter(p=>p.sourceAddressId==='overlap').length,30);assert.deepEqual(draftCommitErrors(rows,[],group.id,[]),[]);
 });
 test('address-specific cards and authorized rotation retain payer authority and reject stale Preview commits',()=>{

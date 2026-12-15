@@ -44,8 +44,12 @@ test('last names always swap to a different surname sharing the initial', () => 
 test('an unknown first name falls back to an initial swap, never crashing', () => {
   const out = jigFirstName('Zephyrus', 0, 'family');
   assert.equal(out[0].toLowerCase(), 'z');
-  // A first name with no pool coverage is left unchanged rather than invented wrongly.
-  assert.equal(jigFirstName('Xyla', 0, 'family').toLowerCase(), 'xyla');
+  assert.notEqual(out.toLowerCase(), 'zephyrus');
+  // Full A–Z pool covers X as well; only a letter with no pool entries stays unchanged.
+  const xOut = jigFirstName('Xyla', 0, 'family');
+  assert.equal(xOut[0].toLowerCase(), 'x');
+  assert.notEqual(xOut.toLowerCase(), 'xyla');
+  assert.equal(jigFirstName('Ølaf', 0, 'family').toLowerCase(), 'ølaf');
 });
 
 test('jigName is deterministic by index and jigs both parts', () => {

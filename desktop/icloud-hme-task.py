@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import random
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -183,6 +184,11 @@ def _firefox_prefs() -> dict:
     }
 
 
+def reveal_position(slot_index: int = 0) -> tuple[int, int]:
+    slot = max(0, int(slot_index or 0)) % 4
+    return (100 + slot * 52, 80 + slot * 40)
+
+
 if sys.platform == "win32":
     from ctypes import wintypes
 
@@ -203,9 +209,10 @@ if sys.platform == "win32":
     class BrowserWindowController:
         """Parks headed Firefox off-screen while hidden on Windows, with instant Show Browser reveal."""
 
-        def __init__(self, hide_initially: bool, show_signal_path: str | None = None):
+        def __init__(self, hide_initially: bool, show_signal_path: str | None = None, slot_index: int = 0):
             self.is_hidden = bool(hide_initially)
             self.show_signal_path = show_signal_path
+            self.slot_index = max(0, int(slot_index or 0))
             self._stop_event = threading.Event()
             self._thread = None
             self._managed_hwnds: set[int] = set()
@@ -221,16 +228,18 @@ if sys.platform == "win32":
             if self._thread is not None:
                 self._thread.join(timeout=1.5)
 
-        def reveal(self):
+        def reveal(self, force: bool = False):
             with self._lock:
                 was_hidden = self.is_hidden
                 self.is_hidden = False
                 hwnds = list(self._managed_hwnds)
-            if not hwnds:
-                hwnds = self._find_child_windows()
+            if not hwnds or force:
+                found = self._find_child_windows()
+                if found:
+                    hwnds = list(dict.fromkeys([*hwnds, *found]))
             for hwnd in hwnds:
                 self._show_hwnd(hwnd)
-            if was_hidden:
+            if was_hidden or force:
                 report_status("browser_shown", "Browser window opened on screen.")
 
         def _descendant_pids(self) -> set[int]:
@@ -308,26 +317,42 @@ if sys.platform == "win32":
             GWL_EXSTYLE = -20
             WS_EX_TOOLWINDOW = 0x00000080
             WS_EX_APPWINDOW = 0x00040000
+            SW_HIDE = 0
+            SW_SHOWNORMAL = 1
             SW_RESTORE = 9
+            HWND_TOPMOST = -1
+            HWND_NOTOPMOST = -2
             SWP_NOSIZE = 0x0001
             SWP_SHOWWINDOW = 0x0040
             SWP_FRAMECHANGED = 0x0020
+            x, y = reveal_position(self.slot_index)
             ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             new_style = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
             if new_style != ex_style:
+                user32.ShowWindow(hwnd, SW_HIDE)
                 user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+            user32.ShowWindow(hwnd, SW_SHOWNORMAL)
             user32.ShowWindow(hwnd, SW_RESTORE)
             user32.SetWindowPos(
-                hwnd, 0, 100, 80, 0, 0,
+                hwnd, HWND_TOPMOST, x, y, 0, 0,
                 SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
             )
+            user32.SetWindowPos(
+                hwnd, HWND_NOTOPMOST, x, y, 0, 0,
+                SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            )
+            user32.BringWindowToTop(hwnd)
             user32.SetForegroundWindow(hwnd)
 
         def _watch_loop(self):
             while not self._stop_event.is_set():
                 try:
-                    if self.is_hidden and self.show_signal_path and Path(self.show_signal_path).exists():
-                        self.reveal()
+                    if self.show_signal_path and Path(self.show_signal_path).exists():
+                        try:
+                            Path(self.show_signal_path).unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        self.reveal(force=True)
                     if self.is_hidden:
                         hwnds = self._find_child_windows()
                         with self._lock:
@@ -342,17 +367,92 @@ if sys.platform == "win32":
                 self._stop_event.wait(0.08 if self.is_hidden else 0.35)
 else:
     class BrowserWindowController:
-        def __init__(self, hide_initially: bool, show_signal_path: str | None = None):
+        def __init__(self, hide_initially: bool, show_signal_path: str | None = None, slot_index: int = 0):
             self.is_hidden = bool(hide_initially)
             self.show_signal_path = show_signal_path
+            self.slot_index = max(0, int(slot_index or 0))
+            self._stop_event = threading.Event()
+            self._thread = None
+            self._root_pid = os.getpid()
+
+        def _darwin_descendant_pids(self) -> list[int]:
+            try:
+                out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True, timeout=2)
+                children: dict[int, list[int]] = {}
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                        children.setdefault(int(parts[1]), []).append(int(parts[0]))
+                found: list[int] = []
+                stack = [self._root_pid]
+                seen = {self._root_pid}
+                while stack:
+                    pid = stack.pop()
+                    for child in children.get(pid, ()):
+                        if child not in seen:
+                            seen.add(child)
+                            found.append(child)
+                            stack.append(child)
+                return found
+            except Exception:
+                return []
+
+        def _darwin_set_visibility(self, visible: bool):
+            pids = self._darwin_descendant_pids()
+            if not pids:
+                return
+            x, y = reveal_position(self.slot_index)
+            pid_list = ",".join(str(p) for p in pids)
+            script = (
+                f'tell application "System Events"\n'
+                f'  repeat with p in (every application process whose unix id is in {{{pid_list}}})\n'
+                + (
+                    f'    set visible of p to true\n'
+                    f'    set frontmost of p to true\n'
+                    f'    try\n      set position of front window of p to {{{x}, {y}}}\n    end try\n'
+                    if visible
+                    else '    set visible of p to false\n'
+                )
+                + '  end repeat\nend tell'
+            )
+            try:
+                subprocess.run(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            except Exception:
+                pass
 
         def start(self):
-            pass
+            if sys.platform != "darwin":
+                return
+            self._thread = threading.Thread(target=self._watch_loop, daemon=True)
+            self._thread.start()
 
         def stop(self):
-            pass
+            self._stop_event.set()
+            if self._thread is not None:
+                self._thread.join(timeout=1.5)
 
-        def reveal(self):
+        def reveal(self, force: bool = False):
+            was_hidden = self.is_hidden
+            self.is_hidden = False
+            if sys.platform == "darwin":
+                self._darwin_set_visibility(True)
+            if was_hidden or force:
+                report_status("browser_shown", "Browser window opened on screen.")
+
+        def _watch_loop(self):
+            while not self._stop_event.is_set():
+                try:
+                    if self.show_signal_path and Path(self.show_signal_path).exists():
+                        try:
+                            Path(self.show_signal_path).unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        self.reveal(force=True)
+                    if self.is_hidden and sys.platform == "darwin":
+                        self._darwin_set_visibility(False)
+                except Exception:
+                    pass
+                self._stop_event.wait(0.15 if self.is_hidden else 0.4)
             self.is_hidden = False
 
 
@@ -1105,9 +1205,11 @@ def run_icloud_hme(config: dict):
     if not email or not password:
         raise ValueError("Apple iCloud account requires both email and password.")
 
+    slot_index = max(0, int(config.get("slotIndex") or 0))
     window_ctrl = BrowserWindowController(
-        hide_initially=(sys.platform == "win32" and hide_browser),
+        hide_initially=(sys.platform in ("win32", "darwin") and hide_browser),
         show_signal_path=show_signal_path,
+        slot_index=slot_index,
     )
     window_ctrl.start()
 
@@ -1115,7 +1217,9 @@ def run_icloud_hme(config: dict):
     handle = None
     try:
         report_status("starting", f"Launching browser for {email}...")
-        kind, handle, ctx = _enter_browser(proxy_config, profile_dir, hide_browser, seed=_seed_for(account_id))
+        # On macOS launch headed and hide via System Events so Show Browser can reveal the window.
+        pw_hide = False if sys.platform == "darwin" else hide_browser
+        kind, handle, ctx = _enter_browser(proxy_config, profile_dir, pw_hide, seed=_seed_for(account_id))
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
         _ensure_signed_in(page, email, password, two_fa_code_path)
@@ -1130,10 +1234,18 @@ def run_icloud_hme(config: dict):
                     f"Cooldown for {_format_wait(wait_sec)} — next HME at {next_at} ({hourly_count}/{MAX_PER_HOUR} this hour).",
                 )
                 deadline = time.monotonic() + wait_sec
+                last_heartbeat = time.monotonic()
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
+                    # Periodic 60s heartbeat keeps the desktop silence watchdog alive across 60m Apple cooldowns.
+                    if time.monotonic() - last_heartbeat >= 60.0:
+                        last_heartbeat = time.monotonic()
+                        report_status(
+                            "cooldown",
+                            f"Cooldown active ({_format_wait(remaining)} left) — next HME at {next_at} ({hourly_count}/{MAX_PER_HOUR} this hour).",
+                        )
                     _safe_wait(page, int(min(1000, max(200, remaining * 1000))))
 
             try:
@@ -1152,8 +1264,15 @@ def run_icloud_hme(config: dict):
                         f"Apple rate limit reached — cooldown for {_format_wait(backoff)}, next HME at {next_at}.",
                     )
                     end_backoff = time.monotonic() + backoff
+                    last_heartbeat = time.monotonic()
                     while time.monotonic() < end_backoff:
                         rem = end_backoff - time.monotonic()
+                        if time.monotonic() - last_heartbeat >= 60.0:
+                            last_heartbeat = time.monotonic()
+                            report_status(
+                                "cooldown",
+                                f"Apple rate-limit cooldown ({_format_wait(rem)} left) — next HME at {next_at}.",
+                            )
                         _safe_wait(page, int(min(1000, max(200, rem * 1000))))
                     continue
                 raise
@@ -1175,18 +1294,27 @@ def run_icloud_hme(config: dict):
 
 def main():
     parser = argparse.ArgumentParser(description="Apple iCloud+ Hide My Email worker")
-    parser.add_argument("--config", required=True, help="Path to JSON task configuration file")
+    parser.add_argument("--config", help="Path to JSON task configuration file")
     args = parser.parse_args()
 
-    cfg_path = Path(args.config)
-    if not cfg_path.exists():
-        report_status("error", "Missing iCloud Hide My Email task config.")
-        sys.exit(1)
+    config = {}
+    if args.config and Path(args.config).exists():
+        try:
+            config = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        except Exception as exc:
+            report_status("error", f"Could not read config: {exc}")
+            sys.exit(1)
+    elif not sys.stdin.isatty():
+        try:
+            data = sys.stdin.read().strip()
+            if data:
+                config = json.loads(data)
+        except Exception as exc:
+            report_status("error", f"Could not parse stdin JSON: {exc}")
+            sys.exit(1)
 
-    try:
-        config = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        report_status("error", f"Could not read config: {exc}")
+    if not config:
+        report_status("error", "Missing iCloud Hide My Email task config.")
         sys.exit(1)
 
     try:

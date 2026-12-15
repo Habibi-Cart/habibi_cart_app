@@ -463,3 +463,128 @@ test('a same-name Discord product without a SKU cannot collapse or add a third l
   assert.deepEqual(order.products.map(p => [p.sku, p.quantity]), [['ONE', 4], ['TWO', 2]]);
   assert.match(order.issues.join(' '), /Ambiguous purchased product identity/);
 });
+
+test('Discord review hold without recipient merges with confirmed email order by retailer and normalized order number, without merging conflicting recipients', async () => {
+  const holdNoRecipient = notification();
+  holdNoRecipient.embeds[0].title = 'Successful Checkout (Review Hold)';
+  holdNoRecipient.embeds[0].fields = [
+    field('Site', 'Target Online'),
+    field('Profile', 'Target-Profile-01'),
+    field('Order ID', '#912-000-057'),
+    field('Product', 'PlayStation 5 Digital'),
+    field('Quantity', '1')
+  ];
+  const ps5Email = {
+    ...email,
+    id: 'ps5-mail-1',
+    to: ['buyer@example.test'],
+    subject: 'Order confirmation',
+    body: 'Order number: 912000057\nOrder total: USD 449.99\nProduct: PlayStation 5 Digital Qty: 1'
+  };
+  const conflictingDiscord = notification({ id: (BigInt(holdNoRecipient.id) + 1n).toString() });
+  conflictingDiscord.embeds[0].title = 'Successful Checkout (Review Hold)';
+  conflictingDiscord.embeds[0].fields = [
+    field('Site', 'Target'),
+    field('Account Email', 'different-person@example.test'),
+    field('Order ID', '912000057'),
+    field('Product', 'PlayStation 5 Digital'),
+    field('Quantity', '1')
+  ];
+
+  for (const mailFirst of [true, false]) {
+    const h = harness(mockDiscord({ messages: [holdNoRecipient] }), {
+      scanPage: async () => ({ messages: [ps5Email], nextCursor: null })
+    });
+    try {
+      await h.api.ordersDiscordConfigure(config);
+      if (mailFirst) await h.api.ordersConfigure({ accountIds: ['a'], days: 30, automatic: false });
+      h.api.ordersScan(); assert.deepEqual((await finish(h.api)).errors, []);
+      if (!mailFirst) {
+        await h.api.ordersConfigure({ accountIds: ['a'], days: 30, automatic: false });
+        h.api.ordersScan(); assert.deepEqual((await finish(h.api)).errors, []);
+      }
+      const view = await h.api.ordersList();
+      assert.equal(view.orders.length, 1);
+      assert.equal(view.orders[0].status, 'ordered');
+      assert.equal(view.orders[0].coverage, 'matched');
+      assert.equal(view.orders[0].sources.length, 2);
+      assert.equal(view.orders[0].amount.cents, 44999);
+      assert.equal(view.orders[0].originalRecipient, 'buyer@example.test');
+    } finally { h.api.closeOrders(); }
+  }
+
+  // Conflicting real recipients must stay separate orders
+  const h2 = harness(mockDiscord({ messages: [conflictingDiscord] }), {
+    scanPage: async () => ({ messages: [ps5Email], nextCursor: null })
+  });
+  try {
+    await h2.api.ordersDiscordConfigure(config);
+    await h2.api.ordersConfigure({ accountIds: ['a'], days: 30, automatic: false });
+    h2.api.ordersScan(); assert.deepEqual((await finish(h2.api)).errors, []);
+    const view = await h2.api.ordersList();
+    assert.equal(view.orders.length, 2);
+  } finally { h2.api.closeOrders(); }
+});
+
+test('already-saved split Discord review hold and confirmed email order repair automatically on load while preserving edits', async () => {
+  const holdMsg = notification();
+  holdMsg.embeds[0].title = 'Successful Checkout (Review Hold)';
+  holdMsg.embeds[0].fields = [
+    field('Site', 'Target'),
+    field('Profile', 'Personal1'),
+    field('Order ID', '912000057'),
+    field('Product', 'PlayStation 5'),
+    field('Quantity', '1')
+  ];
+  const discordEvent = parseDiscordMessages(holdMsg, channel)[0];
+  const emailEvent = parseOrderMessage({
+    ...email,
+    id: 'ps5-email-saved',
+    to: ['buyer@example.test'],
+    body: 'Order number: 912-000-057\nOrder total: USD 449.99\nProduct: PlayStation 5 Qty: 1'
+  });
+  const discordOrder = buildOrder([discordEvent], { assignment: { kind: 'manual', name: 'Saved buyer' } });
+  const emailOrder = buildOrder([emailEvent], { manualDetails: { revision: 'r1', notes: 'Keep note' } });
+  const saved = {
+    version: 1, parserVersion: PARSER_VERSION,
+    settings: { accountIds: ['a'], days: 30, automatic: false },
+    checkpoints: {}, orders: [discordOrder, emailOrder]
+  };
+  const h = harness(mockDiscord({ messages: [] }), {
+    readEncrypted: async () => structuredClone(h.stored ?? saved)
+  });
+  try {
+    const view = await h.api.ordersList();
+    assert.equal(view.orders.length, 1);
+    assert.equal(view.orders[0].id, emailOrder.id);
+    assert.equal(view.orders[0].status, 'ordered');
+    assert.equal(view.orders[0].coverage, 'matched');
+    assert.equal(view.orders[0].sources.length, 2);
+    assert.equal(view.orders[0].assignment.name, 'Saved buyer');
+    assert.equal(view.orders[0].manualDetails.notes, 'Keep note');
+  } finally { h.api.closeOrders(); }
+});
+
+test('Costco Discord embeds using Qty and Account fields parse product quantity, USD unit price, and recipient email', () => {
+  const m = notification({
+    embeds: [{
+      title: '**Successful Checkout**',
+      fields: [
+        field('Site', 'Costco US'),
+        field('Product', 'Pokemon TCG: 30th Celebration Elite Trainer Box and Booster Bundle, 2-pack'),
+        field('Qty', '1'),
+        field('Price', '$125.99'),
+        field('Profile', '||COSTCO- Mike B||'),
+        field('Account', '||mikebah613@gmail.com||'),
+        field('Order ID', '||1343596589||')
+      ]
+    }]
+  });
+  const [event] = parseDiscordMessages(m, channel);
+  assert.equal(event.retailer, 'Costco');
+  assert.equal(event.orderNumber, '1343596589');
+  assert.equal(event.originalRecipient, 'mikebah613@gmail.com');
+  assert.equal(event.products.length, 1);
+  assert.equal(event.products[0].quantity, 1);
+  assert.deepEqual(event.products[0].unitPrice, { cents: 12599, currency: 'USD' });
+});

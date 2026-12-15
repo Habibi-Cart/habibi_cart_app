@@ -21,11 +21,10 @@ Follows the recorded flow:
 
 import argparse
 import ctypes
-from ctypes import wintypes
 from datetime import datetime, timedelta, timezone
 from email import message_from_bytes
 from email.header import decode_header, make_header
-from email.utils import parsedate_to_datetime
+from email.utils import getaddresses, parsedate_to_datetime
 import imaplib
 import json
 import os
@@ -33,11 +32,17 @@ from pathlib import Path
 import random
 import re
 import secrets
+import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:
+    wintypes = None
 
 try:
     if sys.platform != "darwin":
@@ -197,12 +202,37 @@ def generate_pbandai_password(length: int = 13) -> str:
     raise RuntimeError("Could not generate a compliant Premium Bandai password.")
 
 
-class BrowserWindowController:
-    """Parks headed Firefox off-screen & off-taskbar on Windows while hidden, with instant Show Browser reveal."""
+def message_matches_recipient(msg, target_recipient: str | None) -> bool:
+    """Return True when the message is addressed to target_recipient (or no recipient filter/headers exist)."""
+    target = (target_recipient or "").strip().lower()
+    if not target:
+        return True
+    headers = ("To", "Cc", "Delivered-To", "X-Original-To", "Envelope-To")
+    raw_values = [val for h in headers for val in msg.get_all(h, [])]
+    recipients = {addr.strip().lower() for _, addr in getaddresses(raw_values) if addr and addr.strip()}
+    if not recipients:
+        return True
+    return target in recipients
 
-    def __init__(self, hide_initially: bool, show_signal_path: str | None = None):
+
+def reveal_position(slot_index: int = 0) -> tuple[int, int]:
+    slot = max(0, int(slot_index or 0)) % 4
+    return (100 + slot * 52, 80 + slot * 40)
+
+
+def sanitize_diag_token(task_id: str | None = None) -> str:
+    raw = str(task_id or os.getpid())
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "", raw)[:16]
+    return cleaned or str(os.getpid())
+
+
+class BrowserWindowController:
+    """Parks headed Firefox off-screen on Windows / hidden on macOS while hidden, with instant Show Browser reveal."""
+
+    def __init__(self, hide_initially: bool, show_signal_path: str | None = None, slot_index: int = 0):
         self.is_hidden = bool(hide_initially)
         self.show_signal_path = show_signal_path
+        self.slot_index = max(0, int(slot_index or 0))
         self._stop_event = threading.Event()
         self._thread = None
         self._managed_hwnds: set[int] = set()
@@ -210,7 +240,7 @@ class BrowserWindowController:
         self._root_pid = os.getpid()
 
     def start(self):
-        if sys.platform != "win32":
+        if sys.platform not in ("win32", "darwin"):
             return
         self._thread = threading.Thread(target=self._watch_loop, daemon=True)
         self._thread.start()
@@ -219,6 +249,51 @@ class BrowserWindowController:
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=1.5)
+
+    def _darwin_descendant_pids(self) -> list[int]:
+        try:
+            out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True, timeout=2)
+            children: dict[int, list[int]] = {}
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    children.setdefault(int(parts[1]), []).append(int(parts[0]))
+            found: list[int] = []
+            stack = [self._root_pid]
+            seen = {self._root_pid}
+            while stack:
+                pid = stack.pop()
+                for child in children.get(pid, ()):
+                    if child not in seen:
+                        seen.add(child)
+                        found.append(child)
+                        stack.append(child)
+            return found
+        except Exception:
+            return []
+
+    def _darwin_set_visibility(self, visible: bool):
+        pids = self._darwin_descendant_pids()
+        if not pids:
+            return
+        x, y = reveal_position(self.slot_index)
+        pid_list = ",".join(str(p) for p in pids)
+        script = (
+            'tell application "System Events"\n'
+            f'  repeat with p in (every application process whose unix id is in {{{pid_list}}})\n'
+            + (
+                '    set visible of p to true\n'
+                '    set frontmost of p to true\n'
+                f'    try\n      set position of front window of p to {{{x}, {y}}}\n    end try\n'
+                if visible
+                else '    set visible of p to false\n'
+            )
+            + '  end repeat\nend tell'
+        )
+        try:
+            subprocess.run(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except Exception:
+            pass
 
     def reveal(self, force: bool = False):
         with self._lock:
@@ -232,6 +307,8 @@ class BrowserWindowController:
                 self._managed_hwnds.update(hwnds)
             for hwnd in hwnds:
                 self._show_hwnd(hwnd)
+        elif sys.platform == "darwin":
+            self._darwin_set_visibility(True)
         if was_hidden or force:
             report_status("browser_shown", "Browser window opened on screen.")
 
@@ -351,6 +428,7 @@ class BrowserWindowController:
         SWP_SHOWWINDOW = 0x0040
         SWP_FRAMECHANGED = 0x0020
 
+        x, y = reveal_position(self.slot_index)
         ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         new_style = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
         if new_style != ex_style:
@@ -359,11 +437,11 @@ class BrowserWindowController:
         user32.ShowWindow(hwnd, SW_SHOWNORMAL)
         user32.ShowWindow(hwnd, SW_RESTORE)
         user32.SetWindowPos(
-            hwnd, HWND_TOPMOST, 100, 80, 0, 0,
+            hwnd, HWND_TOPMOST, x, y, 0, 0,
             SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         )
         user32.SetWindowPos(
-            hwnd, HWND_NOTOPMOST, 100, 80, 0, 0,
+            hwnd, HWND_NOTOPMOST, x, y, 0, 0,
             SWP_NOSIZE | SWP_SHOWWINDOW,
         )
         user32.BringWindowToTop(hwnd)
@@ -379,17 +457,20 @@ class BrowserWindowController:
                         pass
                     self.reveal(force=True)
                 if self.is_hidden:
-                    hwnds = self._find_child_windows()
-                    with self._lock:
-                        for hwnd in hwnds:
-                            self._managed_hwnds.add(hwnd)
-                        should_hide = self.is_hidden
-                    if should_hide:
-                        for hwnd in hwnds:
-                            self._hide_hwnd(hwnd)
+                    if sys.platform == "win32":
+                        hwnds = self._find_child_windows()
+                        with self._lock:
+                            for hwnd in hwnds:
+                                self._managed_hwnds.add(hwnd)
+                            should_hide = self.is_hidden
+                        if should_hide:
+                            for hwnd in hwnds:
+                                self._hide_hwnd(hwnd)
+                    elif sys.platform == "darwin":
+                        self._darwin_set_visibility(False)
             except Exception:
                 pass
-            self._stop_event.wait(0.08 if self.is_hidden else 0.35)
+            self._stop_event.wait(0.08 if self.is_hidden and sys.platform == "win32" else 0.35)
 
 
 def parse_proxy(proxy_string: str):
@@ -700,7 +781,7 @@ def _is_pbandai_message(sender: str, subject: str, body_hint: str = "") -> bool:
     return any(k in haystack for k in ("bandai", "p-bandai", "premium bandai"))
 
 
-def fetch_email_otp_from_imap(imap_config: dict | None, since_ms: int) -> str | None:
+def fetch_email_otp_from_imap(imap_config: dict | None, since_ms: int, target_recipient: str | None = None) -> str | None:
     if not imap_config or not imap_config.get("email") or not imap_config.get("password"):
         return None
     mail = None
@@ -711,17 +792,19 @@ def fetch_email_otp_from_imap(imap_config: dict | None, since_ms: int) -> str | 
             timeout=20,
         )
         mail.login(imap_config["email"], imap_config["password"])
-        mail.select("INBOX")
+        mail.select("INBOX", readonly=True)
         since_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
         status, data = mail.search(None, f"(SINCE {since_date})")
         msg_ids = data[0].split() if (status == "OK" and data and data[0]) else []
         cutoff_dt = datetime.fromtimestamp(max(0, since_ms) / 1000.0, tz=timezone.utc) - timedelta(seconds=30)
 
         for msg_id in reversed(msg_ids[-25:]):
-            status, msg_data = mail.fetch(msg_id, "(RFC822)")
+            status, msg_data = mail.fetch(msg_id, "(BODY.PEEK[])")
             if status != "OK" or not msg_data or not msg_data[0]:
                 continue
             msg = message_from_bytes(msg_data[0][1])
+            if not message_matches_recipient(msg, target_recipient):
+                continue
             date_hdr = msg.get("Date")
             if date_hdr:
                 try:
@@ -848,7 +931,7 @@ def retrieve_email_otp(browser_context, page, otp_endpoint, imap_config, email, 
         while time.monotonic() < deadline:
             if page.is_closed():
                 raise RuntimeError("Browser window was closed.")
-            value = fetch_email_otp_from_imap(imap_config, since_ms)
+            value = fetch_email_otp_from_imap(imap_config, since_ms, target_recipient=email)
             if value:
                 report_status("code_found", "Retrieved Premium Bandai email code via IMAP!")
                 return value
@@ -1064,7 +1147,7 @@ PROXY_FAILURE_RE = re.compile(
 )
 
 
-def capture_failure_artifacts(browser_context, label="pbandai"):
+def capture_failure_artifacts(browser_context, label="pbandai", task_id=None):
     """Save a screenshot + page URL of whatever was on screen when a task failed."""
     try:
         pages = [p for p in browser_context.pages if not p.is_closed()]
@@ -1075,7 +1158,8 @@ def capture_failure_artifacts(browser_context, label="pbandai"):
     page = pages[-1]
     try:
         DIAG_DIR.mkdir(parents=True, exist_ok=True)
-        path = DIAG_DIR / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
+        token = sanitize_diag_token(task_id)
+        path = DIAG_DIR / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{token}.png"
         page.screenshot(path=str(path), full_page=False)
         report_status("diag", f"{path} | {(page.url or '').split('?')[0]}")
         return str(path)
@@ -1115,6 +1199,8 @@ def run_pbandai_signup(config: dict):
     warmup_enabled = config.get("warmupEnabled", True)
     hide_browser = config.get("headless", True)
     show_signal_path = config.get("showBrowserSignalPath")
+    slot_index = int(config.get("slotIndex") or 0)
+    task_id = config.get("taskId")
     birth_month, birth_day, birth_year = resolve_birthdate(config.get("birthdate"))
 
     if not email:
@@ -1128,7 +1214,12 @@ def run_pbandai_signup(config: dict):
     chosen_gender = random.choice([0, 1])
 
     use_win_park = sys.platform == "win32" and HAS_INVISIBLE
-    window_ctrl = BrowserWindowController(hide_initially=hide_browser, show_signal_path=show_signal_path) if use_win_park else None
+    use_darwin_park = sys.platform == "darwin"
+    window_ctrl = (
+        BrowserWindowController(hide_initially=hide_browser, show_signal_path=show_signal_path, slot_index=slot_index)
+        if (use_win_park or use_darwin_park)
+        else None
+    )
 
     proxy_config = parse_proxy(proxy_string) if proxy_string else None
     proxy_label = proxy_config["server"] if proxy_config else "Direct (no proxy)"
@@ -1157,7 +1248,15 @@ def run_pbandai_signup(config: dict):
 
         # Step 2: Open Premium Bandai US & accept cookies
         report_status("landing", "Step 2/7: Navigating to https://p-bandai.com/us ...")
-        page.goto("https://p-bandai.com/us", wait_until="domcontentloaded", timeout=45000)
+        try:
+            page.goto("https://p-bandai.com/us", wait_until="domcontentloaded", timeout=45000)
+        except Exception as nav_err:
+            lowered = f"{type(nav_err).__name__}: {nav_err}".lower()
+            if proxy_config is not None and "closed" not in lowered:
+                raise RuntimeError(
+                    f"Proxy initial site load failed ({proxy_label}): {type(nav_err).__name__}: {nav_err}"
+                ) from nav_err
+            raise
         time.sleep(random.uniform(1.8, 3.0))
         try:
             cookie_btn = page.locator("#onetrust-accept-btn-handler").filter(visible=True)
@@ -1411,23 +1510,29 @@ def run_pbandai_signup(config: dict):
         if sync_playwright is None:
             raise RuntimeError("Neither invisible-playwright nor playwright is installed in this Python environment.")
         report_status("browser_launch", "Launching Firefox browser for Premium Bandai signup...")
-        with sync_playwright() as p:
-            launch_args = {"firefox_user_prefs": BROWSER_EXTRA_PREFS}
-            if proxy_config:
-                launch_args["proxy"] = proxy_config
-            browser = p.firefox.launch(headless=bool(hide_browser), **launch_args)
-            try:
-                context = browser.new_context(
-                    locale="en-US",
-                    extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
-                )
+        if window_ctrl is not None and not use_win_park:
+            window_ctrl.start()
+        try:
+            with sync_playwright() as p:
+                launch_args = {"firefox_user_prefs": BROWSER_EXTRA_PREFS}
+                if proxy_config:
+                    launch_args["proxy"] = proxy_config
+                browser = p.firefox.launch(headless=False if use_darwin_park else bool(hide_browser), **launch_args)
                 try:
-                    execute_flow(context)
-                except Exception:
-                    capture_failure_artifacts(context, "pbandai")
-                    raise
-            finally:
-                browser.close()
+                    context = browser.new_context(
+                        locale="en-US",
+                        extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+                    )
+                    try:
+                        execute_flow(context)
+                    except Exception:
+                        capture_failure_artifacts(context, "pbandai", task_id=task_id)
+                        raise
+                finally:
+                    browser.close()
+        finally:
+            if window_ctrl is not None and not use_win_park:
+                window_ctrl.stop()
 
     if HAS_INVISIBLE:
         report_status("browser_launch", "Launching browser for Premium Bandai signup...")
@@ -1453,7 +1558,7 @@ def run_pbandai_signup(config: dict):
                 try:
                     execute_flow(ctx)
                 except Exception:
-                    capture_failure_artifacts(ctx, "pbandai")
+                    capture_failure_artifacts(ctx, "pbandai", task_id=task_id)
                     raise
             finally:
                 ctx_mgr.__exit__(None, None, None)
@@ -1475,6 +1580,14 @@ def main():
             config = json.loads(Path(args.config).read_text(encoding="utf-8"))
         except Exception as exc:
             report_status("error", f"Could not read config file: {exc}")
+            sys.exit(1)
+    elif not sys.stdin.isatty():
+        try:
+            raw_stdin = sys.stdin.read().strip()
+            if raw_stdin:
+                config = json.loads(raw_stdin)
+        except Exception as exc:
+            report_status("error", f"Could not read stdin config: {exc}")
             sys.exit(1)
     if not config:
         report_status("error", "No task configuration provided.")

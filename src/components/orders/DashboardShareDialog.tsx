@@ -1,4 +1,4 @@
-import { CalendarDays, Clock3, Copy, Download, Glasses, Moon, Store, Sun, UserRound, X } from 'lucide-react';
+import { CalendarDays, Clock3, Copy, DollarSign, Download, Glasses, Moon, Store, Sun, UserRound, X } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { OrderRecord } from '../../types/orders';
 import { dashboardShareData, shareDisplayName, sharePage, sharePageCount, sharePageItems, shareItemPrice, shareRoundedMoney, type DashboardShareData } from '../../utils/dashboard-share';
@@ -10,13 +10,17 @@ import { createDashboardSharePng } from './dashboardShareImage';
 const dateLabels = { period: 'Share period', from: 'Share start date', to: 'Share end date' };
 const percent = new Intl.NumberFormat('en-US', { style: 'percent', minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const preferencesKey = 'habibi-share-preferences-v1';
-function readPreferences(): { displayName: string; anonymous: boolean } {
+function readPreferences(): { displayName: string; anonymous: boolean; hideSpend: boolean } {
   try {
     const value = JSON.parse(localStorage.getItem(preferencesKey) ?? '{}');
-    return { displayName: typeof value?.displayName === 'string' ? shareDisplayName(value.displayName) : '', anonymous: value?.anonymous === true };
-  } catch { return { displayName: '', anonymous: false }; }
+    return {
+      displayName: typeof value?.displayName === 'string' ? shareDisplayName(value.displayName) : '',
+      anonymous: value?.anonymous === true,
+      hideSpend: value?.hideSpend === true,
+    };
+  } catch { return { displayName: '', anonymous: false, hideSpend: false }; }
 }
-type ShareRequest = { data: DashboardShareData; theme: 'light' | 'dark'; name?: string };
+type ShareRequest = { data: DashboardShareData; theme: 'light' | 'dark'; name?: string; hideSpend: boolean };
 type Preview = ShareRequest & { key: string; blob: Blob; url: string };
 
 export function DashboardShareDialog({ orders, initialRange, theme: initialTheme, onClose }: {
@@ -30,6 +34,7 @@ export function DashboardShareDialog({ orders, initialRange, theme: initialTheme
   const [page, setPage] = useState(0);
   const [preferences] = useState(readPreferences);
   const [anonymous, setAnonymous] = useState(preferences.anonymous);
+  const [hideSpend, setHideSpend] = useState(preferences.hideSpend);
   const [displayName, setDisplayName] = useState(preferences.displayName);
   const [image, setImage] = useState<Preview>();
   const [imageError, setImageError] = useState<string>();
@@ -40,7 +45,7 @@ export function DashboardShareDialog({ orders, initialRange, theme: initialTheme
   const data = useMemo(() => validRange(range) ? { ...dashboardShareData(orders, range, retailer), page } : undefined, [orders, range, retailer, page]);
   useEffect(() => { setPage(0); }, [range, retailer]);
   // The orders refresh in the background; identical data must not rebuild the PNG.
-  const requestKey = data ? JSON.stringify({ data, theme, name } satisfies ShareRequest) : '';
+  const requestKey = data ? JSON.stringify({ data, theme, name, hideSpend } satisfies ShareRequest) : '';
   const preview = image?.key === requestKey ? image : undefined;
 
   useEffect(() => {
@@ -49,15 +54,15 @@ export function DashboardShareDialog({ orders, initialRange, theme: initialTheme
     return () => element?.close();
   }, []);
   useEffect(() => {
-    try { localStorage.setItem(preferencesKey, JSON.stringify({ displayName: shareDisplayName(displayName), anonymous })); } catch { /* Sharing still works when storage is unavailable. */ }
-  }, [displayName, anonymous]);
+    try { localStorage.setItem(preferencesKey, JSON.stringify({ displayName: shareDisplayName(displayName), anonymous, hideSpend })); } catch { /* Sharing still works when storage is unavailable. */ }
+  }, [displayName, anonymous, hideSpend]);
   useEffect(() => {
     let canceled = false;
     let url: string | undefined;
     setImageError(undefined);
     const request: ShareRequest | undefined = requestKey ? JSON.parse(requestKey) : undefined;
     const timer = request ? setTimeout(() => {
-      void createDashboardSharePng(request.data, request.theme, request.name).then(blob => {
+      void createDashboardSharePng(request.data, request.theme, request.name, { hideSpend: request.hideSpend }).then(blob => {
         if (canceled) return;
         url = URL.createObjectURL(blob);
         setImage({ ...request, key: requestKey, blob, url });
@@ -101,12 +106,16 @@ export function DashboardShareDialog({ orders, initialRange, theme: initialTheme
           <figcaption id={caption} className="sr-only">
             {preview.data.period}. {preview.data.totalOrders} total orders. {preview.data.successful} successful checkouts. {preview.data.failed} failed orders.
             {' '}Success rate {preview.data.successRate === undefined ? 'unavailable' : percent.format(preview.data.successRate)}.
-            {' '}Total spent {preview.data.spend.length ? preview.data.spend.map(shareRoundedMoney).join(' + ') : 'unavailable'}.
-            {preview.data.missingAmounts > 0 && ` ${preview.data.missingAmounts} kept orders without a known amount.`}
+            {preview.hideSpend
+              ? ' Total spent hidden.'
+              : <>
+                  {' '}Total spent {preview.data.spend.length ? preview.data.spend.map(shareRoundedMoney).join(' + ') : 'unavailable'}.
+                  {preview.data.missingAmounts > 0 && ` ${preview.data.missingAmounts} kept orders without a known amount.`}
+                </>}
             {' '}{preview.data.quantity} Items ordered.{preview.data.quantityIncomplete && ' Some quantities are unavailable.'}
             {sharePageItems(preview.data).map((item, index) => <span key={index}>
               {' '}{item.name}{item.retailer ? ' · ' + item.retailer : ''} · Qty {item.quantity || (item.unknownQuantity ? 'unknown' : '0')}{item.quantity > 0 && item.unknownQuantity ? '+' : ''}.
-              {' '}{shareItemPrice(item)}.
+              {!preview.hideSpend && ` ${shareItemPrice(item)}.`}
             </span>)}
             {` Page ${sharePage(preview.data) + 1} of ${sharePageCount(preview.data)}.`}
             {' '}{preview.name ? `Shared by ${preview.name}.` : 'Shared anonymously.'}
@@ -148,8 +157,9 @@ export function DashboardShareDialog({ orders, initialRange, theme: initialTheme
           </label>
         </section>
         <div className="nd-share-privacy">
-          <label><Glasses size={24}/><span>Share anonymously</span><input type="checkbox" checked={anonymous} onChange={event => setAnonymous(event.target.checked)} aria-label="Share anonymously" role="switch"/></label>
-          <p>Hide your name when sharing.</p>
+          <label><Glasses size={22}/><span>Share anonymously</span><input type="checkbox" checked={anonymous} onChange={event => setAnonymous(event.target.checked)} aria-label="Share anonymously" role="switch"/></label>
+          <label><DollarSign size={22}/><span>Hide total spent ($)</span><input type="checkbox" checked={hideSpend} onChange={event => setHideSpend(event.target.checked)} aria-label="Hide total spent ($)" role="switch"/></label>
+          <p title="Recap Success Rate counts active checkouts out of all outcomes (including declines), while Dashboard Stick Rate excludes declines.">Hide your name or dollar totals on the recap.</p>
         </div>
     <footer className="nd-share-footer">
       {feedback?.blob === preview?.blob && feedback && <p role={feedback.error ? 'alert' : 'status'}>{feedback.message}</p>}

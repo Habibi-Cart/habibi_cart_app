@@ -94,7 +94,7 @@ export interface RaffleRecord {
 export interface OrderWorkspace {
   orders: OrderRecord[];
   raffles?: RaffleRecord[];
-  raffleScan?: { lastScan?: string; running?: boolean };
+  raffleScan?: { lastScan?: string; running?: boolean; failedInboxes?: { accountId: string; message: string }[] };
   tracking?: { provider: 'carrier-page' | 'ship24' | 'fedex' | 'usps' | 'scraper'; connected: boolean; hasKey?: boolean;
     scraper?: { available: boolean; state: 'not-ready' | 'preparing' | 'ready' | 'unavailable'; carriers: string[] };
     fedex?: { connected: boolean; environment: 'sandbox' | 'production' };

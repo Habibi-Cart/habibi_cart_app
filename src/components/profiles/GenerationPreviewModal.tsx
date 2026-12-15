@@ -2,6 +2,7 @@ import {shippingVariantKey} from '../../utils/propertyAddress';
 import { parseUsAddress } from '../../utils/uspsAddressParser';
 import React, { useMemo, useState, useRef } from 'react';
 import { AlertTriangle, ChevronDown, RefreshCw, Trash2, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import type { Profile, DuplicateField, CardReference } from '../../types';
 import { assessPreview, completionReasons, DEFAULT_UNIQUE_FIELDS, DUPLICATE_LABELS, displayDuplicateValue, isWaiting, prepareGeneration, prepareProfileSave, profileSaveReasons, recheckCardAssignment, draftCommitErrors, draftCommitWarnings } from '../../utils/profileWorkflow';
@@ -10,7 +11,7 @@ import { bindPaymentCard, paymentFields } from '../../utils/profileIdentity';
 import { linkedCardIssues } from '../../utils/cardConsistency';
 import { cancelAddressCorrection, confirmManualAddressCorrection, hasCurrentAddressCorrection, manualAddressWarning, MANUAL_CORRECTION_BILLING_FIELDS, SHIPPING_ADDRESS_FIELDS } from '../../utils/manualAddressCorrection';
 import { jigProfileAddress, regenerateSyntheticField } from '../../utils/profileCreation';
-import { jigEmail, jigName } from '../../utils/jigEngine';
+import { gmailDotCapacity, jigEmail, jigName } from '../../utils/jigEngine';
 import { formatPhoneInput, jigPhoneKeepingArea, northAmericanPhoneDigits, phoneAreaCode } from '../../utils/phoneNumbers';
 import { US_STATES } from '../../data/regions';
 import { useDialogAccessibility } from './useDialogAccessibility';
@@ -45,8 +46,15 @@ export const GenerationPreviewModal: React.FC = () => {
 };
 
 const PreviewForm: React.FC = () => {
-  const { preview, profiles: existing, groups, cards, setPreview, commitPreview } = useProfileStore();
-  const nameJigStyle = useProfileStore(s => s.generationPreferences.nameJigStyle);
+  const { preview, profiles: existing, groups, cards, setPreview, commitPreview, nameJigStyle } = useProfileStore(useShallow(s => ({
+    preview: s.preview,
+    profiles: s.profiles,
+    groups: s.groups,
+    cards: s.cards,
+    setPreview: s.setPreview,
+    commitPreview: s.commitPreview,
+    nameJigStyle: s.generationPreferences.nameJigStyle
+  })));
   const saving = useRef(false);
   const dialog = useDialogAccessibility(() => setPreview(null));
   const [pendingIds, setPendingIds] = useState<string[] | null>(null);
@@ -63,6 +71,8 @@ const PreviewForm: React.FC = () => {
   const [error, setError] = useState('');
   const [details, setDetails] = useState<string | null>(null);
   const [showRepeats, setShowRepeats] = useState(false);
+  const [showLogs, setShowLogs] = useState(false);
+  const [filterAttention, setFilterAttention] = useState(false);
   const report = useMemo(() => assessPreview(rows, existing, groupId), [rows, existing, groupId]);
   // Rows whose repeated-value warnings the user chose to ignore; they stop asking before save.
   const [ignored, setIgnored] = useState<Set<string>>(() => new Set());
@@ -81,8 +91,10 @@ const PreviewForm: React.FC = () => {
   const representationCount=new Set(rows.filter(p=>p.addressRepresentation).map(p=>shippingVariantKey(p))).size;
   const standardCount = rows.filter(p => p.addressJigMode === 'standard').length;
   const warnedCount = Object.keys(warnings).length;
-  const pageIndex = Math.min(page, Math.max(0, Math.ceil(rows.length / 50) - 1));
-  const visibleRows = rows.slice(pageIndex * 50, (pageIndex + 1) * 50);
+  const attentionRows = useMemo(() => rows.filter(p => p.status === 'incomplete' || (warnings[p.id]?.length ?? 0) > 0 || profileSaveReasons(p, cards, preview!.profiles.find(o => o.id === p.id)).length > 0), [rows, warnings, cards, preview]);
+  const displayRows = filterAttention ? attentionRows : rows;
+  const pageIndex = Math.min(page, Math.max(0, Math.ceil(displayRows.length / 50) - 1));
+  const visibleRows = displayRows.slice(pageIndex * 50, (pageIndex + 1) * 50);
   const allSelected = rows.length > 0 && selected.length === rows.length;
   const requiredMatches = (matches: typeof report.exact) => matches.filter(m => rows.some(p => m.profileIds.includes(p.id) && (p.uniqueFields ?? DEFAULT_UNIQUE_FIELDS).includes(m.field)));
   const destinationGroup = groups.find(g => g.id === groupId);
@@ -158,8 +170,10 @@ const PreviewForm: React.FC = () => {
       }
       if (field === 'email') {
         const used = new Set(peers.filter(x => x.id !== p.id).map(x => x.email.trim().toLowerCase()));
+        const dotCap = gmailDotCapacity(p.email);
         for (let attempt = 0; attempt < 40; attempt++) {
-          const email = jigEmail(p.email, Math.floor(Math.random() * 500));
+          const idx = dotCap > 0 && attempt < 25 ? Math.floor(Math.random() * dotCap) : Math.floor(Math.random() * 500);
+          const email = jigEmail(p.email, idx);
           // A Gmail alias is the same mailbox, so the primary email follows it.
           if (email !== p.email && !used.has(email.toLowerCase())) { update(p.id, { email, ...(p.coreIdentity ? { coreIdentity: { ...p.coreIdentity, email } } : {}) }); return; }
         }
@@ -263,27 +277,99 @@ const PreviewForm: React.FC = () => {
         </div>
         <p className="text-[13px] text-slate-600 dark:text-slate-300">These choices open the review. Nothing is saved until you click Save. Entries with missing required details remain Incomplete.</p>
       </div> : <>
-        {/* Summary and batch tools */}
-        <div className="space-y-2 border-b border-slate-100 px-5 py-3 text-xs dark:border-slate-800">
-          <div aria-label="Draft status counts" className="grid grid-cols-4 gap-2">
-            <div className="rounded-lg bg-slate-100 px-3 py-2 dark:bg-slate-800"><span className="block text-[11px] text-slate-500 dark:text-slate-400">Total drafts</span><strong className="text-lg tabular-nums">{rows.length}</strong></div>
-            <div className="rounded-lg bg-emerald-50 px-3 py-2 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300"><span className="block text-[11px]">Ready to save</span><strong className="text-lg tabular-nums">{completed.length}</strong></div>
-            <div title="Saved as Incomplete. Fill emails or cards later from the group's Incomplete tab." className="rounded-lg bg-amber-50 px-3 py-2 text-amber-800 dark:bg-amber-950/30 dark:text-amber-300"><span className="block text-[11px]">Waiting for email / card</span><strong className="text-lg tabular-nums">{waiting.length}</strong></div>
-            <div className="rounded-lg bg-rose-50 px-3 py-2 text-rose-800 dark:bg-rose-950/30 dark:text-rose-300"><span className="block text-[11px]">Other details to fix</span><strong className="text-lg tabular-nums">{needFixing}</strong></div>
+        {/* Scannable summary, next actions, and on-demand logs */}
+        <div className="space-y-2.5 border-b border-slate-100 px-5 py-3 text-xs dark:border-slate-800">
+          <div aria-label="Draft status counts" className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="rounded-lg bg-emerald-50 px-3 py-1.5 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300">
+                <strong className="text-sm tabular-nums">{completed.length}</strong> <span className="font-medium">Ready to save</span>
+              </div>
+              <div className={`rounded-lg px-3 py-1.5 ${attentionRows.length ? 'bg-amber-50 text-amber-900 dark:bg-amber-950/30 dark:text-amber-200' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'}`}>
+                <strong className="text-sm tabular-nums">{attentionRows.length}</strong> <span className="font-medium">Need attention</span>
+              </div>
+              {waiting.length > 0 && (
+                <span title="Saved as Incomplete. Fill emails or cards later from the group's Incomplete tab." className="rounded-lg bg-slate-100 px-2.5 py-1 text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                  {waiting.length} waiting for email / card
+                </span>
+              )}
+              {needFixing > 0 && (
+                <span className="rounded-lg bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:bg-rose-950/30 dark:text-rose-300">
+                  {needFixing} missing required details
+                </span>
+              )}
+              <span className="text-[11px] text-slate-400">({rows.length} total)</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {attentionRows.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => { setFilterAttention(v => !v); setPage(0); }}
+                  className={`${toolButton} ${filterAttention ? 'border-amber-400 bg-amber-50 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200' : ''}`}
+                >
+                  {filterAttention ? `Showing ${attentionRows.length} needing attention · Show all` : `Filter to ${attentionRows.length} needing attention`}
+                </button>
+              )}
+              <button
+                type="button"
+                aria-pressed={showLogs}
+                onClick={() => setShowLogs(v => !v)}
+                className={toolButton}
+              >
+                {showLogs ? 'Hide detailed logs' : 'Show detailed logs'}
+              </button>
+            </div>
           </div>
-          {(warnedCount > 0 || ignoredCount > 0 || report.equivalent.length + report.possible.length > 0) && <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
-            <span className="font-medium text-slate-500 dark:text-slate-400">Optional warning review</span>
-            {!!(report.equivalent.length + report.possible.length) && <button type="button" aria-expanded={showRepeats} onClick={() => setShowRepeats(v => !v)} className="text-amber-700 hover:underline dark:text-amber-400">Review address matches ({report.equivalent.length + report.possible.length})</button>}
-            {!!warnedCount && <button type="button" aria-expanded={showRepeats} onClick={() => setShowRepeats(v => !v)} className="text-amber-700 hover:underline dark:text-amber-400">{warnedCount} with repeated values</button>}
-            {!!warnedCount && <button type="button" onClick={() => setIgnored(prev => new Set([...prev, ...Object.keys(allWarnings)]))} className="text-slate-500 hover:underline dark:text-slate-400">Ignore all</button>}
-            {!!ignoredCount && <button type="button" onClick={() => setIgnored(new Set())} className="text-slate-500 hover:underline dark:text-slate-400">{ignoredCount} ignored · show</button>}
-            <span className="basis-full text-slate-500 dark:text-slate-400">Warnings can overlap and also appear on ready profiles; they do not subtract from the totals above.</span>
-          </div>}
-          {(standardCount > 0 || advancedRows.length > 0 || rows.some(p => p.addressRepresentation)) && <details className="text-[11px] text-slate-500 dark:text-slate-400"><summary className="cursor-pointer">Address formatting details · {reusedCount} reused{advancedRows.length ? ` · ${advancedRows.length} advanced` : ''}</summary>
-            <p aria-label="Address jigging counts" className="mt-1">Standard: {standardCount} · Advanced: {advancedRows.length} · unverified addresses</p>
-            <p aria-label="Address representation counts">{representationCount} distinct representations / {reusedCount} reused / {generatedSecondaryCount} hypothetical secondary details / delivery unverified</p>
-            <p>Reuse is checked for each address. Extra formats for one address cannot replace a shortage at another.</p>
-          </details>}
+
+          {(waiting.length > 0 || needFixing > 0 || warnedCount > 0 || [...cardUse.entries()].some(([id, n]) => n > 1 && rows.some(r => r.cardId === id))) && (
+            <div className="space-y-1 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-800/40">
+              {needFixing > 0 && (
+                <p className="flex flex-wrap items-center justify-between gap-2 text-rose-700 dark:text-rose-300">
+                  <span><strong>{needFixing} profile{needFixing === 1 ? '' : 's'} missing required details:</strong> Next action — edit the red-highlighted cells below, or save them as Incomplete.</span>
+                  <button type="button" className="font-semibold underline" onClick={() => { setFilterAttention(true); setPage(0); }}>Jump to rows</button>
+                </p>
+              )}
+              {waiting.length > 0 && (
+                <p className="text-amber-800 dark:text-amber-200">
+                  <strong>{waiting.length} profile{waiting.length === 1 ? '' : 's'} waiting for an email or card:</strong> Next action — select a card/email in the table, or click <strong>Save All ({rows.length})</strong> to keep them in the group’s Incomplete tab for later.
+                </p>
+              )}
+              {warnedCount > 0 && (
+                <p className="flex flex-wrap items-center justify-between gap-2 text-amber-800 dark:text-amber-300">
+                  <span><strong>{warnedCount} profile{warnedCount === 1 ? '' : 's'} have repeated values in this group:</strong> Next action — review matches or ignore to keep as-is.</span>
+                  <span className="flex items-center gap-3">
+                    <button type="button" aria-expanded={showRepeats} onClick={() => setShowRepeats(v => !v)} className="font-semibold underline">{showRepeats ? 'Hide matches' : 'View matches'}</button>
+                    <button type="button" onClick={() => setIgnored(prev => new Set([...prev, ...Object.keys(allWarnings)]))} className="text-slate-600 underline dark:text-slate-300">Ignore all</button>
+                  </span>
+                </p>
+              )}
+              {(() => {
+                const reusedCards = [...cardUse.entries()].filter(([id, n]) => n > 1 && rows.some(r => r.cardId === id));
+                if (!reusedCards.length) return null;
+                return (
+                  <p className="text-slate-600 dark:text-slate-300">
+                    <strong>Card reuse recommendation:</strong> {reusedCards.length} card{reusedCards.length === 1 ? ' is' : 's are'} used on multiple profiles in this group. Diversifying cards reduces retailer cancellations, or click <strong>Save All</strong> to keep as-is.
+                  </p>
+                );
+              })()}
+              {!!ignoredCount && (
+                <p className="text-slate-500 dark:text-slate-400">
+                  {ignoredCount} warning{ignoredCount === 1 ? '' : 's'} ignored · <button type="button" onClick={() => setIgnored(new Set())} className="underline">Restore warnings</button>
+                </p>
+              )}
+            </div>
+          )}
+
+          {showLogs && (standardCount > 0 || advancedRows.length > 0 || rows.some(p => p.addressRepresentation)) && (
+            <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+              <p aria-label="Address jigging counts" className="font-medium">Formatting variations: {standardCount} · House tag variations: {advancedRows.length}</p>
+              <p aria-label="Address representation counts">{representationCount} unique formatted addresses in batch · {reusedCount} reused in group · {generatedSecondaryCount} residential house tags</p>
+              {!!(report.equivalent.length + report.possible.length) && (
+                <button type="button" aria-expanded={showRepeats} onClick={() => setShowRepeats(v => !v)} className="mt-1 text-amber-700 underline dark:text-amber-400">
+                  {showRepeats ? 'Hide' : 'Show'} address overlap log ({report.equivalent.length + report.possible.length})
+                </button>
+              )}
+            </div>
+          )}
           {preview!.requestedQuantity !== undefined && preview!.requestedQuantity !== preview!.profiles.length && <p className="text-[11px] text-slate-500 dark:text-slate-400">Requested {preview!.requestedQuantity}</p>}
         </div>
         <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 px-5 py-2 dark:border-slate-800">
@@ -319,7 +405,7 @@ const PreviewForm: React.FC = () => {
               const original = p.baseAddress && (p.shippingAddress1 !== p.baseAddress.address1 || (p.shippingAddress2 || '') !== p.baseAddress.address2) ? [p.baseAddress.address1, p.baseAddress.address2].filter(Boolean).join(', ') : '';
               const addressParse=parseUsAddress({address1:p.shippingAddress1,address2:p.shippingAddress2,city:p.shippingCity,state:p.shippingState,zip:p.shippingZip,country:p.shippingCountry});
               const addressNote=hasCurrentAddressCorrection(p) ? 'User-confirmed correction; delivery unverified.' : addressParse.status!=='parsed' ? 'Unresolved address components: '+addressParse.diagnostics.filter(d=>d.kind!=='info').map(d=>d.message).join(' ') : original ? 'Component-preserving formatting; delivery unverified.' : 'Original address formatting; delivery unverified.';
-              const notes = true;
+              const notes = showLogs || reasons.length > 0 || rowWarnings.length > 0 || addressParse.status !== 'parsed';
               const waits = p.status === 'incomplete' && isWaiting(p);
               const rowTone = reasons.length && !waits ? 'bg-red-50/40 dark:bg-red-950/10' : selected.includes(p.id) ? 'bg-indigo-50/50 dark:bg-indigo-950/20' : '';
               const border = 'border-b border-slate-100 dark:border-slate-800';

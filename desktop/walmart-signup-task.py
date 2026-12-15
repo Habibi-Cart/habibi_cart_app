@@ -50,6 +50,7 @@ import os
 import random
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -59,7 +60,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from email import message_from_bytes
 from email.header import decode_header, make_header
-from email.utils import parsedate_to_datetime
+from email.utils import getaddresses, parsedate_to_datetime
 from pathlib import Path
 
 # invisible_playwright ships a patched Firefox with a Bayesian fingerprint
@@ -668,9 +669,10 @@ if sys.platform == "win32":
         engine path) with a `hide()` method added for the Walmart flow's captcha
         reveal/re-hide cycle."""
 
-        def __init__(self, hide_initially: bool, show_signal_path: str | None = None):
+        def __init__(self, hide_initially: bool, show_signal_path: str | None = None, slot_index: int = 0):
             self.is_hidden = bool(hide_initially)
             self.show_signal_path = show_signal_path
+            self.slot_index = max(0, int(slot_index or 0))
             self._stop_event = threading.Event()
             self._thread = None
             self._managed_hwnds: set[int] = set()
@@ -701,17 +703,21 @@ if sys.platform == "win32":
             except Exception:
                 pass
 
-        def reveal(self):
+        def reveal(self, force: bool = False):
             with self._lock:
                 was_hidden = self.is_hidden
                 self.is_hidden = False
                 hwnds = list(self._managed_hwnds)
             if sys.platform == "win32":
-                if not hwnds:
-                    hwnds = self._find_child_windows()
+                if not hwnds or force:
+                    found = self._find_child_windows()
+                    if found:
+                        hwnds = list(dict.fromkeys([*hwnds, *found]))
+                with self._lock:
+                    self._managed_hwnds.update(hwnds)
                 for hwnd in hwnds:
                     self._show_hwnd(hwnd)
-            if was_hidden:
+            if was_hidden or force:
                 report_status("browser_shown", "Browser window opened on screen.")
 
         def hide(self):
@@ -807,20 +813,32 @@ if sys.platform == "win32":
             GWL_EXSTYLE = -20
             WS_EX_TOOLWINDOW = 0x00000080
             WS_EX_APPWINDOW = 0x00040000
+            SW_HIDE = 0
+            SW_SHOWNORMAL = 1
             SW_RESTORE = 9
+            HWND_TOPMOST = -1
+            HWND_NOTOPMOST = -2
             SWP_NOSIZE = 0x0001
             SWP_SHOWWINDOW = 0x0040
             SWP_FRAMECHANGED = 0x0020
 
+            x, y = reveal_position(self.slot_index)
             ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             new_style = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
             if new_style != ex_style:
+                user32.ShowWindow(hwnd, SW_HIDE)
                 user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+            user32.ShowWindow(hwnd, SW_SHOWNORMAL)
             user32.ShowWindow(hwnd, SW_RESTORE)
             user32.SetWindowPos(
-                hwnd, 0, 100, 80, 0, 0,
+                hwnd, HWND_TOPMOST, x, y, 0, 0,
                 SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
             )
+            user32.SetWindowPos(
+                hwnd, HWND_NOTOPMOST, x, y, 0, 0,
+                SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            )
+            user32.BringWindowToTop(hwnd)
             user32.SetForegroundWindow(hwnd)
 
         def _watch_loop(self):
@@ -830,8 +848,7 @@ if sys.platform == "win32":
                         # One click, one reveal: consume the request so a later
                         # hide() is not immediately undone by this loop.
                         self._consume_show_signal()
-                        if self.is_hidden:
-                            self.reveal()
+                        self.reveal(force=True)
                     if self.is_hidden:
                         hwnds = self._find_child_windows()
                         with self._lock:
@@ -850,8 +867,8 @@ if sys.platform == "win32":
         background thread only has to watch the Show Browser signal file and drag the
         window on screen (or back off it) with the win32 helpers."""
 
-        def __init__(self, hidden=True, show_signal_path=None, park_offscreen=True):
-            super().__init__(hidden, show_signal_path)
+        def __init__(self, hidden=True, show_signal_path=None, park_offscreen=True, slot_index=0):
+            super().__init__(hidden, show_signal_path, slot_index=slot_index)
             self.hidden = bool(hidden)
             self.park_offscreen = bool(park_offscreen)
             # Only move the window when this controller exists to keep it parked. With
@@ -859,12 +876,12 @@ if sys.platform == "win32":
             # -16000 would fight that choice.
             self._can_move_window = bool(hidden and park_offscreen)
 
-        def reveal(self):
-            if not self.is_hidden:
+        def reveal(self, force=False):
+            if not self.is_hidden and not force:
                 return
-            if self._can_move_window:
+            if self._can_move_window or force:
                 # Chromium was launched parked at -30000,-30000; drag it back on screen.
-                super().reveal()
+                super().reveal(force=force)
                 return
             self.is_hidden = False
             report_status("browser_shown", "Browser window shown on screen.")
@@ -888,35 +905,108 @@ if sys.platform == "win32":
                     if self.show_signal_path and os.path.exists(self.show_signal_path):
                         # One click, one reveal (see _consume_show_signal).
                         self._consume_show_signal()
-                        if self.is_hidden:
-                            self.reveal()
+                        self.reveal(force=True)
                 except Exception:
                     pass
-                time.sleep(0.6)
+                time.sleep(0.35)
 else:
     class WindowController:
-        def __init__(self, hidden=True, show_signal_path=None, park_offscreen=True):
+        def __init__(self, hidden=True, show_signal_path=None, park_offscreen=True, slot_index=0):
             self.hidden = bool(hidden)
             self.is_hidden = bool(hidden)
+            self.show_signal_path = show_signal_path
             self.signal = show_signal_path
             self.park_offscreen = bool(park_offscreen)
+            self.slot_index = max(0, int(slot_index or 0))
+            self._stop_event = threading.Event()
+            self._thread = None
+            self._root_pid = os.getpid()
+
+        def _darwin_descendant_pids(self):
+            try:
+                out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True, timeout=2)
+                children = {}
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                        children.setdefault(int(parts[1]), []).append(int(parts[0]))
+                found = []
+                stack = [self._root_pid]
+                seen = {self._root_pid}
+                while stack:
+                    pid = stack.pop()
+                    for child in children.get(pid, ()):
+                        if child not in seen:
+                            seen.add(child)
+                            found.append(child)
+                            stack.append(child)
+                return found
+            except Exception:
+                return []
+
+        def _darwin_set_visibility(self, visible):
+            if sys.platform != "darwin":
+                return
+            pids = self._darwin_descendant_pids()
+            if not pids:
+                return
+            x, y = reveal_position(self.slot_index)
+            pid_list = ",".join(str(p) for p in pids)
+            script = (
+                'tell application "System Events"\n'
+                f'  repeat with p in (every application process whose unix id is in {{{pid_list}}})\n'
+                + (
+                    '    set visible of p to true\n'
+                    '    set frontmost of p to true\n'
+                    f'    try\n      set position of front window of p to {{{x}, {y}}}\n    end try\n'
+                    if visible
+                    else '    set visible of p to false\n'
+                )
+                + '  end repeat\nend tell'
+            )
+            try:
+                subprocess.run(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            except Exception:
+                pass
 
         def start(self):
-            pass
+            if sys.platform != "darwin":
+                return
+            self._thread = threading.Thread(target=self._watch_loop, daemon=True)
+            self._thread.start()
 
         def stop(self):
-            pass
+            self._stop_event.set()
+            if self._thread is not None:
+                self._thread.join(timeout=1.5)
 
-        def reveal(self):
-            if not self.is_hidden:
-                return
+        def _watch_loop(self):
+            while not self._stop_event.is_set():
+                try:
+                    if self.show_signal_path and Path(self.show_signal_path).exists():
+                        try:
+                            Path(self.show_signal_path).unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        self.reveal(force=True)
+                    if self.is_hidden:
+                        self._darwin_set_visibility(False)
+                except Exception:
+                    pass
+                self._stop_event.wait(0.35)
+
+        def reveal(self, force=False):
+            was_hidden = self.is_hidden
             self.is_hidden = False
-            report_status("browser_shown", "Browser window shown on screen.")
+            self._darwin_set_visibility(True)
+            if was_hidden or force:
+                report_status("browser_shown", "Browser window shown on screen.")
 
         def hide(self):
             if self.is_hidden:
                 return
             self.is_hidden = True
+            self._darwin_set_visibility(False)
             report_status("browser_hidden", "Browser window hidden (off-screen).")
 
 
@@ -1032,9 +1122,87 @@ def _get_recordings_dir(config=None):
     return fallback
 
 
+def message_matches_recipient(msg, target_recipient=None):
+    """Return True when the message is addressed to target_recipient (or no recipient filter/headers exist)."""
+    target = (target_recipient or "").strip().lower()
+    if not target:
+        return True
+    headers = ("To", "Cc", "Delivered-To", "X-Original-To", "Envelope-To")
+    raw_values = [val for h in headers for val in msg.get_all(h, [])]
+    recipients = {addr.strip().lower() for _, addr in getaddresses(raw_values) if addr and addr.strip()}
+    if not recipients:
+        return True
+    return target in recipients
+
+
+def reveal_position(slot_index=0):
+    slot = max(0, int(slot_index or 0)) % 4
+    return (100 + slot * 52, 80 + slot * 40)
+
+
+def sanitize_diag_token(task_id=None):
+    raw = str(task_id or os.getpid())
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "", raw)[:16]
+    return cleaned or str(os.getpid())
+
+
+_ACTIVE_TASK_ID = ""
+
+
+def _is_pid_alive(pid):
+    try:
+        pid_int = int(pid)
+    except Exception:
+        return False
+    if pid_int <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259  # STILL_ACTIVE
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
 def _clear_stale_profile_locks(profile_dir):
     pdir = Path(profile_dir)
     if not pdir.exists():
+        return
+    # If SingletonLock encodes a live Chrome PID (hostname-PID symlink or file), leave the active profile alone.
+    singleton_lock = pdir / "SingletonLock"
+    lock_pid = None
+    try:
+        if singleton_lock.is_symlink():
+            target = os.readlink(singleton_lock)
+            m = re.search(r"-(\d+)$", target)
+            if m:
+                lock_pid = int(m.group(1))
+        elif singleton_lock.exists():
+            raw = singleton_lock.read_text(encoding="utf-8", errors="ignore").strip()
+            m = re.search(r"(?:^|-)(\d+)$", raw)
+            if m:
+                lock_pid = int(m.group(1))
+    except Exception:
+        pass
+    if lock_pid is not None and _is_pid_alive(lock_pid):
         return
     for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
         lock_file = pdir / name
@@ -1086,9 +1254,10 @@ def _window_size_arg(email=None):
     return "--window-size=%d,%d" % (w, h)
 
 
-def launch_args(hidden, disable_http2=False, park_offscreen=True, email=None):
+def launch_args(hidden, disable_http2=False, park_offscreen=True, email=None, slot_index=0):
     _choose_window(email)
-    pos = "-30000,-30000" if (hidden and park_offscreen) else "60,60"
+    rx, ry = reveal_position(slot_index)
+    pos = "-30000,-30000" if (hidden and park_offscreen and sys.platform == "win32") else ("%d,%d" % (rx, ry))
     args = ["--disable-blink-features=AutomationControlled", "--no-first-run", "--no-default-browser-check",
             _window_size_arg(email), "--window-position=%s" % pos,
             # Keep the parked (off-screen) window rendering like a foreground window.
@@ -1133,6 +1302,13 @@ def _profile_seed_copy(src, dst):
         return False
 
 
+def _profile_slug_for_email(email):
+    normalized = (email or "").strip().lower()
+    safe = re.sub(r"[^a-zA-Z0-9]+", "_", normalized).strip("_")[:28] or "acct"
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:10]
+    return "%s-%s" % (safe, digest)
+
+
 def resolve_profile_dir(config, email, attempt=1):
     base = config.get("profileDir")
     if base:
@@ -1153,8 +1329,8 @@ def resolve_profile_dir(config, email, attempt=1):
         # from the warm shared profile instead of reusing it, so the aged state is kept
         # but each account keeps its own cookies going forward.
         if email:
-            safe = re.sub(r"[^a-zA-Z0-9]+", "_", email)[:40]
-            acct_dir = root.parent / ("wmt-%s" % safe)
+            slug = _profile_slug_for_email(email)
+            acct_dir = root.parent / ("wmt-%s" % slug)
             if not acct_dir.exists() and root.exists():
                 _profile_seed_copy(root, acct_dir)
             acct_dir.mkdir(parents=True, exist_ok=True)
@@ -1169,10 +1345,10 @@ def resolve_profile_dir(config, email, attempt=1):
 
     root = rec_dir / "profiles"
     root.mkdir(parents=True, exist_ok=True)
-    safe = re.sub(r"[^a-zA-Z0-9]+", "_", email or "acct")[:40]
+    slug = _profile_slug_for_email(email or "acct")
     if attempt > 1 and (per_attempt or isolate_retries):
-        return (root / ("wmt-%s-try%d" % (safe, attempt))).resolve()
-    return (root / ("wmt-" + safe)).resolve()
+        return (root / ("wmt-%s-try%d" % (slug, attempt))).resolve()
+    return (root / ("wmt-" + slug)).resolve()
 
 def _ensure_country_us(page):
     combo_selectors = [
@@ -1718,7 +1894,7 @@ def _extract_text_from_message(msg):
     return "\n".join(parts)
 
 
-def fetch_walmart_code_from_imap(imap_config, since_ms=0, skip=(), minutes_back=10):
+def fetch_walmart_code_from_imap(imap_config, since_ms=0, skip=(), minutes_back=10, target_recipient=None):
     if not imap_config or not imap_config.get("email") or not imap_config.get("password"):
         return None
     mail = None
@@ -1729,9 +1905,9 @@ def fetch_walmart_code_from_imap(imap_config, since_ms=0, skip=(), minutes_back=
             timeout=20,
         )
         mail.login(imap_config["email"], imap_config["password"])
-        mail.select("INBOX")
+        mail.select("INBOX", readonly=True)
         since = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
-        status, data = mail.search(None, "(UNSEEN SINCE %s)" % since)
+        status, data = mail.search(None, "(SINCE %s)" % since)
         msg_ids = data[0].split() if (status == "OK" and data and data[0]) else []
         cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes_back)
         requested_cutoff = (
@@ -1739,11 +1915,13 @@ def fetch_walmart_code_from_imap(imap_config, since_ms=0, skip=(), minutes_back=
             if since_ms
             else None
         )
-        for msg_id in reversed(msg_ids):
-            status, msg_data = mail.fetch(msg_id, "(RFC822)")
+        for msg_id in reversed(msg_ids[-25:]):
+            status, msg_data = mail.fetch(msg_id, "(BODY.PEEK[])")
             if status != "OK" or not msg_data or not msg_data[0]:
                 continue
             msg = message_from_bytes(msg_data[0][1])
+            if not message_matches_recipient(msg, target_recipient):
+                continue
             date_hdr = msg.get("Date")
             if date_hdr:
                 try:
@@ -1763,10 +1941,6 @@ def fetch_walmart_code_from_imap(imap_config, since_ms=0, skip=(), minutes_back=
             body = _extract_text_from_message(msg)
             match = VERIFICATION_CODE_RE.search(body)
             if match and match.group(1) not in skip:
-                try:
-                    mail.store(msg_id, "+FLAGS", "\\Seen")
-                except Exception:
-                    pass
                 return match.group(1)
     except Exception:
         pass
@@ -1779,7 +1953,7 @@ def fetch_walmart_code_from_imap(imap_config, since_ms=0, skip=(), minutes_back=
     return None
 
 
-def retrieve_walmart_email_code(otp_endpoint, imap_config, since_ms, skip=(), timeout=90):
+def retrieve_walmart_email_code(otp_endpoint, imap_config, since_ms, skip=(), timeout=90, target_recipient=None):
     """Poll Connected Outlook (Graph) then IMAP for the Walmart email verification code."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1788,7 +1962,9 @@ def retrieve_walmart_email_code(otp_endpoint, imap_config, since_ms, skip=(), ti
             report_status("code_found", "Retrieved Walmart email verification code from Connected Outlook.")
             return code
         if imap_config:
-            code = fetch_walmart_code_from_imap(imap_config, since_ms=since_ms, skip=skip)
+            code = fetch_walmart_code_from_imap(
+                imap_config, since_ms=since_ms, skip=skip, target_recipient=target_recipient
+            )
             if code:
                 report_status("code_found", "Retrieved Walmart email verification code via IMAP.")
                 return code
@@ -1869,7 +2045,7 @@ def _click_walmart_resend_code(page, log=None):
         return False
 
 
-def _resolve_email_code(page, otp_endpoint, imap_config, since_ms, skip, window_ctrl, log):
+def _resolve_email_code(page, otp_endpoint, imap_config, since_ms, skip, window_ctrl, log, target_recipient=None):
     """Collect Walmart's email verification code the way the email task does.
 
     Phase 1: poll Connected Outlook/IMAP for 60s. Phase 2: click "Resend code" once and
@@ -1884,7 +2060,8 @@ def _resolve_email_code(page, otp_endpoint, imap_config, since_ms, skip, window_
                   "Waiting for the Walmart email verification code (up to %ds)..."
                   % EMAIL_CODE_AUTO_WAIT_S)
     code = retrieve_walmart_email_code(otp_endpoint, imap_config, since_ms, skip=skip,
-                                      timeout=EMAIL_CODE_AUTO_WAIT_S)
+                                      timeout=EMAIL_CODE_AUTO_WAIT_S,
+                                      target_recipient=target_recipient)
     if code:
         return code, "auto"
 
@@ -1901,7 +2078,8 @@ def _resolve_email_code(page, otp_endpoint, imap_config, since_ms, skip, window_
                       "Still waiting for the Walmart email verification code (up to %ds)..."
                       % EMAIL_CODE_RESEND_WAIT_S)
     code = retrieve_walmart_email_code(otp_endpoint, imap_config, resent_since, skip=skip,
-                                      timeout=EMAIL_CODE_RESEND_WAIT_S)
+                                      timeout=EMAIL_CODE_RESEND_WAIT_S,
+                                      target_recipient=target_recipient)
     if code:
         return code, "resent"
 
@@ -1931,7 +2109,8 @@ def _resolve_email_code(page, otp_endpoint, imap_config, since_ms, skip, window_
             # in for them, but only while the boxes are still untouched.
             if not _email_otp_has_text(page):
                 late = retrieve_walmart_email_code(otp_endpoint, imap_config, resent_since,
-                                                  skip=skip, timeout=1)
+                                                  skip=skip, timeout=1,
+                                                  target_recipient=target_recipient)
                 if late:
                     if window_ctrl is not None and not window_ctrl.is_hidden:
                         window_ctrl.hide()
@@ -2045,7 +2224,7 @@ def _verify_chain(page, email, otp_endpoint, imap_config, sms_endpoint, order_id
             waited_from = time.monotonic()
             code, code_state = _resolve_email_code(page, otp_endpoint, imap_config,
                                                    email_code_since, tried_email_codes,
-                                                   window_ctrl, log)
+                                                   window_ctrl, log, target_recipient=email)
             # The phased wait can run for minutes; hand that time back to the outer chain
             # deadline so the steps after the code are not cut off.
             deadline += time.monotonic() - waited_from
@@ -2411,21 +2590,22 @@ def _log_state(page, log, tag):
     log("[state:%s] engine=%s webdriver=%s vis=%s focus=%s abck=%s url=%s%s" % (tag, _ENGINE, info.get("webdriver"), info.get("vis"), info.get("fg"), abck, info.get("url"), frames))
 
 
-def _dump_diag(page, log, tag):
+def _dump_diag(page, log, tag, task_id=None):
     """Save page HTML + screenshot + frame list so a challenge the worker cannot see
     can be diagnosed from the recordings folder."""
     try:
         out_dir = _get_recordings_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        html_path = out_dir / ("walmart-diag-%s-%s.html" % (tag, stamp))
+        token = sanitize_diag_token(task_id or _ACTIVE_TASK_ID)
+        html_path = out_dir / ("walmart-diag-%s-%s-%s.html" % (tag, stamp, token))
         try:
             html_path.write_text(page.content(), encoding="utf-8", errors="replace")
             log("diag html: %s" % html_path)
         except Exception as exc:
             log("diag html failed: %s" % exc)
         try:
-            png_path = out_dir / ("walmart-diag-%s-%s.png" % (tag, stamp))
+            png_path = out_dir / ("walmart-diag-%s-%s-%s.png" % (tag, stamp, token))
             page.screenshot(path=str(png_path), timeout=5000, animations="disabled")
             log("diag screenshot: %s" % png_path)
         except Exception as exc:
@@ -3479,14 +3659,15 @@ def _enter_invisible(proxy_config, pw_headless, profile_dir, seed):
 
 
 def _open_chrome_context(pw, profile_dir, proxy_config, tz, hide_browser, email,
-                         park_offscreen, channel="chrome", disable_http2=False):
+                         park_offscreen, channel="chrome", disable_http2=False, slot_index=0):
     """Hardened real-Chrome persistent context â€” the fallback engine, kept from the
     previous Chromium/patchright behavior so a machine without invisible_playwright
     (or a failed stealth launch) still completes the run."""
     global _ENGINE
     _clear_stale_profile_locks(profile_dir)
     lk = dict(headless=False, args=launch_args(hide_browser, disable_http2=disable_http2,
-                                                park_offscreen=park_offscreen, email=email),
+                                                park_offscreen=park_offscreen, email=email,
+                                                slot_index=slot_index),
               locale="en-US", viewport=None, timezone_id=tz)
     if channel:
         lk["channel"] = channel
@@ -3537,6 +3718,10 @@ def run_walmart_signup(config):
     max_attempts = max(1, int(config.get("maxAttempts") or 3))
     hide_browser = bool(config.get("headless", True))
     show_signal_path = config.get("showBrowserSignalPath")
+    slot_index = int(config.get("slotIndex") or 0)
+    task_id = config.get("taskId")
+    global _ACTIVE_TASK_ID
+    _ACTIVE_TASK_ID = str(task_id or "")
     warmup_enabled = config.get("warmupEnabled", True)
     max_phone_swaps = int(config.get("maxPhoneSwaps") or 1)   # default 1, was hardcoded 2
     fast_warmup = bool(config.get("fastWarmup", False))
@@ -3565,7 +3750,8 @@ def run_walmart_signup(config):
     report_status("proxy_used", "Browser will launch via %s (attempt %d/%d)" % (proxy_label, attempt, max_attempts))
     rec_dir = _get_recordings_dir(config)
     profile_dir = resolve_profile_dir(config, email, attempt=attempt)
-    logp = str(rec_dir / ("walmart-signup-" + time.strftime("%Y%m%d-%H%M%S") + ".log"))
+    diag_token = sanitize_diag_token(task_id)
+    logp = str(rec_dir / ("walmart-signup-%s-%s.log" % (time.strftime("%Y%m%d-%H%M%S"), diag_token)))
 
     def log(msg):
         log_line(logp, msg)
@@ -3624,16 +3810,20 @@ def run_walmart_signup(config):
     use_win_park = (sys.platform == "win32" and HAS_INVISIBLE
                     and hide_browser and park_offscreen)
     if use_win_park:
-        window_ctrl = BrowserWindowController(hide_initially=True, show_signal_path=show_signal_path)
+        window_ctrl = BrowserWindowController(
+            hide_initially=True, show_signal_path=show_signal_path, slot_index=slot_index
+        )
         window_ctrl.start()
     elif sys.platform == "win32":
         window_ctrl = WindowController(hidden=hide_browser, show_signal_path=show_signal_path,
-                                       park_offscreen=park_offscreen)
+                                       park_offscreen=park_offscreen, slot_index=slot_index)
         if hide_browser:
             window_ctrl.start()
     else:
         window_ctrl = WindowController(hidden=hide_browser, show_signal_path=show_signal_path,
-                                       park_offscreen=park_offscreen)
+                                       park_offscreen=park_offscreen, slot_index=slot_index)
+        if sys.platform == "darwin":
+            window_ctrl.start()
 
     try:
         global _ENGINE
@@ -3668,7 +3858,8 @@ def run_walmart_signup(config):
                     raise RuntimeError("No browser engine available (invisible_playwright and playwright/patchright both missing).")
                 with sync_playwright() as pw:
                     ctx = _open_chrome_context(pw, profile_dir, proxy_config, tz, hide_browser, email,
-                                               park_offscreen, disable_http2=disable_http2)
+                                               park_offscreen, disable_http2=disable_http2,
+                                               slot_index=slot_index)
                     try:
                         page = ctx.pages[0] if ctx.pages else ctx.new_page()
                         _run_flow(page, email, password, first_name, last_name, sms_endpoint, warmup_enabled, log,
@@ -3840,6 +4031,14 @@ def main():
             config = json.loads(Path(args.config).read_text(encoding="utf-8"))
         except Exception as exc:
             report_status("error", "Could not read config file: %s" % exc)
+            sys.exit(1)
+    elif not sys.stdin.isatty():
+        try:
+            raw_stdin = sys.stdin.read().strip()
+            if raw_stdin:
+                config = json.loads(raw_stdin)
+        except Exception as exc:
+            report_status("error", "Could not read stdin config: %s" % exc)
             sys.exit(1)
     if not config:
         report_status("error", "No task configuration provided.")

@@ -21,6 +21,7 @@ import { orderEmailVisit, type OrderEmailVisit } from './utils/order-email';
 import { currentReportRange, readSavedReportRange, saveReportRange } from './utils/order-reporting';
 import type { OrderRecord, RaffleRecord } from './types/orders';
 import { installAppLayoutBasis } from './utils/appLayout';
+import { logCreatorEvent, syncTestLoggerStatus } from './utils/creatorTestLogger';
 
 const CardVaultView = lazy(() => import('./components/cards/CardVaultView').then(module => ({ default: module.CardVaultView })));
 const TemplatesView = lazy(() => import('./components/templates/TemplatesView').then(module => ({ default: module.TemplatesView })));
@@ -46,6 +47,14 @@ export default function App() {
   }, [orderRange]);
   const [orderVisit, setOrderVisit] = useState<{ id?: string; scope?: { ids: string[]; label: string; initialFilter?: 'confirmed' }; section?: 'shipping'; tracker?: boolean; includeAllDates?: boolean; returnTo?: 'dashboard' | 'finance' | 'checkout-analyzer' }>();
   const reportReturn = activeTab === 'orders' ? orderVisit?.returnTo : undefined;
+  useEffect(() => {
+    void syncTestLoggerStatus();
+  }, []);
+
+  useEffect(() => {
+    logCreatorEvent('ui.tab_change', { activeTab });
+  }, [activeTab]);
+
   useEffect(() => { if (activeTab !== 'orders') setOrderVisit(undefined); }, [activeTab]);
   useEffect(() => { if (emailWorkspaceActive) setEmailAccountsOpened(true); }, [emailWorkspaceActive]);
   useEffect(() => {

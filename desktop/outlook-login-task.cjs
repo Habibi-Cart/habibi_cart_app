@@ -3,7 +3,8 @@ const { readFile } = require('node:fs/promises');
 const { existsSync } = require('node:fs');
 const { gunzipSync } = require('node:zlib');
 const path = require('node:path');
-const { ensureLoginChromiumPython } = require('./signup-task.cjs');
+const { ensureLoginChromiumPython, killProcessTree } = require('./signup-task.cjs');
+const { emitTestLog } = require('./creator-test-logger.cjs');
 
 const messages = {
   browser: 'Opening Microsoft sign-in in minimized Chromium…',
@@ -114,7 +115,13 @@ function createSession(script, { aycdDirectory, login, pythonExe }) {
   ].join('\n');
   const pythonCmd = pythonExe ? { cmd: pythonExe, args: [] } : defaultLoginPythonCommand();
   const child = spawn(pythonCmd.cmd, [...pythonCmd.args, '-E', '-B', '-X', 'utf8', '-c', bootstrap], {
-    env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true
+    env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: process.platform !== 'win32'
+  });
+  emitTestLog({
+    source: 'mail-connect',
+    event: 'login_worker.spawn',
+    pid: child.pid,
+    data: { python: pythonCmd.cmd, script: 'outlook-login-task.py' }
   });
   const attempts = new Map();
   let sequence = 0;
@@ -176,7 +183,7 @@ function createSession(script, { aycdDirectory, login, pythonExe }) {
     send({ command: 'close' });
     closed = true;
     child.stdin.end();
-    killTimer = setTimeout(() => child.kill(), 4000).unref();
+    killTimer = setTimeout(() => { void killProcessTree(child); }, 4000).unref();
   };
   child.stdin.on('error', () => {});
   child.stdout.setEncoding('utf8');
@@ -189,15 +196,35 @@ function createSession(script, { aycdDirectory, login, pythonExe }) {
       const attempt = attempts.get(Number(id));
       if (!attempt) continue;
       if (stage.startsWith('done:')) {
+        emitTestLog({
+          source: 'mail-connect',
+          event: 'login_worker.done',
+          pid: child.pid,
+          stage,
+          data: { attemptSeq: Number(id), exitCode: Number(stage.slice(5)), lastStage: attempt.latestStage, lastPage: attempt.lastPage }
+        });
         finish(Number(id), Number(stage.slice(5)));
       } else if (Object.hasOwn(messages, stage)) {
         attempt.latestStage = stage;
         if (Object.hasOwn(completedSteps, stage)) attempt.lastCompleted = completedSteps[stage];
+        emitTestLog({
+          source: 'mail-connect',
+          event: 'login_worker.stage',
+          pid: child.pid,
+          stage,
+          data: { attemptSeq: Number(id), message: messages[stage] }
+        });
         if (!attempt.signal.aborted) attempt.onStatus({
           wait: messages[stage], lastCompleted: completedSteps[stage], manual: stage === 'owner' || stage === 'consent_owner'
         });
       } else if (stage.startsWith('proxy_error:')) {
         attempt.proxyErrorCode = stage.slice(12);
+        emitTestLog({
+          source: 'mail-connect',
+          event: 'login_worker.proxy_error',
+          pid: child.pid,
+          data: { attemptSeq: Number(id), proxyErrorCode: attempt.proxyErrorCode }
+        });
       } else if (stage.startsWith('page:')) {
         const page = stage.slice(5);
         attempt.lastPage = Object.hasOwn(pageLabels, page) ? pageLabels[page] : undefined;

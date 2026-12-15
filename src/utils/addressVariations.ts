@@ -7,6 +7,7 @@ export type AddressJig = {
   representation?: { version: 1; key: string; reused: boolean };
   zip?: string;
   tier: 'street' | 'secondary' | 'additional'; family: string;
+  semanticRoot?: string;
   mode?: 'standard' | 'advanced'; band?: number; slot?: string;
   sourceKey?: string; propertyType?: 'house' | 'apartment'; unitId?: string;
 };
@@ -25,18 +26,50 @@ export function enumerateAddressVariations(address1: string, address2 = '', opti
   return propertyAddressVariants(address1, address2, options);
 }
 
-/** Shuffle within families, then rotate families for a balanced batch. */
+/** Rotate distinct semantic roots first (keeping each root's cleanest representation first) for maximum diversity. */
 function balanced(values: AddressJig[], random: () => number): AddressJig[] {
-  const buckets = new Map<string,AddressJig[]>();
-  for (const value of shuffle(values,random)) { const bucket=buckets.get(value.family) ?? []; bucket.push(value); buckets.set(value.family,bucket); }
-  const groups = shuffle([...buckets.values()],random); const result: AddressJig[]=[];
-  while (groups.some(g=>g.length)) for (const group of groups) { const next=group.pop(); if(next) result.push(next); }
+  const buckets = new Map<string, AddressJig[]>();
+  for (const value of values) {
+    const key = value.semanticRoot ?? value.family;
+    const bucket = buckets.get(key) ?? [];
+    bucket.push(value);
+    buckets.set(key, bucket);
+  }
+  // Keep each root's primary representation first (index 0) and shuffle secondary spellings within that root.
+  const groups = shuffle(
+    [...buckets.values()].map(bucket => [bucket[0], ...shuffle(bucket.slice(1), random)]),
+    random
+  );
+  const result: AddressJig[] = [];
+  let round = 0;
+  let added = true;
+  while (added) {
+    added = false;
+    for (const group of groups) {
+      if (round < group.length) {
+        result.push(group[round]);
+        added = true;
+      }
+    }
+    round++;
+  }
   return result;
 }
-export function orderAddressVariations(pool: AddressJig[], _options: AddressJigOptions = {}, random = Math.random): AddressJig[] {
+export function orderAddressVariations(pool: AddressJig[], options: AddressJigOptions = {}, random = Math.random): AddressJig[] {
   const street=pool.filter(a=>a.tier==='street');
-  const secondary=balanced(pool.filter(a=>a.tier==='secondary'),random);
-  const additional=balanced(pool.filter(a=>a.tier==='additional'),random);
+  const secondaryAll=pool.filter(a=>a.tier==='secondary');
+  // Keep the first (original supplied) secondary representation at the front when present so slot 0 preserves exact component type.
+  const secondary = secondaryAll.length > 1 && secondaryAll[0].family === 'components'
+    ? [secondaryAll[0], ...balanced(secondaryAll.slice(1), random)]
+    : balanced(secondaryAll, random);
+  const additionalAll = pool.filter(a => a.tier === 'additional');
+  // When Line 1 prefixes are explicitly enabled, surface prefixed+tagged combinations first for maximum Line 1 diversity.
+  const additional = options.addRandomPrefix
+    ? [
+        ...balanced(additionalAll.filter(a => a.family.startsWith('prefix:')), random),
+        ...balanced(additionalAll.filter(a => !a.family.startsWith('prefix:')), random)
+      ]
+    : balanced(additionalAll, random);
   // Legacy "mixed" settings now follow the same strict waterfall as fallback.
   return [...street,...secondary,...additional];
 }

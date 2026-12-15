@@ -1,4 +1,5 @@
 ﻿import React, { useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { fixDuplicateFields, DEFAULT_UNIQUE_FIELDS, DUPLICATE_LABELS, displayDuplicateValue, type DuplicateField } from '../../utils/profileWorkflow';
 import { reviewGroupDuplicates, prepareDuplicateDeletion, confirmedDuplicateDeletion, type DuplicateDeletionReview } from '../../utils/duplicateReview';
@@ -12,7 +13,16 @@ export const GroupDuplicatesModal: React.FC = () => {
 };
 
 const DuplicateReviewForm: React.FC = () => {
-  const { dupesGroupId, setDupesGroupId, profiles, groups, moveToIncomplete, deleteMultipleProfiles, openEditProfile, pushHistory } = useProfileStore();
+  const { dupesGroupId, setDupesGroupId, profiles, groups, moveToIncomplete, deleteMultipleProfiles, openEditProfile, pushHistory } = useProfileStore(useShallow(s => ({
+    dupesGroupId: s.dupesGroupId,
+    setDupesGroupId: s.setDupesGroupId,
+    profiles: s.profiles,
+    groups: s.groups,
+    moveToIncomplete: s.moveToIncomplete,
+    deleteMultipleProfiles: s.deleteMultipleProfiles,
+    openEditProfile: s.openEditProfile,
+    pushHistory: s.pushHistory
+  })));
   const [fixing, setFixing] = useState<{ id: string; field: DuplicateField } | null>(null);
   const [fixAllOpen, setFixAllOpen] = useState(false);
   const [domain, setDomain] = useState('');

@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import type { Profile } from '../src/types';
 import { STANDARD_TEMPLATES, DEFAULT_TEMPLATE, HALO_TEMPLATE, HAYHA_TEMPLATE, NSB_TEMPLATE, REFRACT_TEMPLATE, SHIKARI_TEMPLATE, STELLAR_AIO_TEMPLATE, SWFT_AIO_TEMPLATE, VALOR_TEMPLATE, AYCD_TEMPLATE } from '../src/data/templates';
 import { exportProfilesWithCards, importProfileRows } from '../src/utils/cardCsv';
-import { parseCsvFile } from '../src/utils/csvHandler';
+import { parseCsvFile, profileExportValues } from '../src/utils/csvHandler';
 import { exportProfiles, exportTemplateFile } from '../src/utils/profileExport';
 import { importCoverage, parseProfileFile, resolveImportMapping, templateFromImport } from '../src/utils/profileImport';
 import { verifyExport } from '../src/utils/transferReview';
 import { decodeExpression, evaluateExpression } from '../src/utils/templateExpressions';
+import { completionReasons } from '../src/utils/profileWorkflow';
 
 // Synthetic data only: fictional names, 555 phones and a standard test card number.
 const profile: Profile = {
@@ -115,6 +116,8 @@ for (const template of STANDARD_TEMPLATES) test(`${template.name}: export, verif
   assert.equal(p.billingSameAsShipping, false);
   assert.equal(p.billingAddress1, '900 Example Road');
   assert.equal(p.billingCity, 'Wayne');
+  assert.equal(p.billingCountry, 'US');
+  assert.deepEqual(completionReasons({ ...p, id: 'rt', createdAt: '', updatedAt: '' }), []);
   assert.equal(p.cardNumberLast4, '1111');
   assert.equal(p.encryptedCardNumber, 'enc-1111');
   assert.equal(p.expirationMonth, '08');
@@ -185,4 +188,64 @@ test('a custom JSON layout keeps prototype-named paths on each exported record',
   } finally {
     Reflect.deleteProperty(Object.prototype, 'email');
   }
+});
+
+test('Valor keyed JSON supports profile IDs starting with card/shipping/billing/payment', () => {
+  const valorJson = JSON.stringify({
+    'card-01': { id: 'card-01', name: 'Card One', email: 'a@example.com', shipping: { line1: '1 Main' }, billing: { line1: '1 Main' }, paymentDetails: { number: '4111' } },
+    'shipping-main': { id: 'shipping-main', name: 'Ship Two', email: 'b@example.com', shipping: { line1: '2 Main' }, billing: { line1: '2 Main' }, paymentDetails: { number: '4242' } },
+    card: { id: 'card', name: 'Literal Card Key', email: 'c@example.com', shipping: { line1: '3 Main' }, billing: { line1: '3 Main' }, paymentDetails: { number: '4000' } }
+  });
+  const parsed = parseProfileFile(valorJson, parseCsvFile);
+  assert.equal(parsed.keyed, true);
+  assert.equal(parsed.rows.length, 3);
+  assert.equal(parsed.rows[0].name, 'Card One');
+  assert.equal(parsed.rows[2].id, 'card');
+
+  const singleNested = parseProfileFile(JSON.stringify({
+    shipping: { first: 'A', last: 'B', city: 'Troy', state: 'NY' },
+    billing: { first: 'A', last: 'B', city: 'Troy', state: 'NY' },
+    card: { type: 'Visa', last4: '1111', month: '08', year: '2029' }
+  }), parseCsvFile);
+  assert.equal(singleNested.keyed, false);
+  assert.equal(singleNested.rows.length, 1);
+});
+
+test('cardExpiry exports MM/YY and cardless profiles do not default cardType to Visa', () => {
+  const withCard = profileExportValues(profile);
+  assert.equal(withCard.cardExpiry, '08/29');
+  assert.equal(withCard.cardType, 'Visa');
+
+  const cardless: Profile = {
+    ...profile,
+    cardId: undefined,
+    cardType: undefined,
+    cardNumberLast4: undefined,
+    encryptedCardNumber: undefined,
+    encryptedCardCvv: undefined,
+    expirationMonth: undefined,
+    expirationYear: undefined
+  };
+  const values = profileExportValues(cardless);
+  assert.equal(values.cardType, '');
+  assert.equal(values.cardExpiry, '');
+});
+
+test('decodeExpression splits space-separated names properly and stays linear on adversarial inputs', () => {
+  assert.deepEqual(
+    decodeExpression('{shippingFirstName} {shippingLastName}', 'Casey Tester'),
+    [['shippingFirstName', 'Casey'], ['shippingLastName', 'Tester']]
+  );
+  assert.deepEqual(
+    decodeExpression('{shippingFirstName} {shippingLastName}', 'Mary Ann Lee'),
+    [['shippingFirstName', 'Mary'], ['shippingLastName', 'Ann Lee']]
+  );
+  assert.deepEqual(decodeExpression('{shippingFirstName} {shippingLastName}', 'SingleWord'), []);
+
+  // Adversarial multi-placeholder mismatch must finish in milliseconds (no catastrophic backtracking).
+  const start = Date.now();
+  const adversarial = decodeExpression('{a} {b} {c} {d} {e} {f} {g} {h}-END', 'x '.repeat(4000) + 'NOPE');
+  const elapsed = Date.now() - start;
+  assert.deepEqual(adversarial, []);
+  assert.ok(elapsed < 100, `decodeExpression took ${elapsed}ms on adversarial input`);
 });

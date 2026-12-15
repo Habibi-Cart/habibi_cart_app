@@ -1,5 +1,5 @@
 import type { OrderMoney, OrderProduct, OrderRecord } from '../types/orders';
-import { checkout, cohortDate, dashboardProducts, inRange, presetRange, sumMoney, uniqueOrders, usableAmount, validRange, type ReportRange } from './order-reporting';
+import { checkout, cohortDate, comparableProductName, dashboardProducts, inRange, presetRange, sumMoney, uniqueOrders, usableAmount, validRange, type ReportRange } from './order-reporting';
 
 export const shareItemLimit = 6;
 export const sharePageCount = (data: DashboardShareData) => Math.max(1, Math.ceil(data.items.length / shareItemLimit));
@@ -34,7 +34,7 @@ const retailerLabel = (name: string, fallback: string) => publicRetailers.has(na
 const shareDate = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
 export const shareMoney = (value: { currency: string; cents: number }) => new Intl.NumberFormat('en-US', { style: 'currency', currency: value.currency, currencyDisplay: 'symbol' }).format(value.cents / 100);
 export const shareItemPrice = (item: DashboardShareItem) => item.priceDisplay || (item.unitPrice ? shareMoney(item.unitPrice) + ' each' : '—');
-export const shareRoundedMoney = (value: { currency: string; cents: number }) => new Intl.NumberFormat('en-US', { style: 'currency', currency: value.currency, currencyDisplay: 'symbol', minimumFractionDigits: 0, maximumFractionDigits: 0 }).format(Math.ceil(value.cents / 100));
+export const shareRoundedMoney = (value: { currency: string; cents: number }) => new Intl.NumberFormat('en-US', { style: 'currency', currency: value.currency, currencyDisplay: 'symbol', minimumFractionDigits: 0, maximumFractionDigits: 0 }).format(Math.round(value.cents / 100));
 export const shareDisplayName = (value: string) => value.normalize('NFKC').replace(/[\p{Cf}\p{Cc}]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40);
 
 function sharePeriod(range: ReportRange) {
@@ -53,6 +53,9 @@ function shareItemName(name: string) {
     .replace(/[\p{L}\p{N}._+%'~-]+@[\p{L}\p{N}.-]+\.[\p{L}]{2,}/gu, '[email omitted]')
     .replace(/(?<!\d)\+\d[\d ().-]{6,20}\d(?!\d)|(?<!\d)(?:1[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4}(?!\d)/g, '[phone omitted]')
     .replace(/\b(?:contact|e-?mail|phone|ship to|(?:shipping|billing|delivery) address|profile|tracking (?:id|number)|order (?:id|number))\s*:\s*[^;|]+/gi, '[details omitted]')
+    .replace(/\b(?:order|tracking)\s*(?:#|no\.?|number|id)\s*[:#-]?\s*[a-z0-9][a-z0-9-]{3,}/gi, '[order omitted]')
+    .replace(/\b1Z[A-Z0-9]{16}\b/gi, '[tracking omitted]')
+    .replace(/(?<!\d)9[2-5]\d{18,21}(?!\d)/g, '[tracking omitted]')
     .replace(/\s+/g, ' ').trim();
   return text || 'Unnamed item';
 }
@@ -80,7 +83,7 @@ export function dashboardShareData(orders: OrderRecord[], range: ReportRange, re
     unknownQuantity: row.unknownLines > 0,
     ...(row.photo && { photo: row.photo }),
     ...(() => {
-      const matches = successful.filter(order => row.orderIds.includes(order.id)).flatMap(order => order.products.filter(product => row.sku ? normalize(product.sku ?? '') === normalize(row.sku) : !product.sku && normalize(product.name) === normalize(row.name)).map(product => ({ order, product })));
+      const matches = successful.filter(order => row.orderIds.includes(order.id)).flatMap(order => order.products.filter(product => row.sku ? (product.sku ? normalize(product.sku) === normalize(row.sku) : comparableProductName(product.name) === comparableProductName(row.name)) : !product.sku && comparableProductName(product.name) === comparableProductName(row.name)).map(product => ({ order, product })));
       const manualEach = matches.flatMap(({ order, product }) => {
         const saved = order.manualDetails?.itemPrices?.find(item => item.identity === product.photoIdentity)?.amount;
         const price = validMoney(saved) ? saved : product.priceSource === 'manual' ? unitPrice(product) : undefined;

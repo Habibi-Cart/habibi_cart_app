@@ -87,8 +87,8 @@ test('group names, imports, selected moves and group-only removal preserve stick
   await assert.rejects(service.createProxyGroup(' pilot '), /already exists/);
   await assert.rejects(service.renameProxyGroup({ id: pilot, name: 'TB Deleted' }), /already exists/);
   const imported = await service.importProxies({ groupId: pilot,
-    text: 'pilot.example.test:8080:fixture:password\nnot a proxy\nproxy-0.example.test:8080:fixture-user-0:other\npilot.example.test:8080:fixture:duplicate' });
-  // Same proxy is allowed in a different group (line 3), while duplicates inside the same group (line 4) are skipped.
+    text: 'pilot.example.test:8080:fixture:password\nnot a proxy\nproxy-0.example.test:8080:fixture-user-0:other\npilot.example.test:8080:fixture:password' });
+  // Same proxy is allowed in a different group (line 3), while identical duplicates inside the same group (line 4) are skipped.
   assert.equal(imported.added, 2);
   assert.deepEqual(imported.issues.map(issue => issue.line), [2, 4]);
   assert.doesNotMatch(JSON.stringify(imported), /password|fixture-user/);
@@ -330,4 +330,58 @@ test('ungrouped records added by an older app are migrated once without disturbi
   assert.deepEqual(records.slice(0, 3), legacyWrite.entries.slice(0, 3));
   assert.equal(records.at(-1).id, 'legacy-addition');
   assert.deepEqual(await make().listProxies(), migrated);
+});
+
+test('password-aware dedup allows rotating residential siblings, preserves https/socks5 schemes, supports copy/export/edit/bulk-edit, and surfaces broken references', async t => {
+  let copiedText = '';
+  let exportedText = '';
+  const { service } = await setup(t, legacyProxies(1), {
+    copyToClipboard: text => { copiedText = text; },
+    saveProxyExport: async text => { exportedText = text; return true; }
+  });
+  const initial = await service.listProxies();
+  const groupId = initial.groups[0].id;
+  // Rotating residential siblings (same host/port/user, different password) both import; exact dup skipped; https/socks5 preserved
+  const res = await service.importProxies({
+    groupId,
+    text: [
+      'res.example.test:8000:user:session-1',
+      'res.example.test:8000:user:session-2',
+      'res.example.test:8000:user:session-1',
+      'https://u:p@secure.example.test:443',
+      'socks5://socks.example.test:1080'
+    ].join('\n')
+  });
+  assert.equal(res.added, 4);
+  assert.deepEqual(res.issues.map(i => i.line), [3]);
+  const lines = await service.getGroupProxyLines(groupId);
+  assert.ok(lines.includes('res.example.test:8000:user:session-1'));
+  assert.ok(lines.includes('res.example.test:8000:user:session-2'));
+  assert.ok(lines.includes('https://u:p@secure.example.test:443'), 'https scheme must be preserved');
+  assert.ok(lines.includes('socks5://socks.example.test:1080'), 'socks5 scheme must be preserved');
+
+  // Copy & Export keep credentials out of listProxies() while writing full lines
+  const copyRes = await service.copyProxies({ groupId });
+  assert.equal(copyRes.count, 5);
+  assert.match(copiedText, /https:\/\/u:p@secure\.example\.test:443/);
+  const exportRes = await service.exportProxies({ groupId });
+  assert.equal(exportRes.cancelled, false);
+  assert.equal(exportRes.count, 5);
+  assert.match(exportedText, /socks5:\/\/socks\.example\.test:1080/);
+
+  // Edit single proxy & bulk update protocol/auth
+  const target = res.proxies.find(p => p.server === 'http://res.example.test:8000');
+  const editable = await service.getProxyForEdit({ id: target.id });
+  assert.match(editable.line, /^res\.example\.test:8000:user:session-/);
+  const edited = await service.updateProxy({ id: target.id, line: 'https://newu:newp@res.example.test:8443', groupId });
+  assert.ok(edited.proxies.some(p => p.id === target.id && p.server === 'https://res.example.test:8443'));
+
+  const bulk = await service.bulkUpdateProxies({ ids: [target.id], clearAuth: true, scheme: 'socks5:' });
+  assert.equal(bulk.updated, 1);
+  assert.ok(bulk.proxies.some(p => p.id === target.id && p.server === 'socks5://res.example.test:8443' && !p.authenticated));
+
+  // Deleting group with assigned Outlook accounts surfaces brokenAccounts for repair
+  const afterDelete = await service.deleteProxyGroup({ id: groupId, removeProxies: true, revision: bulk.revision });
+  assert.equal(afterDelete.brokenAccounts.length, 1);
+  assert.equal(afterDelete.brokenAccounts[0].id, 'b');
 });

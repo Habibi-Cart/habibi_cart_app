@@ -44,6 +44,17 @@ export function normalizeFailureEmail(email: string | null | undefined): string 
   return String(email || '').trim().toLowerCase();
 }
 
+export function normalizeFailureScope(scope?: string | null): string {
+  return String(scope || '').trim().toLowerCase();
+}
+
+function scopedFailureKey(email: string | null | undefined, scope?: string | null): string {
+  const normalizedEmail = normalizeFailureEmail(email);
+  if (!normalizedEmail) return '';
+  const normalizedScope = normalizeFailureScope(scope);
+  return normalizedScope ? `${normalizedScope}::${normalizedEmail}` : normalizedEmail;
+}
+
 export function emptyEmailFailureHistory(): EmailFailureHistory {
   return { version: 1, entries: {} };
 }
@@ -99,24 +110,33 @@ export function writeEmailFailureHistory(
   }
 }
 
-export function emailFailureCount(email: string | null | undefined, storage?: FailureHistoryStorage): number {
-  const key = normalizeFailureEmail(email);
+export function emailFailureCount(
+  email: string | null | undefined,
+  storage?: FailureHistoryStorage,
+  scope?: string | null
+): number {
+  const key = scopedFailureKey(email, scope);
   if (!key) return 0;
   return Number(readEmailFailureHistory(storage).entries[key]?.count || 0);
 }
 
-/** An address is parked once it has failed this many times across runs. */
-export function isEmailParkedForBatches(email: string | null | undefined, storage?: FailureHistoryStorage): boolean {
-  return emailFailureCount(email, storage) >= maxEmailFailuresBeforeParking;
+/** An address is parked once it has failed this many times across runs (scoped per retailer/provider when supplied). */
+export function isEmailParkedForBatches(
+  email: string | null | undefined,
+  storage?: FailureHistoryStorage,
+  scope?: string | null
+): boolean {
+  return emailFailureCount(email, storage, scope) >= maxEmailFailuresBeforeParking;
 }
 
 /** Record one more failed attempt for an address; returns the new cumulative count. */
 export function recordEmailFailure(
   email: string | null | undefined,
   code?: string | null,
-  storage?: FailureHistoryStorage
+  storage?: FailureHistoryStorage,
+  scope?: string | null
 ): number {
-  const key = normalizeFailureEmail(email);
+  const key = scopedFailureKey(email, scope);
   if (!key) return 0;
   const now = Date.now();
   const history = readEmailFailureHistory(storage, now);
@@ -132,8 +152,12 @@ export function recordEmailFailure(
 }
 
 /** Forget an address — used on a successful creation and when the user retries a row by hand. */
-export function clearEmailFailure(email: string | null | undefined, storage?: FailureHistoryStorage): void {
-  const key = normalizeFailureEmail(email);
+export function clearEmailFailure(
+  email: string | null | undefined,
+  storage?: FailureHistoryStorage,
+  scope?: string | null
+): void {
+  const key = scopedFailureKey(email, scope);
   if (!key) return;
   const history = readEmailFailureHistory(storage);
   if (!history.entries[key]) return;

@@ -23,12 +23,12 @@ export function nameReference(names:CreationNameSettings,key:NameKey,address?:Sa
   return (address?names.addressOverrides?.[address.id]?.[key]?.reference?.trim():undefined)||names.components?.[key].reference?.trim()||names[key].trim()||sourceNameComponent(address,key);
 }
 export function componentNameOptions(names:CreationNameSettings,key:NameKey,address?:SavedAddress):NameConfiguration {
-  const c=effectiveNameControl(names,key,address?.id),reference=nameReference(names,key,address);
-  return {...names,components:undefined,mode:nameMethod(names,c),firstName:key==='firstName'?reference:'',lastName:key==='lastName'?reference:'',gender:key==='firstName'?(c.gender??names.gender):'mixed',sameInitial:key==='firstName'?(c.sameInitial??names.sameInitial):false};
+  const c=effectiveNameControl(names,key,address?.id),reference=nameReference(names,key,address),mode=nameMethod(names,c);
+  return {...names,components:undefined,mode,firstName:key==='firstName'?reference:'',lastName:key==='lastName'?reference:'',gender:key==='firstName'?(c.gender??names.gender):'mixed',sameInitial:key==='firstName'?(c.sameInitial??names.sameInitial):false};
 }
 export function componentNameSummary(names:CreationNameSettings,key:NameKey,addressId?:string):string {
   const c=effectiveNameControl(names,key,addressId);
-  return c.mode==='generate'?`Generate (${nameMethod(names,c)==='smart'?'Smart Name Variations':'Random Names'})`:c.mode==='set'?`Set: ${c.value.trim()||'(unfinished)'}`:c.mode==='list'?'My list, in planned Preview order':'Keep existing';
+  return c.mode==='generate'?`${nameMethod(names,c)==='smart'?'Smart Name Variation':'Random'}`:c.mode==='set'?`Set: ${c.value.trim()||'(unfinished)'}`:c.mode==='list'?'Custom list':'Keep saved';
 }
 export function updateAddressNameOverride(names:CreationNameSettings,id:string,key:NameKey,value?:NameComponentControl):CreationNameSettings {
   const addressOverrides={...names.addressOverrides},entry={...addressOverrides[id]};
@@ -65,11 +65,12 @@ export function planCreationNames(names:CreationNameSettings,quantity:number,add
     const ref=nameReference(names,key,a);
     if(options.mode==='smart'&&!isValidNameComponent(ref)){limitations.set(`${a?.id}:${key}`,`${a?.label||'This batch'}: no usable ${namePartLabel(key)} name for Smart generation. Enter a reference ${namePartLabel(key)} name or choose another action.`);poolCache.set(cacheKey,[]);return [];}
     let pool=(key==='firstName'?firstNameCandidates(options):surnameCandidates(options)).filter(isValidNameComponent);
+    const legacySavedOrder=!!(key==='firstName'&&options.mode==='smart'&&a&&names.savedFirstVariations&&!names.addressOverrides?.[a.id]?.firstName&&!controls.firstName.reference&&!names.firstName.trim());
     if(key==='firstName'&&options.mode==='smart'&&a){
-      if(names.savedFirstVariations&&!names.addressOverrides?.[a.id]?.firstName&&!controls.firstName.reference&&!names.firstName.trim())pool=firstNameVariants(sourceNameComponent(a,'firstName'),'family');
+      if(legacySavedOrder)pool=firstNameVariants(sourceNameComponent(a,'firstName'),options.sameInitial?'smart':'family');
       const original=pool.find(n=>n.toLowerCase()===ref.toLowerCase());if(original)pool=[original,...pool.filter(n=>n!==original)];
     }
-    if(options.mode==='random')pool=shuffle(pool,componentRandom(key,a?.id??'regular'));
+    if(options.mode==='random'||(options.mode==='smart'&&!legacySavedOrder&&(key==='lastName'||options.sameInitial)))pool=shuffle(pool,componentRandom(key,a?.id??'regular'));
     poolCache.set(cacheKey,pool);return pool;
   };
   for(let i=0;i<planned;i++){

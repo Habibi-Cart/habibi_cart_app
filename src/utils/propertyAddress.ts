@@ -1,4 +1,4 @@
-import {addressDraftFormats} from './addressDraftFormats';
+import {ALL_HOUSE_DESCRIPTOR_FAMILIES, addressDraftFormats} from './addressDraftFormats';
 import {orderAddressVariations} from './addressVariations';
 import { formatAddress } from './addressFormatter';
 import type { AddressJigOptions, Profile } from '../types';
@@ -141,13 +141,24 @@ export function jigAddressIssues(p: Profile): string[] {
     const metadata=p.addressRepresentation;
     if(metadata.version!==1||typeof metadata.reused!=='boolean'||typeof metadata.key!=='string'||!p.baseAddress){errors.push('Address representation changed. Refresh or confirm a manual address correction.');return errors;}
     const input={...p.baseAddress,city:p.shippingCity,state:p.shippingState,zip:p.shippingZip,country:p.shippingCountry};
-    const formats=addressDraftFormats(input,p.addressJigOptions,p.addressAdvancedConfirmed===true);
+    const hasLine1Prefix=/^[BCDFGHJKLMNPQRSTVWXYZ]{3}\s+\d/.test((p.shippingAddress1||'').trim());
+    const validateOptions: AddressJigOptions = p.addressJigOptions?.descriptorFamilies
+      ? { ...p.addressJigOptions, ...(hasLine1Prefix ? { addRandomPrefix: true } : {}) }
+      : { ...p.addressJigOptions, descriptorFamilies: [...ALL_HOUSE_DESCRIPTOR_FAMILIES], maxFloors: 3, ...(hasLine1Prefix ? { addRandomPrefix: true } : {}) };
+    const formats=addressDraftFormats(input,validateOptions,p.addressAdvancedConfirmed===true);
     const keyFor=(a:AddressJig)=>shippingVariantKey({shippingAddress1:a.address1,shippingAddress2:a.address2,shippingCity:p.shippingCity,shippingState:p.shippingState,shippingZip:p.shippingZip,shippingCountry:p.shippingCountry});
     const match=formats.candidates.find(a=>keyFor(a)===shippingVariantKey(p));
     if(!formats.candidates.some(a=>keyFor(a)===metadata.key)||formats.sourceKey!==p.addressJigSourceKey||!match||match.mode!==p.addressJigMode||match.unitId!==p.addressJigUnitId||match.propertyType!==p.addressJigPropertyType||(!!match.synthetic&&!p.syntheticAddressDescriptor))errors.push('Supplied address components changed or generated formatting no longer matches its original source. Confirm a manual correction or refresh the draft.');
     return errors;
   }
   if (p.addressJigSourceKey?.startsWith(COMPONENT_POLICY)) {
+    if (p.baseAddress) {
+      const input = { ...p.baseAddress, city: p.shippingCity, state: p.shippingState, zip: p.shippingZip, country: p.shippingCountry };
+      const hasLine1Prefix = /^[BCDFGHJKLMNPQRSTVWXYZ]{3}\s+\d/.test((p.shippingAddress1 || '').trim());
+      const formats = addressDraftFormats(input, { ...p.addressJigOptions, descriptorFamilies: [...ALL_HOUSE_DESCRIPTOR_FAMILIES], maxFloors: 3, ...(hasLine1Prefix ? { addRandomPrefix: true } : {}) }, p.addressAdvancedConfirmed === true);
+      const keyFor = (a: AddressJig) => shippingVariantKey({ shippingAddress1: a.address1, shippingAddress2: a.address2, shippingCity: p.shippingCity, shippingState: p.shippingState, shippingZip: p.shippingZip, shippingCountry: p.shippingCountry });
+      if (formats.sourceKey === p.addressJigSourceKey && formats.candidates.some(a => keyFor(a) === shippingVariantKey(p))) return errors;
+    }
     const parsed = parseUsAddress({address1:p.shippingAddress1,address2:p.shippingAddress2 || '',city:p.shippingCity,state:p.shippingState,zip:p.shippingZip,country:p.shippingCountry});
     if (componentSourceKey(parsed) !== p.addressJigSourceKey) errors.push('Supplied address components changed. Confirm a manual delivery-location correction or refresh and review the current address.');
     return errors;
@@ -155,7 +166,7 @@ export function jigAddressIssues(p: Profile): string[] {
   if (p.addressJigUnitId && parsePropertyAddress(p.shippingAddress1,p.shippingAddress2 || '', p.addressJigOptions?.addressType ?? p.shippingAddressType).unitIdentifier !== p.addressJigUnitId) errors.push(`The existing apartment identifier ${p.addressJigUnitId} must stay unchanged. Confirm a manual delivery-location correction to update it.`);
   if (p.addressJigMode === 'standard' && p.addressJigPropertyType === 'house') {
     const slot = houseSlot(p.shippingAddress1,p.shippingAddress2 || '');
-    if (!slot || !STANDARD_HOUSE_SLOTS.has(slot)) errors.push('Standard house jigging uses accepted Floor, Unit, Suite, or Room formats (A-C, 1-3, or 1A-3C).');
+    if (slot && !STANDARD_HOUSE_SLOTS.has(slot)) errors.push('Standard house jigging uses accepted Floor, Unit, Suite, or Room formats (A-C, 1-3, or 1A-3C).');
   }
   return errors;
 }
@@ -163,7 +174,9 @@ export function jigAddressIssues(p: Profile): string[] {
 /** Recheck after review edits and before exports; case or redundant spaces do not add capacity. */
 export function assertUniqueGeneratedAddresses(profiles: readonly Profile[], existing: readonly Profile[] = [], options: { allowConfirmedManualDuplicates?: boolean } = {}): void {
   const ownIds = new Set(profiles.map(p=>p.id));
-  const others = existing.filter(p=>!ownIds.has(p.id));
+  const batchGroups = new Set(profiles.map(p=>p.groupId).filter(Boolean));
+  const allSavedAddressBatch = profiles.length > 0 && profiles.every(p => !!p.sourceAddressId && !!p.groupId);
+  const others = existing.filter(p => !ownIds.has(p.id) && (!allSavedAddressBatch || !p.groupId || batchGroups.has(p.groupId)));
   const seen = new Map(others.map(p=>[shippingVariantKey(p),p]));
   const reserved = new Map(others.map(p=>[houseReservation(p),p]).filter(([key])=>!!key) as [string,Profile][]);
   const manual = new Map<Profile, boolean>();

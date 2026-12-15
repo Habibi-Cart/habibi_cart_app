@@ -1,6 +1,5 @@
 import { useRef, useState } from 'react';
 import type { EmailAccount, EmailImport, EmailImportRow, EmailProvider } from '../../types/desktop';
-import type { EmailGroup } from '../../utils/emailView';
 import { emailProviderNames } from '../../utils/emailView';
 
 export const emailButton = 'rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium disabled:opacity-50 dark:border-slate-700';
@@ -40,21 +39,16 @@ function InboxOptions({ inboxes, selected }: { inboxes: EmailAccount[]; selected
   </>;
 }
 
-export type EmailImportGroupChoice = { id?: string; name?: string };
-
-export function EmailAccountImport({ api, accounts, groups, disabled, onImport }: {
+export function EmailAccountImport({ api, accounts, disabled, onImport }: {
   api: EmailApi;
   accounts: EmailAccount[];
-  groups: EmailGroup[];
   disabled: boolean;
-  onImport: (accounts: EmailAccount[], added: number, group: EmailImportGroupChoice) => void;
+  onImport: (accounts: EmailAccount[], added: number) => void;
 }) {
   const form = useRef<HTMLFormElement>(null);
-  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [step, setStep] = useState<1 | 2 | 3>(1);
   const [provider, setProvider] = useState<EmailProvider | ''>('');
   const [mode, setMode] = useState<ImportMode>();
-  const [groupChoice, setGroupChoice] = useState('');
-  const [newGroupName, setNewGroupName] = useState('');
   const [preview, setPreview] = useState<EmailImportRow[]>();
   const [refreshedAccounts, setRefreshedAccounts] = useState<EmailAccount[]>();
   const { settings: proxySettings, error: proxyError } = useProxyGroups(api);
@@ -126,8 +120,7 @@ export function EmailAccountImport({ api, accounts, groups, disabled, onImport }
       if (save) {
         const result = await api.importAccounts(request);
         if (result.error !== undefined) { setError(result.error); return; }
-        if (result.value.added) onImport(result.value.accounts, result.value.added,
-          groupChoice === 'new' ? { name: newGroupName.trim() } : groupChoice ? { id: groupChoice } : {});
+        if (result.value.added) onImport(result.value.accounts, result.value.added);
         else {
           setRefreshedAccounts(result.value.accounts);
           setPreview(result.value.rows);
@@ -151,14 +144,7 @@ export function EmailAccountImport({ api, accounts, groups, disabled, onImport }
     setError('');
     if (step === 1 && !provider) { setError('Choose an email provider.'); return; }
     if (step === 2 && !mode) { setError('Choose single or multiple accounts.'); return; }
-    if (step === 3 && groupChoice === 'new') {
-      const name = newGroupName.trim();
-      if (!name) { setError('Enter a name for the new group.'); return; }
-      if (groups.some(group => group.name.toLowerCase() === name.toLowerCase())) {
-        setError('A group already has this name. Choose it from the list instead.'); return;
-      }
-    }
-    setStep(value => Math.min(4, value + 1) as 1 | 2 | 3 | 4);
+    setStep(value => Math.min(3, value + 1) as 1 | 2 | 3);
   };
 
   const chooseProvider = (value: EmailProvider) => {
@@ -180,11 +166,11 @@ export function EmailAccountImport({ api, accounts, groups, disabled, onImport }
     invalidatePreview();
   };
 
-  const stepTitles = ['Email provider', 'Account type', 'Group', mode === 'multiple' ? 'Mailbox list' : 'Account details'];
+  const stepTitles = ['Email provider', 'Account type', mode === 'multiple' ? 'Mailbox list' : 'Account details'];
   return (
-    <form ref={form} noValidate className="email-account-wizard" onSubmit={event => { event.preventDefault(); if (step === 4) void submit(mode === 'single'); else next(); }}>
-      <div className="email-wizard-progress" aria-label={`Step ${step} of 4: ${stepTitles[step - 1]}`}>
-        <p><strong>Step {step} of 4</strong><span>{stepTitles[step - 1]}</span></p>
+    <form ref={form} noValidate className="email-account-wizard" onSubmit={event => { event.preventDefault(); if (step === 3) void submit(mode === 'single'); else next(); }}>
+      <div className="email-wizard-progress" aria-label={`Step ${step} of 3: ${stepTitles[step - 1]}`}>
+        <p><strong>Step {step} of 3</strong><span>{stepTitles[step - 1]}</span></p>
         <div>{stepTitles.map((title, index) => <span key={title} data-complete={index < step} aria-hidden="true" />)}</div>
       </div>
       <fieldset disabled={disabled || busy} className="space-y-4">
@@ -203,22 +189,9 @@ export function EmailAccountImport({ api, accounts, groups, disabled, onImport }
           <label data-selected={mode === 'single'}><input type="radio" name="mode" checked={mode === 'single'} onChange={() => chooseMode('single')} /><span><strong>Single account</strong><small>Connect one existing mailbox</small></span></label>
           <label data-selected={mode === 'multiple'}><input type="radio" name="mode" checked={mode === 'multiple'} onChange={() => chooseMode('multiple')} /><span><strong>Multiple accounts</strong><small>Import a list of existing mailboxes</small></span></label>
         </fieldset>}
-        {step === 3 && <div className="email-wizard-group">
-          <p className={help}>Assign the mailbox to a group, or leave it ungrouped.</p>
-          <label className={fieldLabel}>Group
-            <select aria-label="Account group" className={emailField} value={groupChoice} onChange={event => { setGroupChoice(event.target.value); setError(''); }}>
-              <option value="">Ungrouped</option>
-              {groups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
-              <option value="new">+ Create a group</option>
-            </select>
-          </label>
-          {groupChoice === 'new' && <label className={fieldLabel}>Group name
-            <input autoFocus aria-label="New account group name" className={emailField} value={newGroupName} maxLength={60} onChange={event => { setNewGroupName(event.target.value); setError(''); }} placeholder="Enter group name" />
-          </label>}
-        </div>}
-        {step === 4 && provider && mode && (
+        {step === 3 && provider && mode && (
           <>
-            <div className="email-wizard-summary"><span>{providerNames[provider]} · {mode === 'single' ? 'Single account' : 'Multiple accounts'} · {groupChoice === 'new' ? newGroupName.trim() : groups.find(group => group.id === groupChoice)?.name ?? 'Ungrouped'}</span><button type="button" className={emailButton} disabled={busy} onClick={() => { setError(''); setStep(3); }}>Back</button></div>
+            <div className="email-wizard-summary"><span>{providerNames[provider]} · {mode === 'single' ? 'Single account' : 'Multiple accounts'}</span><button type="button" className={emailButton} disabled={busy} onClick={() => { setError(''); setStep(2); }}>Back</button></div>
             <div key={provider + mode} className="space-y-3" onChange={invalidatePreview}>
               {provider === 'custom' && (
                 <div className="flex flex-wrap items-end gap-3">
@@ -379,8 +352,8 @@ export function EmailAccountImport({ api, accounts, groups, disabled, onImport }
         )}
       </fieldset>
       {error && <p role="alert" className={issueText}>{error}</p>}
-      {step < 4 && <div className="email-wizard-footer">
-        {step > 1 && <button type="button" className={emailButton} disabled={busy} onClick={() => { setError(''); setStep(value => Math.max(1, value - 1) as 1 | 2 | 3 | 4); }}>Back</button>}
+      {step < 3 && <div className="email-wizard-footer">
+        {step > 1 && <button type="button" className={emailButton} disabled={busy} onClick={() => { setError(''); setStep(value => Math.max(1, value - 1) as 1 | 2 | 3); }}>Back</button>}
         <span />
         <button type="button" className={emailButton + ' bg-indigo-600 text-white'} disabled={busy} onClick={next}>Continue</button>
       </div>}

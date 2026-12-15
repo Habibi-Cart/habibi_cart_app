@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { fillWaitingProfiles, waitingNeeds } from '../../utils/profileWorkflow';
 import { emailListErrors, parseAccounts } from '../../utils/quickGeneration';
@@ -13,7 +14,13 @@ const segment = (active: boolean) => `rounded-lg px-3 py-1.5 text-xs font-medium
 
 /** Profiles that were jigged without enough emails or cards get them here, once more are available. */
 export function FillWaitingModal({ groupId, onClose }: { groupId: string; onClose: () => void }) {
-  const { profiles, cards, savedLists, groups, showToast } = useProfileStore();
+  const { profiles, cards, savedLists, groups, showToast } = useProfileStore(useShallow(s => ({
+    profiles: s.profiles,
+    cards: s.cards,
+    savedLists: s.savedLists,
+    groups: s.groups,
+    showToast: s.showToast
+  })));
   const dialog = useDialogAccessibility(onClose);
   const groupName = groups.find(g => g.id === groupId)?.name || 'this group';
   const waiting = profiles.filter(p => p.groupId === groupId && p.status === 'incomplete' && (waitingNeeds(p).email || waitingNeeds(p).card));

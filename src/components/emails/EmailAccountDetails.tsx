@@ -1,19 +1,20 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { ArrowRight, Check, Copy, Eye, EyeOff, Inbox, Pencil } from 'lucide-react';
+import { ArrowRight, Check, Copy, Eye, EyeOff, Inbox, Pencil, Send } from 'lucide-react';
 import type { EmailAccount } from '../../types/desktop';
 import { emailDomain, type EmailAccountStatus } from '../../utils/emailView';
 import { useProfileStore } from '../../store/useProfileStore';
 import { providerNames, type EmailApi } from './EmailAccountImport';
 
-export function EmailAccountDetails({ api, account, group, backupInbox, browserConnection, canEdit, onOpen, onEdit, children, status, lastSynced }: {
+export function EmailAccountDetails({ api, account, backupInbox, browserConnection, canEdit, onOpen, onEdit, onSendTest, sendTestBusy, children, status, lastSynced }: {
   api: EmailApi;
   account: EmailAccount;
-  group?: string;
   backupInbox?: string;
   browserConnection?: string;
   canEdit: boolean;
   onOpen: () => void;
   onEdit: () => void;
+  onSendTest?: () => void;
+  sendTestBusy?: boolean;
   children?: ReactNode;
   status?: EmailAccountStatus;
   lastSynced?: number;
@@ -78,7 +79,6 @@ export function EmailAccountDetails({ api, account, group, backupInbox, browserC
     </div>
     <dl className="email-detail-facts">
       {domain && <div><dt>Domain</dt><dd>@{domain}</dd></div>}
-      <div><dt>Group</dt><dd>{group ?? 'Ungrouped'}</dd></div>
       <div><dt>Provider</dt><dd>{providerNames[account.provider]}</dd></div>
       <div><dt>Last synchronized</dt><dd>{lastSynced?new Date(lastSynced).toLocaleString():'Never synced'}</dd></div>
       <div><dt>Sign-in</dt><dd>{outlook ? 'Microsoft sign-in' : account.provider === 'custom' ? 'IMAP password' : 'App password'}</dd></div>
@@ -146,6 +146,17 @@ export function EmailAccountDetails({ api, account, group, backupInbox, browserC
     {error && <p role="alert" className="email-error">{error}</p>}
     <div className="email-actions">
       {account.connected && <button type="button" className="email-control email-open-inbox" onClick={onOpen}><Inbox size={15} aria-hidden="true"/>Open inbox<ArrowRight size={14} aria-hidden="true"/></button>}
+      {account.connected && outlook && onSendTest && (
+        <button
+          type="button"
+          className="email-control"
+          disabled={!canEdit || sendTestBusy}
+          title={account.backupEmail ? `Preview destination (${account.backupEmail}) and send a test email` : 'Add a backup email to send a test email'}
+          onClick={onSendTest}
+        >
+          <Send size={14} aria-hidden="true"/>{sendTestBusy ? 'Sending…' : 'Send test again'}
+        </button>
+      )}
       <button type="button" className="email-control email-icon-control" disabled={!canEdit} aria-label="Edit account" title="Edit account"
         onClick={onEdit}><Pencil size={15} aria-hidden="true"/></button>
     </div>

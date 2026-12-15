@@ -2,6 +2,7 @@ import { addressReviewIssues } from './manualAddressCorrection';
 import type { CardReference, Group, Profile, Template } from '../types';
 import {
   DEFAULT_TEMPLATE,
+  MAX_IMPORT_ROWS,
   type ExportCardDetails
 } from './csvHandler';
 import { downloadFile, exportProfiles } from './profileExport';
@@ -155,6 +156,9 @@ export async function importProfileRows(
   bridge: CardBridge | undefined = desktopBridge(),
   mapping: ImportMapping = resolveImportMapping([...new Set(rows.flatMap(row => Object.keys(row)))])
 ): Promise<ImportedProfile[]> {
+  if (rows.length > MAX_IMPORT_ROWS) {
+    throw new Error(`Too many rows to import (${MAX_IMPORT_ROWS.toLocaleString()} maximum).`);
+  }
   const profiles: ImportedProfile[] = [];
   for (const [index, row] of rows.entries()) {
     const { profile, cardNumber: number, cvv } = rowToImportedProfile(row, mapping, index, groupId);

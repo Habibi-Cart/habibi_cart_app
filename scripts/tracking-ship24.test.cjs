@@ -104,16 +104,24 @@ test('provider quota stops new registrations but still permits reads of register
   assert.equal(result.orders[0].packages[0].status, 'in_transit');
   assert.match(result.orders[0].packages[2].error, /quota/); assert.match(result.tracking.error, /quota/);
   assert.equal(h.service.calls.filter(call => call.options.method === 'POST').length - before, 1);
+  assert.equal(result.tracking.used, 2, 'Provider quota rejection refunds the local safety slot instead of burning it');
   assert.equal(JSON.stringify(result).includes(key), false); restored.api.closeOrders();
 });
 
-test('invalid keys and missing API plans stop a batch without leaking upstream error text', async () => {
+test('invalid keys and missing API plans stop a batch without leaking upstream error text and refund local safety quota', async () => {
   for (const failure of [{ status: 401 }, { status: 403, code: 'no_active_subscription' }]) {
     const h = fixture(); await h.connect(); h.service.setFailure(failure);
     const before = h.service.calls.length; const result = await h.api.ordersRefreshTracking();
     assert.equal(h.service.calls.length - before, 1); assert.equal(JSON.stringify(result).includes(key), false);
-    assert.equal(result.orders[0].packages.every(p => !!p.error), true); h.api.closeOrders();
+    assert.equal(result.orders[0].packages.every(p => !!p.error), true);
+    assert.equal(result.tracking.used, 0); h.api.closeOrders();
   }
+  // When GET returns 404 and POST fails deterministically (e.g. 401 on POST), local safety quota is rolled back:
+  const h = fixture(); await h.connect(); h.service.setFailure({ status: 401, onlyPost: true });
+  const result = await h.api.ordersRefreshTracking();
+  assert.equal(result.tracking.used, 0, 'Deterministic POST failure refunds the local safety quota reservation');
+  assert.equal(h.data().ship24.trackers?.['USPS:' + tracking], undefined);
+  h.api.closeOrders();
 });
 
 test('rate limits persist a pause across restart without retry storms', async () => {

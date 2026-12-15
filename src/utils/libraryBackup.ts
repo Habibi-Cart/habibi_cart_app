@@ -13,8 +13,13 @@ export interface LibrarySnapshot {
 }
 const object = (v: unknown): v is Record<string,unknown> => !!v && typeof v==='object' && !Array.isArray(v);
 const backupAppNames = new Set<unknown>(['Habibi Cart', 'Habibi J1Gs', 'Build-A-Habibi']);
-function collection(value:unknown, name:string, required:string[], optional:string[]=[]): Record<string,unknown>[] {
+const MAX_BACKUP_BYTES = 25 * 1024 * 1024;
+const MAX_BACKUP_PROFILES = 50_000;
+const MAX_BACKUP_OTHER_RECORDS = 25_000;
+
+function collection(value:unknown, name:string, required:string[], optional:string[]=[], maxCount = MAX_BACKUP_OTHER_RECORDS): Record<string,unknown>[] {
   if (!Array.isArray(value)) throw new Error(`${name} must be an array.`);
+  if (value.length > maxCount) throw new Error(`${name} exceeds the maximum supported backup size (${maxCount.toLocaleString()}).`);
   const seen=new Set<string>();
   for (const row of value) {
     if (!object(row) || required.some(k=>typeof row[k]!=='string') || optional.some(k=>row[k]!==undefined && typeof row[k]!=='string') || !row.id || seen.has(String(row.id))) throw new Error(`${name} contains an invalid record or duplicate ID.`);
@@ -23,10 +28,11 @@ function collection(value:unknown, name:string, required:string[], optional:stri
   return value;
 }
 export function parseLibraryBackup(json:string): LibrarySnapshot {
+  if (typeof json !== 'string' || json.length > MAX_BACKUP_BYTES) throw new Error('This backup file is too large to restore (25 MB limit).');
   const parsed:unknown=withoutSecurityCodes(JSON.parse(json));
   if (!object(parsed) || !Array.isArray(parsed.profiles) || (parsed.appName !== undefined && !backupAppNames.has(parsed.appName))) throw new Error('Choose a Habibi Cart profile library backup.');
   if (parsed.version!==undefined && (typeof parsed.version!=='string' || !/^1\./.test(parsed.version))) throw new Error('This backup version is not supported.');
-  const profiles=collection(parsed.profiles,'Profiles',['id','profileName','groupId','email','shippingFirstName','shippingLastName','shippingName','shippingPhone','shippingAddress1','shippingCity','shippingState','shippingZip','shippingCountry'],['shippingAddress2','encryptedCardNumber','encryptedCardCvv']);
+  const profiles=collection(parsed.profiles,'Profiles',['id','profileName','groupId','email','shippingFirstName','shippingLastName','shippingName','shippingPhone','shippingAddress1','shippingCity','shippingState','shippingZip','shippingCountry'],['shippingAddress2','encryptedCardNumber','encryptedCardCvv'], MAX_BACKUP_PROFILES);
   const groups=collection(parsed.groups ?? [createPersonalGroup()],'Groups',['id','name','color']);
   const cards=collection(parsed.cards ?? [],'Cards',['id','nickname','last4','brand','expirationMonth','expirationYear'],['encryptedCardNumber','encryptedCardCvv']);
   const addresses=collection(parsed.savedAddresses ?? [],'Saved addresses',['id','label','address1','city','state','zip','country']);
@@ -78,9 +84,9 @@ export function parseLibraryBackup(json:string): LibrarySnapshot {
   }
   for(const a of [...profiles,...addresses]) if(a.addressJigOptions!==undefined) {
     const o=a.addressJigOptions;
-    if(!object(o) || (o.addressType!==undefined && !['house','apartment'].includes(String(o.addressType))) || (o.maxFloors!==undefined && o.maxFloors!==1 && o.maxFloors!==2) || (o.additionalMode!==undefined && !['off','fallback','mixed'].includes(String(o.additionalMode)))) throw new Error('Invalid address generation preferences.');
-    for(const key of ['allowSyntheticDescriptors','addUnitToLine1','addUnitToLine2','varySuffix','varySpacing','varyCase','varyDirectionals']) if(o[key]!==undefined && typeof o[key]!=='boolean') throw new Error('Invalid address generation switch.');
-    for(const [key,allowed] of [['descriptorFamilies',['floor','suite','room','level','building']],['additionalTechniques',['prefix','joinedSpacing','spelling','digits','punctuation']]] as const) if(o[key]!==undefined && (!Array.isArray(o[key]) || (o[key] as unknown[]).some(v=>!(allowed as readonly unknown[]).includes(v)))) throw new Error('Invalid address technique selection.');
+    if(!object(o) || (o.addressType!==undefined && !['house','apartment'].includes(String(o.addressType))) || (o.maxFloors!==undefined && o.maxFloors!==1 && o.maxFloors!==2 && o.maxFloors!==3) || (o.additionalMode!==undefined && !['off','fallback','mixed'].includes(String(o.additionalMode)))) throw new Error('Invalid address generation preferences.');
+    for(const key of ['allowSyntheticDescriptors','addUnitToLine1','addUnitToLine2','varySuffix','varySpacing','varyCase','varyDirectionals','addRandomPrefix','addHashJig']) if(o[key]!==undefined && typeof o[key]!=='boolean') throw new Error('Invalid address generation switch.');
+    for(const [key,allowed] of [['descriptorFamilies',['floor','position','suite','room','level','building']],['additionalTechniques',['prefix','joinedSpacing','spelling','digits','punctuation']]] as const) if(o[key]!==undefined && (!Array.isArray(o[key]) || (o[key] as unknown[]).some(v=>!(allowed as readonly unknown[]).includes(v)))) throw new Error('Invalid address technique selection.');
     if (o.zipPlus4Extensions !== undefined && (!Array.isArray(o.zipPlus4Extensions) || o.zipPlus4Extensions.some(v => typeof v !== 'string' || !/^\d{4}$/.test(v)))) throw new Error('ZIP+4 extensions must contain four digits.');
   }
   for(const l of lists) if(!['email','phone','name'].includes(String(l.type)) || !Array.isArray(l.items) || l.items.some(v=>typeof v!=='string')) throw new Error('Invalid saved list.');

@@ -1,11 +1,10 @@
-const { spawn } = require('node:child_process');
 const { readFile, rm, writeFile } = require('node:fs/promises');
 const { existsSync } = require('node:fs');
 const { randomUUID } = require('node:crypto');
 const { gunzipSync } = require('node:zlib');
 const path = require('node:path');
 const os = require('node:os');
-const { ensureSignupPython } = require('./signup-task.cjs');
+const { ensureSignupPython, killProcessTree, spawnPipedWorker, pruneStaleDiagnostics } = require('./signup-task.cjs');
 
 function runWalmartSignupTask({ task, imap, otpEndpoint, smsEndpoint, runtimeDir, signal, onStatus, onRegisterControls }) {
   return new Promise(async (resolve, reject) => {
@@ -14,7 +13,6 @@ function runWalmartSignupTask({ task, imap, otpEndpoint, smsEndpoint, runtimeDir
       if (onStatus) onStatus({ stage, message, timestamp: new Date().toISOString(), ...extra });
     };
     const configId = randomUUID();
-    const configPath = path.join(os.tmpdir(), `habibi-walmart-config-${configId}.json`);
     const tempWorkerPath = path.join(os.tmpdir(), `habibi-walmart-worker-${configId}.py`);
     const showBrowserSignalPath = path.join(os.tmpdir(), `habibi-walmart-show-${configId}.flag`);
 
@@ -39,6 +37,8 @@ function runWalmartSignupTask({ task, imap, otpEndpoint, smsEndpoint, runtimeDir
     }
 
     const config = {
+      taskId: task.id,
+      slotIndex: Number.isInteger(task.slotIndex) ? Math.max(0, task.slotIndex) : 0,
       retailer: task.retailer || 'walmart',
       firstName: task.firstName,
       lastName: task.lastName,
@@ -63,35 +63,33 @@ function runWalmartSignupTask({ task, imap, otpEndpoint, smsEndpoint, runtimeDir
       showBrowserSignalPath
     };
 
+    void pruneStaleDiagnostics({ runtimeDir }).catch(() => {});
+
     let pythonExe;
     try {
       const resolved = await ensureSignupPython({ runtimeDir, signal, emitStatus });
       pythonExe = resolved.pythonExe;
     } catch (setupErr) { reject(setupErr); return; }
 
+    const cleanUp = async () => {
+      try { await rm(tempWorkerPath, { force: true }); await rm(showBrowserSignalPath, { force: true }); } catch {}
+    };
+
     try {
       const workerSource = packedHelper
         ? gunzipSync(Buffer.from(packedHelper, 'base64')).toString('utf8')
         : await readFile(scriptPath, 'utf8');
       await writeFile(tempWorkerPath, workerSource, { encoding: 'utf8', mode: 0o600 });
-      await writeFile(configPath, JSON.stringify(config), { encoding: 'utf8', mode: 0o600 });
-    } catch (writeErr) { reject(new Error(`Could not prepare Walmart signup task files: ${writeErr.message}`)); return; }
-
-    const cleanUp = async () => {
-      try { await rm(configPath, { force: true }); await rm(tempWorkerPath, { force: true }); await rm(showBrowserSignalPath, { force: true }); } catch {}
-    };
+    } catch (writeErr) { await cleanUp(); reject(new Error(`Could not prepare Walmart signup task files: ${writeErr.message}`)); return; }
 
     let child;
     try {
       emitStatus('starting', 'Starting Walmart account worker...');
-      child = spawn(pythonExe, ['-u', tempWorkerPath, '--config', configPath], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawnPipedWorker(pythonExe, tempWorkerPath, config);
     } catch (spawnErr) { await cleanUp(); reject(new Error(`Failed to launch Walmart worker: ${spawnErr.message}`)); return; }
 
     const abortHandler = () => {
-      try {
-        if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-        else child.kill('SIGTERM');
-      } catch {}
+      void killProcessTree(child);
     };
     if (signal) signal.addEventListener('abort', abortHandler, { once: true });
 

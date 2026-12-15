@@ -2,6 +2,12 @@ const { createServer } = require('node:http');
 const { randomBytes } = require('node:crypto');
 const { mkdir, readFile, rename, writeFile } = require('node:fs/promises');
 const path = require('node:path');
+const { validatePublicHttpsUrl, isRealSafeStorageAvailable } = require('./network-safety.cjs');
+
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_LOCAL_BODY_BYTES = 64 * 1024;
+const TEXTVERIFIED_ORIGIN = 'https://www.textverified.com';
+const ALLOWED_CANCEL_METHODS = new Set(['POST', 'DELETE', 'PUT', 'PATCH', 'GET']);
 
 const SMS_PROVIDERS = [
   { id: '5sim', name: '5sim', requiresUsername: false, supportsCustomBaseUrl: false, docsHint: '5sim.net API Key' },
@@ -35,13 +41,45 @@ function extractSixDigitCode(text) {
   return fourToEight ? fourToEight[1] : null;
 }
 
-function resolveRelativeUrl(href, base) {
-  if (!href) return '';
+function resolveTextVerifiedUrl(href) {
+  if (!href || typeof href !== 'string') return '';
   try {
-    return new URL(String(href), base).toString();
+    const parsed = new URL(href.trim(), TEXTVERIFIED_ORIGIN);
+    if (parsed.origin !== TEXTVERIFIED_ORIGIN || parsed.username || parsed.password) return '';
+    return parsed.toString();
   } catch {
-    return String(href);
+    return '';
   }
+}
+
+function validateSmsBaseUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    return validatePublicHttpsUrl(trimmed, {
+      allowQuery: false,
+      allowHash: false,
+      label: 'SMS API Base URL'
+    }).replace(/\/+$/, '');
+  } catch (err) {
+    throw new SmsProviderError(err.message);
+  }
+}
+
+function sanitizeErrorUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl));
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return 'SMS provider endpoint';
+  }
+}
+
+function scrubSecretText(text, secret) {
+  let cleaned = String(text || '');
+  if (secret) cleaned = cleaned.split(secret).join('[redacted]');
+  cleaned = cleaned.replace(/([?&](?:api[_-]?key|key|token)=)[^&\s]+/gi, '$1[redacted]');
+  return cleaned.slice(0, 200);
 }
 
 function maskSecret(secret) {
@@ -60,7 +98,7 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
   const encryptSecret = value => {
     const clean = String(value || '').trim();
     if (!clean) return '';
-    if (safeStorage && typeof safeStorage.isEncryptionAvailable === 'function' && safeStorage.isEncryptionAvailable()) {
+    if (isRealSafeStorageAvailable(safeStorage)) {
       return `enc:${safeStorage.encryptString(clean).toString('base64')}`;
     }
     throw new SmsProviderError('Encrypted OS storage is unavailable for saving SMS API keys.');
@@ -70,12 +108,12 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
     const raw = String(stored || '');
     if (!raw) return '';
     if (raw.startsWith('enc:')) {
-      if (!safeStorage || typeof safeStorage.isEncryptionAvailable !== 'function' || !safeStorage.isEncryptionAvailable()) {
+      if (!isRealSafeStorageAvailable(safeStorage)) {
         throw new SmsProviderError('Could not unlock saved SMS API key on this computer.');
       }
       return safeStorage.decryptString(Buffer.from(raw.slice(4), 'base64'));
     }
-    return raw;
+    throw new SmsProviderError('Saved SMS API key is not encrypted. Re-enter it in Settings → SMS Providers.');
   };
 
   const loadState = async () => {
@@ -175,16 +213,43 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
       name: def.name,
       apiKey,
       username: String(rec.username || '').trim(),
-      baseUrl: String(rec.baseUrl || '').trim().replace(/\/+$/, '')
+      baseUrl: def.supportsCustomBaseUrl ? validateSmsBaseUrl(rec.baseUrl) : ''
     };
+  };
+
+  const readBoundedResponseText = async response => {
+    const contentLength = Number(response.headers?.get?.('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BYTES) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new SmsProviderError('SMS provider response exceeded the maximum allowed size.');
+    }
+    if (response.body && typeof response.body[Symbol.asyncIterator] === 'function') {
+      const chunks = [];
+      let total = 0;
+      for await (const chunk of response.body) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > MAX_RESPONSE_BYTES) {
+          await response.body?.cancel?.().catch(() => {});
+          throw new SmsProviderError('SMS provider response exceeded the maximum allowed size.');
+        }
+        chunks.push(buf);
+      }
+      return Buffer.concat(chunks).toString('utf8');
+    }
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > MAX_RESPONSE_BYTES) {
+      throw new SmsProviderError('SMS provider response exceeded the maximum allowed size.');
+    }
+    return text;
   };
 
   const httpJson = async (url, options = {}) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), options.timeoutMs || 20000);
     try {
-      const response = await fetchImpl(url, { ...options, signal: controller.signal });
-      const text = await response.text();
+      const response = await fetchImpl(url, { ...options, redirect: 'error', signal: controller.signal });
+      const text = await readBoundedResponseText(response);
       let data = null;
       try {
         data = text ? JSON.parse(text) : null;
@@ -515,11 +580,11 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
           } else if (res.status === 401 || res.status === 403) {
             throw new SmsProviderError(`Wealth SMS rejected the API key (HTTP ${res.status}).`);
           } else {
-            lastErr = `HTTP ${res.status} from ${url}`;
+            lastErr = `HTTP ${res.status} from ${sanitizeErrorUrl(url)}`;
           }
         } catch (err) {
           if (err instanceof SmsProviderError) throw err;
-          lastErr = err?.message || lastErr;
+          lastErr = scrubSecretText(err?.message || lastErr, creds.apiKey);
         }
       }
       throw new SmsProviderError(`Wealth SMS balance check failed (${lastErr}). Check the API Key or set your Wealth SMS API Base URL.`);
@@ -569,7 +634,7 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
             meta: {}
           };
         }
-        lastErr = res.text?.trim() || `5sim HTTP ${res.status}`;
+        lastErr = scrubSecretText(res.text?.trim() || `5sim HTTP ${res.status}`, creds.apiKey);
       }
       throw new SmsProviderError(`5sim could not allocate a US number: ${lastErr}`);
     }
@@ -619,7 +684,10 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
         throw new SmsProviderError(res.data?.errorDescription || res.data?.message || `TextVerified verification request failed (HTTP ${res.status}).`);
       }
       const rawLocation = res.headers?.get?.('location') || res.data?.href || '';
-      const locationUrl = resolveRelativeUrl(rawLocation, 'https://www.textverified.com');
+      const locationUrl = resolveTextVerifiedUrl(rawLocation);
+      if (rawLocation && !locationUrl) {
+        throw new SmsProviderError('TextVerified returned an unexpected verification URL.');
+      }
       let details = res.data;
       if (locationUrl) {
         const detailRes = await httpJson(locationUrl, {
@@ -636,16 +704,17 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
       if (phone.length < 10) {
         throw new SmsProviderError('TextVerified did not return a valid US phone number.');
       }
+      const rawCancelMethod = String(details?.cancel?.method || 'POST').toUpperCase();
       return {
         provider: 'textverified',
         orderId,
         phone,
         rawPhone,
         meta: {
-          href: locationUrl || resolveRelativeUrl(details?.href || '', 'https://www.textverified.com'),
-          smsHref: resolveRelativeUrl(details?.sms?.href || '', 'https://www.textverified.com'),
-          cancelHref: resolveRelativeUrl(details?.cancel?.href || '', 'https://www.textverified.com'),
-          cancelMethod: details?.cancel?.method || 'POST'
+          href: locationUrl || resolveTextVerifiedUrl(details?.href || ''),
+          smsHref: resolveTextVerifiedUrl(details?.sms?.href || ''),
+          cancelHref: resolveTextVerifiedUrl(details?.cancel?.href || ''),
+          cancelMethod: ALLOWED_CANCEL_METHODS.has(rawCancelMethod) ? rawCancelMethod : 'POST'
         }
       };
     }
@@ -738,7 +807,7 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
             };
           }
         }
-        const msg = res.data?.message || res.text?.trim() || `GearSMS HTTP ${res.status}`;
+        const msg = scrubSecretText(res.data?.message || res.text?.trim() || `GearSMS HTTP ${res.status}`, creds.apiKey);
         if (/insufficient/i.test(msg)) {
           throw new SmsProviderError(`GearSMS: ${msg}`);
         }
@@ -783,7 +852,7 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
 
     if (creds.id === 'textverified') {
       const token = await getTextVerifiedToken(creds);
-      const url = meta?.smsHref
+      const url = resolveTextVerifiedUrl(meta?.smsHref)
         || `https://www.textverified.com/api/pub/v2/sms?ReservationId=${encodeURIComponent(orderId)}`;
       const res = await httpJson(url, {
         method: 'GET',
@@ -812,7 +881,8 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
         return { code: null, status: st, terminal: st === 'STATUS_CANCEL' };
       }
       const headers = { Authorization: `Bearer ${creds.apiKey}`, 'X-API-Key': creds.apiKey, Accept: 'application/json' };
-      const checkUrl = meta?.baseUrl ? `${meta.baseUrl}/${encodeURIComponent(orderId)}` : `${base}/v1/orders/${encodeURIComponent(orderId)}`;
+      const metaBase = meta?.baseUrl ? validateSmsBaseUrl(meta.baseUrl) : '';
+      const checkUrl = metaBase ? `${metaBase}/${encodeURIComponent(orderId)}` : `${base}/v1/orders/${encodeURIComponent(orderId)}`;
       const res = await httpJson(checkUrl, { method: 'GET', headers });
       if (res.ok && res.data) {
         const code = extractSixDigitCode(res.data?.code || res.data?.sms || res.data?.message || res.data?.data?.code || '');
@@ -885,9 +955,12 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
       }
       if (creds.id === 'textverified') {
         const token = await getTextVerifiedToken(creds);
-        const url = meta?.cancelHref || `https://www.textverified.com/api/pub/v2/verifications/${encodeURIComponent(orderId)}/cancel`;
+        const url = resolveTextVerifiedUrl(meta?.cancelHref) || `https://www.textverified.com/api/pub/v2/verifications/${encodeURIComponent(orderId)}/cancel`;
+        const method = ALLOWED_CANCEL_METHODS.has(String(meta?.cancelMethod || 'POST').toUpperCase())
+          ? String(meta?.cancelMethod || 'POST').toUpperCase()
+          : 'POST';
         await httpJson(url, {
-          method: meta?.cancelMethod || 'POST',
+          method,
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }
         });
         return true;
@@ -901,8 +974,9 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
           );
           return true;
         }
-        const cancelUrl = meta?.baseUrl
-          ? `${meta.baseUrl}/${encodeURIComponent(orderId)}/cancel`
+        const metaBase = meta?.baseUrl ? validateSmsBaseUrl(meta.baseUrl) : '';
+        const cancelUrl = metaBase
+          ? `${metaBase}/${encodeURIComponent(orderId)}/cancel`
           : `${base}/v1/orders/${encodeURIComponent(orderId)}/cancel`;
         await httpJson(cancelUrl, {
           method: 'POST',
@@ -972,7 +1046,8 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
     const existing = state.providers[providerId] || {};
     const apiKey = typeof input?.apiKey === 'string' ? input.apiKey.trim() : '';
     const username = typeof input?.username === 'string' ? input.username.trim() : (existing.username || '');
-    const baseUrl = typeof input?.baseUrl === 'string' ? input.baseUrl.trim().replace(/\/+$/, '') : (existing.baseUrl || '');
+    const rawBaseUrl = typeof input?.baseUrl === 'string' ? input.baseUrl.trim() : (existing.baseUrl || '');
+    const baseUrl = def.supportsCustomBaseUrl ? validateSmsBaseUrl(rawBaseUrl) : '';
 
     if (!apiKey && !existing.apiKey) {
       throw new SmsProviderError(`Enter an API key for ${def.name}.`);
@@ -1060,12 +1135,32 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
     const token = randomBytes(16).toString('hex');
     const orderMetaMap = new Map();
 
-    const readJsonBody = req => new Promise(resolve => {
-      let body = '';
-      req.on('data', chunk => { body += chunk; });
+    const readJsonBody = req => new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      let rejected = false;
+      req.on('data', chunk => {
+        if (rejected) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > MAX_LOCAL_BODY_BYTES) {
+          rejected = true;
+          req.pause();
+          const err = new Error('Payload too large.');
+          err.statusCode = 413;
+          reject(err);
+          return;
+        }
+        chunks.push(buf);
+      });
       req.on('end', () => {
+        if (rejected) return;
+        const body = Buffer.concat(chunks).toString('utf8');
         try { resolve(body ? JSON.parse(body) : {}); }
         catch { resolve({}); }
+      });
+      req.on('error', err => {
+        if (!rejected) reject(err);
       });
     });
 
@@ -1113,7 +1208,11 @@ function createSmsProviderService({ storePath, safeStorage, fetch: fetchImpl = g
         }
         send(404, { error: 'Not found' });
       } catch (err) {
-        send(200, { ok: false, error: err instanceof Error ? err.message : 'SMS request failed.' });
+        if (!res.writableEnded) {
+          const status = err && typeof err.statusCode === 'number' ? err.statusCode : 200;
+          send(status, { ok: false, error: err instanceof Error ? err.message : 'SMS request failed.' });
+          if (status === 413) req.destroy();
+        }
       }
     });
 

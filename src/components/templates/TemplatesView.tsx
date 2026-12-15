@@ -1,22 +1,30 @@
 import React, { useState } from 'react';
 import { Download, Search, Trash2, Edit2, X, Check, ArrowRight } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { DEFAULT_TEMPLATE, isStandardTemplate } from '../../data/templates';
-import { downloadFile, exportTemplateFile } from '../../utils/profileExport';
+import { exportTemplateFile, saveExportFile } from '../../utils/profileExport';
 import { IMPORT_FIELDS } from '../../utils/profileImport';
 import type { Template } from '../../types';
 import { BotBadge } from '../importExport/BotPicker';
 
 /** Download blank files in any bot's format, and manage bots saved from imports. */
 export const TemplatesView: React.FC = () => {
-  const { templates, updateTemplate, deleteTemplate, showToast, setActiveTab } = useProfileStore();
+  const { templates, updateTemplate, deleteTemplate, showToast, setActiveTab } = useProfileStore(useShallow(s => ({
+    templates: s.templates,
+    updateTemplate: s.updateTemplate,
+    deleteTemplate: s.deleteTemplate,
+    showToast: s.showToast,
+    setActiveTab: s.setActiveTab
+  })));
   const [query, setQuery] = useState('');
   const [editing, setEditing] = useState<Template | null>(null);
 
-  const download = (template: Template) => {
+  const download = async (template: Template) => {
     const file = exportTemplateFile(template);
-    downloadFile(file.content, file.filename, file.mimeType);
-    showToast(`Downloaded a blank ${template.name} template (${(template.format || 'csv').toUpperCase()}).`);
+    const saved = await saveExportFile(file.content, file.filename, file.mimeType, `Save blank ${template.name} template`);
+    if (saved.canceled) return;
+    showToast(`Saved blank ${template.name} template to ${saved.filename || file.filename}.`);
   };
   const matches = (t: Template) => !query.trim() || `${t.name} ${t.description}`.toLowerCase().includes(query.trim().toLowerCase());
   const bots = templates.filter(t => isStandardTemplate(t.id) && matches(t));

@@ -48,6 +48,7 @@ import {
   type SharedLogEntry
 } from './creationQueueShared';
 import type { ProxySettings } from '../../types/desktop';
+import { logCreatorEvent } from '../../utils/creatorTestLogger';
 
 type IcloudPaneView = 'accounts' | 'completed';
 
@@ -77,6 +78,7 @@ export function IcloudHideMyEmailQueue({
   const [newGroupOpen, setNewGroupOpen] = useState(false);
   const [renamingGroupId, setRenamingGroupId] = useState('');
   const [renameDraft, setRenameDraft] = useState('');
+  const [groupSearch, setGroupSearch] = useState('');
   const [searchText, setSearchText] = useState('');
   const [error, setError] = useState('');
 
@@ -88,19 +90,39 @@ export function IcloudHideMyEmailQueue({
   const [formProxyGroupId, setFormProxyGroupId] = useState('');
   const [formBusy, setFormBusy] = useState(false);
 
-  // Runtime state for running iCloud tasks
+  // Runtime state for running iCloud tasks (per-account slot tracking)
   const [runningAccountIds, setRunningAccountIds] = useState<Set<string>>(() => new Set());
+  const [runningSlotById, setRunningSlotById] = useState<Record<string, number>>({});
+  const runningSlotByIdRef = useRef<Record<string, number>>({});
+  runningSlotByIdRef.current = runningSlotById;
   const [hideBrowser, setHideBrowser] = useState<boolean>(readInitialHideBrowser);
   const [statusMessages, setStatusMessages] = useState<Record<string, string>>({});
   const [statusStages, setStatusStages] = useState<Record<string, string>>({});
   const [taskLogs, setTaskLogs] = useState<Record<string, SharedLogEntry[]>>({});
   const [viewingLogsAccountId, setViewingLogsAccountId] = useState('');
 
-  // 2FA verification code popup state
-  const [twoFaPrompt, setTwoFaPrompt] = useState<TwoFaPromptState | null>(null);
+  // Per-account queued 2FA verification prompts so two concurrent Apple sessions never overwrite each other
+  const [pendingTwoFaQueue, setPendingTwoFaQueue] = useState<TwoFaPromptState[]>([]);
+  const twoFaPrompt = pendingTwoFaQueue[0] ?? null;
   const [twoFaCode, setTwoFaCode] = useState('');
   const [twoFaSubmitting, setTwoFaSubmitting] = useState(false);
   const [twoFaError, setTwoFaError] = useState('');
+
+  function enqueueTwoFaPrompt(nextPrompt: TwoFaPromptState) {
+    setPendingTwoFaQueue(prev => {
+      const idx = prev.findIndex(item => item.accountId === nextPrompt.accountId);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = nextPrompt;
+        return copy;
+      }
+      return [...prev, nextPrompt];
+    });
+  }
+
+  function dismissTwoFaPrompt(accountId: string) {
+    setPendingTwoFaQueue(prev => prev.filter(item => item.accountId !== accountId));
+  }
 
   // Completed emails selection & copy / save dialogs
   const [selectedCompletedIds, setSelectedCompletedIds] = useState<Set<string>>(() => new Set());
@@ -187,7 +209,7 @@ export function IcloudHideMyEmailQueue({
       if (progress.stage === '2fa_required') {
         setTwoFaError('');
         setTwoFaCode('');
-        setTwoFaPrompt({
+        enqueueTwoFaPrompt({
           accountId,
           email: acct.email,
           message: progress.message || 'Enter the 6-digit Apple verification code.'
@@ -196,7 +218,7 @@ export function IcloudHideMyEmailQueue({
       }
 
       if (progress.stage === '2fa_submitting' || progress.stage === 'trusting' || progress.stage === 'session_connected') {
-        setTwoFaPrompt(current => (current?.accountId === accountId ? null : current));
+        dismissTwoFaPrompt(accountId);
       }
 
       if (progress.stage === 'session_connected') {
@@ -260,7 +282,13 @@ export function IcloudHideMyEmailQueue({
           next.delete(accountId);
           return next;
         });
-        setTwoFaPrompt(current => (current?.accountId === accountId ? null : current));
+        setRunningSlotById(prev => {
+          if (!(accountId in prev)) return prev;
+          const next = { ...prev };
+          delete next[accountId];
+          return next;
+        });
+        dismissTwoFaPrompt(accountId);
         const msgLower = (progress.message || '').toLowerCase();
         const clearSession =
           progress.status === 'failed' &&
@@ -408,13 +436,25 @@ export function IcloudHideMyEmailQueue({
       return;
     }
 
-    let launchProxy = account.proxy;
-    if (account.proxyGroupId && !launchProxy) {
-      const pool = await loadProxyPoolForGroup(account.proxyGroupId, proxies);
-      if (pool.length > 0) {
-        launchProxy = pool[Math.floor(Math.random() * pool.length)];
+    const activeProxySet = new Set(
+      queueRef.current.groups
+        .flatMap(g => g.accounts)
+        .filter(a => a.id !== account.id && runningAccountIds.has(a.id) && a.proxy?.trim())
+        .map(a => a.proxy!.trim())
+    );
+    let launchProxy = account.proxy?.trim() || undefined;
+    const proxyCollides = Boolean(launchProxy && activeProxySet.has(launchProxy));
+    if (account.proxyGroupId && (!launchProxy || proxyCollides)) {
+      const pool = await loadProxyPoolForGroup(account.proxyGroupId, proxies, { excludeActive: true });
+      const available = pool.filter(line => !activeProxySet.has(line.trim()));
+      const candidates = available.length > 0 ? available : pool;
+      if (candidates.length > 0) {
+        launchProxy = candidates[Math.floor(Math.random() * candidates.length)];
       }
     }
+
+    const usedSlots = new Set(Object.values(runningSlotByIdRef.current));
+    const slotIndex = usedSlots.has(0) ? (usedSlots.has(1) ? 0 : 1) : 0;
 
     const recentTimestamps = pruneHourlyTimestamps(account.createdTimestamps);
     setTaskLogs(prev => ({ ...prev, [account.id]: [] }));
@@ -422,6 +462,12 @@ export function IcloudHideMyEmailQueue({
     setStatusStages(prev => ({ ...prev, [account.id]: 'starting' }));
     setStatusMessages(prev => ({ ...prev, [account.id]: 'Launching Apple Hide My Email browser...' }));
     setRunningAccountIds(prev => new Set([...prev, account.id]));
+    setRunningSlotById(prev => ({ ...prev, [account.id]: slotIndex }));
+    logCreatorEvent('queue.launch_task', {
+      headless: hideBrowser,
+      proxyGroupId: account.proxyGroupId || null,
+      hasProxy: Boolean(launchProxy)
+    }, { source: 'queue', taskId: account.id, slotIndex, retailer: 'icloud-hme', email: account.email });
 
     const res = await window.desktopApp.outlook.startSignupTask({
       task: {
@@ -431,6 +477,8 @@ export function IcloudHideMyEmailQueue({
         email: account.email,
         password: account.password,
         proxy: launchProxy,
+        proxyGroupId: account.proxyGroupId,
+        slotIndex,
         label: ICLOUD_HME_LABEL,
         existingTimestamps: recentTimestamps,
         headless: hideBrowser
@@ -443,14 +491,22 @@ export function IcloudHideMyEmailQueue({
         next.delete(account.id);
         return next;
       });
+      setRunningSlotById(prev => {
+        const next = { ...prev };
+        delete next[account.id];
+        return next;
+      });
       const msg = res?.error || 'Could not start Apple Hide My Email task.';
       setStatusStages(prev => ({ ...prev, [account.id]: 'failed' }));
       setStatusMessages(prev => ({ ...prev, [account.id]: msg }));
       showToast(msg);
+    } else if (typeof res.value?.slotIndex === 'number' && res.value.slotIndex !== slotIndex) {
+      setRunningSlotById(prev => ({ ...prev, [account.id]: res.value!.slotIndex! }));
     }
   }
 
   async function handleStopAccount(accountId: string) {
+    logCreatorEvent('queue.stop_task', { wasLive: true }, { source: 'queue', taskId: accountId, slotIndex: runningSlotByIdRef.current[accountId], retailer: 'icloud-hme' });
     try {
       await window.desktopApp?.outlook?.stopSignupTask?.({ taskId: accountId });
     } finally {
@@ -459,12 +515,18 @@ export function IcloudHideMyEmailQueue({
         next.delete(accountId);
         return next;
       });
-      setTwoFaPrompt(current => (current?.accountId === accountId ? null : current));
+      setRunningSlotById(prev => {
+        const next = { ...prev };
+        delete next[accountId];
+        return next;
+      });
+      dismissTwoFaPrompt(accountId);
     }
   }
 
   async function handleShowBrowser(accountId: string) {
     const res = await window.desktopApp?.outlook?.showSignupBrowser?.({ taskId: accountId });
+    logCreatorEvent('queue.show_browser', { shown: Boolean(res?.value?.shown) }, { source: 'queue', taskId: accountId, retailer: 'icloud-hme' });
     if (res?.value?.shown) {
       showToast('Opened Apple browser window on screen.');
     } else {
@@ -509,13 +571,17 @@ export function IcloudHideMyEmailQueue({
         taskId: twoFaPrompt.accountId,
         code: digits
       });
+      logCreatorEvent('icloud.2fa_submit', {
+        submitted: Boolean(res?.value?.submitted),
+        error: res?.error || null
+      }, { source: 'queue', taskId: twoFaPrompt.accountId, retailer: 'icloud-hme', email: twoFaPrompt.email });
       if (res?.error || !res?.value?.submitted) {
         setTwoFaError(res?.error || 'Could not send code to the running Apple session.');
         return;
       }
       showToast('Verification code sent — signing into iCloud...');
       setTwoFaCode('');
-      setTwoFaPrompt(null);
+      dismissTwoFaPrompt(twoFaPrompt.accountId);
     } finally {
       setTwoFaSubmitting(false);
     }
@@ -633,7 +699,7 @@ export function IcloudHideMyEmailQueue({
             onSelect: () => {
               setTwoFaError('');
               setTwoFaCode('');
-              setTwoFaPrompt({
+              enqueueTwoFaPrompt({
                 accountId: account.id,
                 email: account.email,
                 message: statusMessages[account.id] || 'Enter the 6-digit Apple verification code.'
@@ -701,6 +767,11 @@ export function IcloudHideMyEmailQueue({
     .flatMap(g => g.accounts)
     .find(a => a.id === viewingLogsAccountId);
 
+  const visibleGroups = queue.groups.filter(item => {
+    const q = groupSearch.trim().toLowerCase();
+    return !q || item.name.toLowerCase().includes(q);
+  });
+
   return (
     <>
       <div className="email-creation-layout account-creation-layout">
@@ -709,7 +780,7 @@ export function IcloudHideMyEmailQueue({
             <div>
               <h2>Groups</h2>
               <p className="email-muted">
-                {queue.groups.length.toLocaleString()} Apple {queue.groups.length === 1 ? 'group' : 'groups'}
+                {queue.groups.length.toLocaleString()} {queue.groups.length === 1 ? 'group' : 'groups'}
               </p>
             </div>
             <button
@@ -722,12 +793,23 @@ export function IcloudHideMyEmailQueue({
               <Plus size={16} aria-hidden="true" />
             </button>
           </div>
+          <label className="email-search account-group-search">
+            <Search size={15} aria-hidden="true" />
+            <input
+              className="email-field"
+              type="search"
+              aria-label="Search Apple groups"
+              placeholder="Search groups"
+              value={groupSearch}
+              onChange={event => setGroupSearch(event.target.value)}
+            />
+          </label>
 
           {queue.error ? (
             <p className="email-notice email-error" role="alert">{queue.error}</p>
-          ) : (
+          ) : visibleGroups.length ? (
             <ul className="email-creation-groups">
-              {queue.groups.map(item => {
+              {visibleGroups.map(item => {
                 const isSelectedGroup = group?.id === item.id;
                 return (
                   <li key={item.id} className="email-creation-group group/item" data-current={isSelectedGroup}>
@@ -851,6 +933,8 @@ export function IcloudHideMyEmailQueue({
                 );
               })}
             </ul>
+          ) : (
+            <p className="email-empty">No matching groups.</p>
           )}
         </section>
 
@@ -931,7 +1015,8 @@ export function IcloudHideMyEmailQueue({
               <input
                 className="email-field"
                 type="search"
-                placeholder={activeView === 'accounts' ? 'Filter connected Apple accounts...' : 'Filter created Hide My Emails...'}
+                aria-label={activeView === 'accounts' ? 'Search connected Apple accounts' : 'Search created Hide My Emails'}
+                placeholder={activeView === 'accounts' ? 'Search connected Apple accounts' : 'Search created Hide My Emails'}
                 value={searchText}
                 onChange={e => setSearchText(e.target.value)}
               />
@@ -943,10 +1028,21 @@ export function IcloudHideMyEmailQueue({
               visibleAccounts.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center space-y-2">
                   <Mail size={26} className="mx-auto text-slate-400" aria-hidden="true" />
-                  <p className="font-medium text-sm">No Apple accounts connected in {group?.name ?? 'this group'} yet</p>
-                  <p className="email-muted text-xs max-w-md mx-auto">
-                    Click <strong>Add Task</strong> in the top-right to add your Apple ID email, password, and proxy. Once you verify the 6-digit Apple code, your session stays saved until you right-click → Clear Cookies.
-                  </p>
+                  {searchText.trim() ? (
+                    <>
+                      <p className="font-medium text-sm">No matching Apple accounts</p>
+                      <p className="email-muted text-xs max-w-md mx-auto">
+                        Try a different search term or clear the search box.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="font-medium text-sm">No Apple accounts connected in {group?.name ?? 'this group'} yet</p>
+                      <p className="email-muted text-xs max-w-md mx-auto">
+                        Click <strong>Add Task</strong> in the top-right to add your Apple ID email, password, and proxy. Once you verify the 6-digit Apple code, your session stays saved until you right-click → Clear Cookies.
+                      </p>
+                    </>
+                  )}
                 </div>
               ) : (
                 <ul className="space-y-2">
@@ -1017,7 +1113,7 @@ export function IcloudHideMyEmailQueue({
                                 onClick={() => {
                                   setTwoFaError('');
                                   setTwoFaCode('');
-                                  setTwoFaPrompt({
+                                  enqueueTwoFaPrompt({
                                     accountId: account.id,
                                     email: account.email,
                                     message: liveMsg || 'Enter the 6-digit Apple verification code.'
@@ -1075,10 +1171,21 @@ export function IcloudHideMyEmailQueue({
             ) : visibleCompleted.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center space-y-2">
                 <Check size={26} className="mx-auto text-emerald-500" aria-hidden="true" />
-                <p className="font-medium text-sm">No Hide My Emails created in {group?.name ?? 'this group'} yet</p>
-                <p className="email-muted text-xs">
-                  Start one of your connected Apple accounts to automatically generate up to 5 Hide My Emails per hour under &ldquo;{ICLOUD_HME_LABEL}&rdquo;.
-                </p>
+                {searchText.trim() ? (
+                  <>
+                    <p className="font-medium text-sm">No matching Hide My Emails</p>
+                    <p className="email-muted text-xs">
+                      Try a different search term or clear the search box.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="font-medium text-sm">No Hide My Emails created in {group?.name ?? 'this group'} yet</p>
+                    <p className="email-muted text-xs">
+                      Start one of your connected Apple accounts to automatically generate up to 5 Hide My Emails per hour under &ldquo;{ICLOUD_HME_LABEL}&rdquo;.
+                    </p>
+                  </>
+                )}
               </div>
             ) : (
               <div className="space-y-1.5">
@@ -1241,8 +1348,12 @@ export function IcloudHideMyEmailQueue({
       {/* Compact Apple 2FA Verification Code Popup */}
       {twoFaPrompt && (
         <EmailDialog
-          title="Apple Verification Code"
-          onClose={() => setTwoFaPrompt(null)}
+          title={
+            pendingTwoFaQueue.length > 1
+              ? `Apple Verification Code (1 of ${pendingTwoFaQueue.length})`
+              : 'Apple Verification Code'
+          }
+          onClose={() => dismissTwoFaPrompt(twoFaPrompt.accountId)}
           className="w-[min(24rem,calc(100%-2rem))]"
         >
           <form className="space-y-3" onSubmit={e => void handleSubmitTwoFa(e)}>
@@ -1283,7 +1394,7 @@ export function IcloudHideMyEmailQueue({
                 Show Browser
               </button>
               <div className="flex items-center gap-2">
-                <button type="button" className="email-control" onClick={() => setTwoFaPrompt(null)}>
+                <button type="button" className="email-control" onClick={() => dismissTwoFaPrompt(twoFaPrompt.accountId)}>
                   Cancel
                 </button>
                 <button

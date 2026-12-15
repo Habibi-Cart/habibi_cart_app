@@ -188,11 +188,29 @@ function numericText(value: unknown, lexical: unknown): Values {
   const flat = flatten(value), strings = flatten(lexical);
   return Object.fromEntries(Object.entries(flat).filter(([, item]) => typeof item === 'number').map(([column]) => [column, strings[column]]));
 }
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_JSON_DEPTH = 24;
+
+function readSafeProperty(target: any, part: string | number): any {
+  if (target == null || typeof target !== 'object') throw new Error('Invalid JSON path.');
+  if (typeof part === 'string' && FORBIDDEN_KEYS.has(part)) throw new Error('Unsupported JSON property name.');
+  if (Array.isArray(target)) {
+    if (typeof part !== 'number' || !Number.isInteger(part) || part < 0 || part >= target.length) {
+      throw new Error('Invalid JSON array index.');
+    }
+    return target[part];
+  }
+  if (!Object.hasOwn(target, part)) throw new Error('JSON path does not exist.');
+  return target[part];
+}
+
 export function flatten(
   value: unknown,
   prefix = '',
-  output: Values = {}
+  output: Values = {},
+  depth = 0
 ): Values {
+  if (depth > MAX_JSON_DEPTH) throw new Error('JSON file is nested too deeply to review.');
   if (value && typeof value === 'object' && !Array.isArray(value)) {
     for (const [name, child] of Object.entries(value))
       flatten(
@@ -200,15 +218,28 @@ export function flatten(
         prefix
           ? `${prefix}/${name.replace(/~/g, '~0').replace(/\//g, '~1')}`
           : name.replace(/~/g, '~0').replace(/\//g, '~1'),
-        output
+        output,
+        depth + 1
       );
-  } else output[prefix] = value;
+  } else {
+    Object.defineProperty(output, prefix, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true
+    });
+  }
   return output;
 }
 function setPath(value: any, path: string[], replacement: unknown) {
+  if (!path.length) throw new Error('Invalid JSON path.');
   const last = path.pop()!;
+  if (FORBIDDEN_KEYS.has(last)) throw new Error('Unsupported JSON property name.');
   let target = value;
-  for (const name of path) target = target[name];
+  for (const name of path) {
+    target = readSafeProperty(target, name);
+  }
+  if (!target || typeof target !== 'object') throw new Error('Invalid JSON path.');
   Object.defineProperty(target, last, {
     value: replacement,
     writable: true,
@@ -374,9 +405,13 @@ export async function parseSource(
         ) {
           rows.push(flatten(value));
           locations.push([]);
+        } else if (path.length >= MAX_JSON_DEPTH) {
+          throw new Error('JSON file is nested too deeply to review.');
         } else
-          for (const [name, child] of Object.entries(value as object))
+          for (const [name, child] of Object.entries(value as object)) {
+            if (FORBIDDEN_KEYS.has(name)) continue;
             visit(child, [...path, name]);
+          }
       }
     };
     visit(json, []);
@@ -390,7 +425,10 @@ export async function parseSource(
     const columns = [...new Set(rows.flatMap((row) => Object.keys(row)))];
     const numericLexemes = locations.map(path => {
       let original: any = json, exact: any = lexical;
-      for (const part of path) { original = original[part]; exact = exact[part]; }
+      for (const part of path) {
+        original = readSafeProperty(original, part);
+        exact = readSafeProperty(exact, part);
+      }
       return numericText(original, exact);
     });
     const source: SourceDocument = {
@@ -493,7 +531,7 @@ export async function serializeSource(
     let json = structuredClone(source.json);
     for (const record of included) {
       let row: any = json;
-      for (const part of source.locations[record.index]) row = row[part];
+      for (const part of source.locations[record.index]) row = readSafeProperty(row, part);
       const strings = Object.fromEntries(source.columns.filter(column => isIdentifierColumn(column, source.mapping) && Object.hasOwn(source.rows[record.index], column)).map(column => [column, source.rows[record.index][column]]));
       for (const [column, value] of Object.entries({ ...strings, ...record.edits }))
         setPath(row, unescapePath(column), value);
@@ -506,11 +544,13 @@ export async function serializeSource(
       const last = path.pop();
       if (last === undefined)
         throw new Error('A single-object JSON profile cannot be removed.');
+      if (typeof last === 'string' && FORBIDDEN_KEYS.has(last))
+        throw new Error('Unsupported JSON property name.');
       let parent: any = json;
-      for (const part of path) parent = parent[part];
+      for (const part of path) parent = readSafeProperty(parent, part);
       if (Array.isArray(parent) && typeof last === 'number')
         parent.splice(last, 1);
-      else delete parent[last!];
+      else if (Object.hasOwn(parent, last)) delete parent[last!];
     }
     let text =
       source.format === 'ndjson'

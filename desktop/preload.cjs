@@ -53,7 +53,14 @@ contextBridge.exposeInMainWorld('desktopApp', {
       ipcRenderer.on('outlook:signupProgress', handler);
       return () => ipcRenderer.removeListener('outlook:signupProgress', handler);
     },
-    getGroupProxyLines: groupId => ipcRenderer.invoke('outlook:getGroupProxyLines', groupId),
+    getGroupProxyLines: input => ipcRenderer.invoke('outlook:getGroupProxyLines', input),
+    loadCreatorSecrets: () => ipcRenderer.invoke('outlook:loadCreatorSecrets'),
+    saveCreatorSecrets: input => ipcRenderer.invoke('outlook:saveCreatorSecrets', input),
+    copyProxies: input => ipcRenderer.invoke('outlook:copyProxies', input),
+    exportProxies: input => ipcRenderer.invoke('outlook:exportProxies', input),
+    getProxyForEdit: input => ipcRenderer.invoke('outlook:getProxyForEdit', input),
+    updateProxy: input => ipcRenderer.invoke('outlook:updateProxy', input),
+    bulkUpdateProxies: input => ipcRenderer.invoke('outlook:bulkUpdateProxies', input),
     createProxyGroup: input => ipcRenderer.invoke('outlook:createProxyGroup', input),
     renameProxyGroup: input => ipcRenderer.invoke('outlook:renameProxyGroup', input),
     deleteProxyGroup: input => ipcRenderer.invoke('outlook:deleteProxyGroup', input),
@@ -67,6 +74,8 @@ contextBridge.exposeInMainWorld('desktopApp', {
     connect: (id, chooseAccount, showWindow, attemptId) => ipcRenderer.invoke('outlook:connect', { id, chooseAccount, showWindow, attemptId }),
     cancelConnect: input => ipcRenderer.invoke('outlook:cancelConnect', input),
     respondToTestEmail: input => ipcRenderer.invoke('outlook:respondToTestEmail', input),
+    sendTestEmail: input => ipcRenderer.invoke('outlook:sendTestEmail', input),
+    setMessagesRead: input => ipcRenderer.invoke('outlook:setMessagesRead', input),
     showLoginTask: input => ipcRenderer.invoke('outlook:showLoginTask', input),
     resetLoginTask: id => ipcRenderer.invoke('outlook:resetLoginTask', id),
     saveLoginPassword: input => ipcRenderer.invoke('outlook:saveLoginPassword', input),
@@ -105,6 +114,12 @@ contextBridge.exposeInMainWorld('desktopApp', {
   encryptCardNumber: number => ipcRenderer.invoke('cards:encrypt', number),
   decryptCardNumber: encrypted => ipcRenderer.invoke('cards:decrypt', encrypted),
   matchCardNumbers: input => ipcRenderer.invoke('cards:matchNumbers', input),
+  libraryStorage: {
+    read: () => ipcRenderer.invoke('library:read'),
+    write: value => ipcRenderer.invoke('library:write', value),
+    remove: () => ipcRenderer.invoke('library:remove')
+  },
+  saveExportFile: input => ipcRenderer.invoke('export:saveFile', input),
   checkForUpdates: () => ipcRenderer.invoke('updates:check'),
   installUpdate: () => ipcRenderer.invoke('updates:install'),
   openDownloadPage: () => ipcRenderer.invoke('updates:openDownloadPage'),
@@ -116,5 +131,13 @@ contextBridge.exposeInMainWorld('desktopApp', {
   minimize: () => ipcRenderer.send('window:minimize'),
   toggleMaximize: () => ipcRenderer.send('window:toggleMaximize'),
   close: () => ipcRenderer.send('window:close'),
-  setActiveTasksState: state => ipcRenderer.send('window:activeTasksState', state)
+  setActiveTasksState: state => ipcRenderer.send('window:activeTasksState', state),
+  testLogger: {
+    start: input => ipcRenderer.invoke('creatorTestLog:start', input),
+    stop: input => ipcRenderer.invoke('creatorTestLog:stop', input),
+    status: () => ipcRenderer.invoke('creatorTestLog:status'),
+    addNote: input => ipcRenderer.invoke('creatorTestLog:addNote', input),
+    openFolder: input => ipcRenderer.invoke('creatorTestLog:openFolder', input),
+    logEvent: payload => ipcRenderer.send('creatorTestLog:event', payload)
+  }
 });

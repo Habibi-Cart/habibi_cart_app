@@ -274,6 +274,14 @@ export type SignupFailureCode =
   | 'closed'
   | 'timeout'
   | 'auth_denied'
+  | 'blocked_risk'
+  /**
+   * Not a Microsoft verdict at all: the worker refused the session before its first request
+   * because the exit's clock was not a US clock (the engine derives the timezone from the
+   * egress IP, and the signup presents `locale: en-US`). Nothing was sent, so nothing needs
+   * cooling down - the exit is the defect and the address never had a chance.
+   */
+  | 'exit_region'
   | 'unknown';
 
 /**
@@ -294,6 +302,8 @@ export function normalizeSignupFailureCode(code?: string | null): SignupFailureC
     case 'closed':
     case 'timeout':
     case 'auth_denied':
+    case 'blocked_risk':
+    case 'exit_region':
       return value;
     default:
       return 'unknown';
@@ -301,12 +311,50 @@ export function normalizeSignupFailureCode(code?: string | null): SignupFailureC
 }
 
 /**
+ * How each attempt ran. `strict` (the worker default) means the attempt used a brand-new browser
+ * context with an empty cookie jar / cache / history; `persistent` means the legacy warm profile.
+ * Every retry strategy below depends on this: "the same machine coming back" is only true when the
+ * profile survived.
+ */
+export type SessionIsolationMode = 'strict' | 'persistent';
+
+export interface RetryPolicyContext {
+  isolation?: SessionIsolationMode | string | null;
+}
+
+/** The worker's own normalisation (`session_isolation_mode`), mirrored so both sides agree. */
+export function normalizeSessionIsolation(value?: string | null): SessionIsolationMode {
+  const mode = String(value || '').trim().toLowerCase();
+  return mode === 'persistent' || mode === 'profile' || mode === 'legacy' ? 'persistent' : 'strict';
+}
+
+/**
  * Every retryable failure rotates the exit IP: the browser was closed anyway, so the next attempt
  * is a brand-new session and a fresh IP is the only new variable we control. Terminal codes
  * (`exists`, `closed`) never reach here.
+ *
+ * `blocked_risk` depends on how the failed attempt ran:
+ *  - `persistent` (legacy): Microsoft is scoring the machine/session, not the exit IP. Keep the
+ *    exit (the warm profile matches it) and let the cooldown do the work - hopping IPs behind one
+ *    profile only adds "many IPs, one behaviour" to the verdict.
+ *  - `strict` (default): there is no warm profile any more. The retry is a brand-new device with
+ *    an empty cookie jar, so keeping the just-refused exit merely re-presents the *same* exit with
+ *    a *different* signature. Rotate.
  */
-export function shouldRotateProxyForFailure(code?: string | null): boolean {
+export function shouldRotateProxyForFailure(
+  code?: string | null,
+  context?: RetryPolicyContext
+): boolean {
   const normalized = normalizeSignupFailureCode(code);
+  // A wrong-country exit is the one code where the exit *is* the defect: the worker refused the
+  // session before contacting Microsoft, so there is no verdict to cool down and no reason to
+  // keep the IP. Rotate under either isolation mode.
+  if (normalized === 'exit_region') {
+    return true;
+  }
+  if (normalized === 'blocked_risk') {
+    return normalizeSessionIsolation(context?.isolation) === 'strict';
+  }
   return !TERMINAL_FAILURE_CODES.has(normalized);
 }
 
@@ -326,16 +374,30 @@ export function isTerminalFailureCode(code?: string | null): boolean {
 const INFRASTRUCTURE_FAILURE_RE = new RegExp(
   [
     'proxy launch failed',
+    'initial site load failed',
     'could not discover the egress ip',
     'refused to open the tunnel',
     'geo\\s?timezone\\s?error',
+    'http 407',
+    '407 proxy authentication',
     'err_tunnel_connection_failed',
     'err_proxy_connection_failed',
+    'err_proxy_auth_requested',
+    'err_socks_connection_failed',
     'err_http2_protocol_error',
     'err_connection_closed',
     'err_connection_reset',
-    'ns_error_proxy_forbidden',
-    'failed to launch (?:target|walmart) worker'
+    'err_connection_refused',
+    'err_connection_timed_out',
+    'err_timed_out',
+    'err_empty_response',
+    'err_name_not_resolved',
+    'ns_error_proxy_(?:forbidden|connection_refused|bad_gateway|authentication_required|gateway_timeout)',
+    'ns_error_unknown_proxy_host',
+    'ns_error_net_(?:timeout|reset|interrupt)',
+    'ns_error_connection_refused',
+    'ns_error_unknown_host',
+    'failed to launch (?:[a-z0-9_-]+ )?worker'
   ].join('|'),
   'i'
 );
@@ -351,33 +413,47 @@ export function isInfrastructureFailure(reason?: string | null): boolean {
  */
 export const maxInfrastructureRefunds = 2;
 
-// Retry pacing per failure code. A gateway denial gets its own (shorter) table because the next
-// attempt runs on a rotated IP, so it is a genuinely new session rather than a repeat.
-const PROXY_BACKOFF_MS = [45_000, 90_000, 90_000] as const;
-const UNKNOWN_BACKOFF_MS = [30_000, 60_000, 60_000] as const;
-const AUTH_DENIED_BACKOFF_MS = [60_000, 90_000, 90_000] as const;
+/**
+ * Unified retry pacing for both Email and Account creation queues:
+ * - Attempt 1 fails -> wait 10s before Attempt 2
+ * - Attempt 2 fails -> wait 15s before Attempt 3
+ * After Attempt 3 fails due to `blocked_risk`, the queue pauses for 15 minutes (see `queueRateLimit.ts`).
+ */
+export const RETRY_BACKOFF_MS = [10_000, 15_000, 15_000] as const;
+
+/**
+ * Floor between attempts after a hard risk block when the retry does NOT share the failed
+ * attempt's session (strict isolation: fresh cookie jar, same deterministic fingerprint).
+ *
+ * The 10s/15s beat was chosen for the warm-profile world, where attempt 2 was the same machine
+ * coming back. Under strict isolation it is a brand-new device on a just-refused exit 10 seconds
+ * later - the exact pattern the gate scores. 90s (±25% jitter from `withCooldownJitter`) puts the
+ * retry well outside the session that was refused, instead of 10s behind it.
+ */
+export const BLOCKED_RISK_STRICT_RETRY_FLOOR_MS = 90_000;
+
+/** Fast retry delay when an initial proxy/tunnel load failure refunds the attempt and rotates proxy. */
+export const INFRASTRUCTURE_RETRY_COOLDOWN_MS = 2_000;
+
+/** Queue cooldown after all 3 attempts fail due to account creation block risk (15 minutes). */
+export const BLOCKED_RISK_QUEUE_PAUSE_MS = 15 * 60_000;
 
 export function retryCooldownForFailure(
   code: string | null | undefined,
   attempt: number,
-  fallbackMs = 3000
+  fallbackMs = 3000,
+  context?: RetryPolicyContext
 ): number {
   const normalized = normalizeSignupFailureCode(code);
-  const index = Math.max(0, Math.min(2, (attempt || 1) - 1));
-  if (normalized === 'auth_denied') return AUTH_DENIED_BACKOFF_MS[index];
-  // A soft block/429 is the remote server asking us to slow down. Retrying it after 3s keeps the
-  // limiter hot, so proxy failures back off in minutes, not seconds.
-  if (normalized === 'proxy') return PROXY_BACKOFF_MS[index];
-  if (normalized === 'unknown') return UNKNOWN_BACKOFF_MS[index];
-  const baseMs =
-    normalized === 'captcha'
-      ? 15000
-      : normalized === 'otp' || normalized === 'sms'
-        ? 8000
-        : normalized === 'timeout'
-          ? 6000
-          : fallbackMs;
-  return baseMs * Math.max(1, Math.min(3, attempt || 1));
+  if (TERMINAL_FAILURE_CODES.has(normalized)) {
+    return fallbackMs;
+  }
+  const index = Math.max(0, Math.min(RETRY_BACKOFF_MS.length - 1, (attempt || 1) - 1));
+  const base = RETRY_BACKOFF_MS[index];
+  if (normalized === 'blocked_risk' && normalizeSessionIsolation(context?.isolation) === 'strict') {
+    return Math.max(base, BLOCKED_RISK_STRICT_RETRY_FLOOR_MS);
+  }
+  return base;
 }
 
 /**

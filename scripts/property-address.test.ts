@@ -57,7 +57,7 @@ test('apartment capacity uses only same-type wording and supported layouts',()=>
 });
 test('remaining counts exclude used case-equivalent representations',()=>{
  const c=config('Apt 4B');c.quantity=3;const first=generateConfiguredProfiles(c,[group],[],[],seededRandom(3));
- assert.equal(planAddressBatch(c.shipping,50,first, false,seededRandom(3),undefined,true).standardAvailable,13);
+ assert.equal(planAddressBatch(c.shipping,50,first, false,seededRandom(3),undefined,true).standardAvailable,17);
 });
 test('live reservation changes while confirmation is open block stale generation',()=>{
  const c={...config(),quantity:50};const p=prepareConfiguredProfiles(c,[group],[],[],seededRandom(2));

@@ -133,8 +133,10 @@ export default {
     }
 
     if (request.method === 'POST' && url.pathname === '/api/stats/sync') {
-      const syncSecret = env.STATS_SYNC_TOKEN || env.STATS_INGEST_TOKEN;
-      if (!(await secretMatches(request, syncSecret))) return json({ error: 'Unauthorized' }, 401);
+      // Fail closed unless a dedicated server-side STATS_SYNC_TOKEN secret is configured;
+      // never accept the client-embedded STATS_INGEST_TOKEN for Discord sync mutations.
+      const syncSecret = env.STATS_SYNC_TOKEN;
+      if (!syncSecret || !(await secretMatches(request, syncSecret))) return json({ error: 'Unauthorized' }, 401);
       try {
         return json({ ok: true, results: await runSync(env) });
       } catch (error) {

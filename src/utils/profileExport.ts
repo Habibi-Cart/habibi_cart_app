@@ -99,5 +99,32 @@ export function downloadFile(content: string | Blob, filename: string, mimeType:
   document.body.append(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+/** Open the native desktop Save As folder picker when available, or fall back to browser download. */
+export async function saveExportFile(
+  content: string | Blob,
+  filename: string,
+  mimeType: string,
+  title = 'Export profiles'
+): Promise<{ canceled: boolean; filename?: string; filePath?: string }> {
+  const saver = typeof window !== 'undefined' ? window.desktopApp?.saveExportFile : undefined;
+  if (typeof saver === 'function') {
+    const payload = content instanceof Blob ? new Uint8Array(await content.arrayBuffer()) : content;
+    const res = await saver({ content: payload, defaultFilename: filename, title });
+    if (res?.error) throw new Error(res.error);
+    if (res?.value?.canceled) return { canceled: true };
+    return { canceled: false, filename: res?.value?.filename || filename, filePath: res?.value?.filePath };
+  }
+  downloadFile(content, filename, mimeType);
+  return { canceled: false, filename };
+}
+
+/** Compact multi-profile export failure messages so toasts stay short and readable. */
+export function summarizeExportIssues(entries: ReadonlyArray<{ label: string; reason: string }>, maxShown = 3): string {
+  if (!entries.length) return 'No ready profiles to export.';
+  const shown = entries.slice(0, maxShown).map(e => `${e.label}: ${e.reason}`).join(' · ');
+  const rest = entries.length - maxShown;
+  return rest > 0 ? `${shown} (+${rest} more profile${rest === 1 ? '' : 's'}).` : shown;
 }

@@ -1,5 +1,5 @@
 import { CardReference, Profile, ProfileValidation, ValidationIssue } from '../types';
-import { linkedCardIssues } from './cardConsistency';
+import { cardLookupMap, linkedCardIssues } from './cardConsistency';
 import { billingIdentityIssues } from './profileIdentity';
 import { shippingErrors } from './shippingValidation';
 import { jigAddressIssues } from './propertyAddress';
@@ -7,15 +7,30 @@ import { hasConfirmedBareUnit, addressReviewIssues } from './manualAddressCorrec
 import { isValidNameComponent } from './nameControls';
 import { warningIgnored } from './profileWarnings';
 import { addressCardAssignmentIssues } from './addressCardAssignments';
+import { cardExpiryWarning } from './cardForm';
 
 import { US_STATES } from '../data/regions';
 export { US_STATES } from '../data/regions';
+
+const noCardsValidationCache = new WeakMap<Profile, { monthKey: string; result: ProfileValidation }>();
+const withCardsValidationCache = new WeakMap<readonly CardReference[], WeakMap<Profile, { monthKey: string; result: ProfileValidation }>>();
 
 export function validateProfile(
   profile: Profile,
   _allProfiles: Profile[] = [],
   cards?: readonly CardReference[]
 ): ProfileValidation {
+  const now = new Date();
+  const monthKey = `${now.getFullYear()}-${now.getMonth()}`;
+  if (cards === undefined) {
+    const cached = noCardsValidationCache.get(profile);
+    if (cached && cached.monthKey === monthKey) return cached.result;
+  } else {
+    const perCards = withCardsValidationCache.get(cards);
+    const cached = perCards?.get(profile);
+    if (cached && cached.monthKey === monthKey) return cached.result;
+  }
+
   const issues: ValidationIssue[] = [];
   issues.push(...addressReviewIssues(profile).map(message=>({field:'shipping',message,severity:'error' as const})));
   issues.push(...addressCardAssignmentIssues(profile).map(message => ({ field: 'cardId', message, severity: 'error' as const })));
@@ -147,6 +162,16 @@ export function validateProfile(
       message: 'No payment method or card reference assigned.',
       severity: 'warning'
     });
+  } else {
+    const linked = profile.cardId && cards ? cardLookupMap(cards).get(profile.cardId) : undefined;
+    const expiryWarn = cardExpiryWarning(linked?.expirationMonth ?? profile.expirationMonth, linked?.expirationYear ?? profile.expirationYear, now);
+    if (expiryWarn) {
+      issues.push({
+        field: 'expirationYear',
+        message: expiryWarn,
+        severity: 'warning'
+      });
+    }
   }
 
   // Ignored warnings stay listed separately so they can be restored; errors can never be ignored.
@@ -160,11 +185,22 @@ export function validateProfile(
     status = 'warning';
   }
 
-  return {
+  const result: ProfileValidation = {
     profileId: profile.id,
     status,
     issues,
     ...(information.length ? {information:information.filter(i=>!ignored.includes(i))} : {}),
     ...(ignored.length ? { ignored } : {})
   };
+  if (cards === undefined) {
+    noCardsValidationCache.set(profile, { monthKey, result });
+  } else {
+    let perCards = withCardsValidationCache.get(cards);
+    if (!perCards) {
+      perCards = new WeakMap();
+      withCardsValidationCache.set(cards, perCards);
+    }
+    perCards.set(profile, { monthKey, result });
+  }
+  return result;
 }

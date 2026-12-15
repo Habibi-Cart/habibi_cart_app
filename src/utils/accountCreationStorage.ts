@@ -1,5 +1,13 @@
 import type { TaskBirthdate } from './batchProfileGenerator';
 import type { SmsProviderId } from '../types/desktop';
+import {
+  applySecretRecordToItem,
+  creatorSecretKey,
+  isDesktopCreatorSecretsEnabled,
+  persistCreatorSecretsForPrefix,
+  stripSecretFieldsForStorage
+} from './creatorSecrets';
+import type { CreatorSecretRecord } from '../types/desktop';
 
 export type RetailerId = 'target' | 'topps' | 'riot' | 'pbandai' | 'pokemoncenter' | 'walmart';
 
@@ -130,9 +138,43 @@ export function readAccountCreationQueue(): AccountCreationQueueState {
   }
 }
 
+export function hydrateAccountCreationGroups(
+  groups: AccountCreationGroup[],
+  secrets: Record<string, CreatorSecretRecord>
+): { groups: AccountCreationGroup[]; changed: boolean; migratedLegacy: boolean } {
+  let changed = false;
+  let migratedLegacy = false;
+  const nextGroups = groups.map(group => {
+    let groupChanged = false;
+    const nextTasks = group.tasks.map(task => {
+      if (task.password || task.phone || task.proxy) {
+        migratedLegacy = true;
+      }
+      const hydrated = applySecretRecordToItem(task, secrets[creatorSecretKey('account', task.id)]);
+      if (hydrated !== task) {
+        groupChanged = true;
+        changed = true;
+      }
+      return hydrated;
+    });
+    return groupChanged ? { ...group, tasks: nextTasks } : group;
+  });
+  return { groups: changed ? nextGroups : groups, changed, migratedLegacy };
+}
+
 export function saveAccountCreationQueue(groups: AccountCreationGroup[]): boolean {
   try {
-    localStorage.setItem(accountCreationStorageKey, JSON.stringify(groups));
+    const stripSecrets = isDesktopCreatorSecretsEnabled();
+    if (stripSecrets) {
+      persistCreatorSecretsForPrefix('account', groups.flatMap(g => g.tasks));
+    }
+    const payload = stripSecrets
+      ? groups.map(group => ({
+          ...group,
+          tasks: group.tasks.map(task => stripSecretFieldsForStorage(task, true))
+        }))
+      : groups;
+    localStorage.setItem(accountCreationStorageKey, JSON.stringify(payload));
     return true;
   } catch {
     return false;

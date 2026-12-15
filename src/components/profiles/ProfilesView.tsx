@@ -24,10 +24,11 @@ import { BulkEditModal } from '../bulk/BulkEditModal';
 import { DEFAULT_TEMPLATE } from '../../utils/csvHandler';
 import { exportProfilesWithCards, referenceOnlyCards, referenceOnlyWarning } from '../../utils/cardCsv';
 import { linkedCardIssues } from '../../utils/cardConsistency';
-import { downloadFile, exportExtension, exportMimeType } from '../../utils/profileExport';
-import { reviewExport, verifyExport } from '../../utils/transferReview';
+import { exportExtension, exportMimeType, saveExportFile, summarizeExportIssues } from '../../utils/profileExport';
+import { exportWarningsPrompt, reviewExport, verifyExport } from '../../utils/transferReview';
 import { validateProfile } from '../../utils/validator';
-import { isWaiting } from '../../utils/profileWorkflow';
+import { isWaiting, recheckCardAssignment } from '../../utils/profileWorkflow';
+import { bindPaymentCard } from '../../utils/profileIdentity';
 import { FillWaitingModal } from './FillWaitingModal';
 import { PROFILE_SEARCH_FIELDS, profileMatchesSearch, type ProfileSearchField } from '../../utils/profileSearch';
 import { isIncompleteProfile } from '../../utils/profileReadiness';
@@ -134,30 +135,55 @@ export const ProfilesView: React.FC = () => {
     if (exportBusy) return;
     // Selected profiles win; otherwise the ones shown, plus the matching incomplete ones when included.
     const chosen = mode==='selected'?selectedInScope:[];
-    const target = chosen.length ? chosen : includeIncomplete && scope==='active' ? [...filteredProfiles, ...incompleteMatches] : filteredProfiles;
-    const cardProblems = target.flatMap(p => linkedCardIssues(p, cards).map(reason => `${p.profileName}: ${reason}`));
-    if (cardProblems.length) { showToast(`${cardProblems.join(' ')} No profiles exported. Review these profiles or explicitly select unaffected profiles.`); return; }
+    let target = chosen.length ? chosen : includeIncomplete && scope==='active' ? [...filteredProfiles, ...incompleteMatches] : filteredProfiles;
+
+    // Offer 1-click Card Vault refresh when linked cards still exist in Card Vault
+    const canPromptConfirm = typeof window !== 'undefined' && typeof window.confirm === 'function';
+    const refreshable = canPromptConfirm ? target.filter(p => linkedCardIssues(p, cards).length > 0 && !!p.cardId && cards.some(c => c.id === p.cardId)) : [];
+    if (refreshable.length) {
+      const ok = window.confirm(`${refreshable.length} profile${refreshable.length === 1 ? '' : 's'} link to a Card Vault card that was updated since they were saved.\n\nRefresh their card and billing details from Card Vault and export now?`);
+      if (ok) {
+        const store = useProfileStore.getState();
+        const updatedMap = new Map(refreshable.map(p => {
+          const vaultCard = cards.find(c => c.id === p.cardId)!;
+          return [p.id, recheckCardAssignment(p, bindPaymentCard(p, vaultCard, true), cards, target)];
+        }));
+        store.bulkUpdateProfiles([...updatedMap.keys()], p => updatedMap.get(p.id) ?? p);
+        target = target.map(p => updatedMap.get(p.id) ?? p);
+      }
+    }
+
+    const cardProblems = target.flatMap(p => linkedCardIssues(p, cards).map(reason => ({ label: p.profileName, reason })));
+    if (cardProblems.length) {
+      showToast(`${summarizeExportIssues(cardProblems)} No profiles exported.`);
+      return;
+    }
     const review = reviewExport(target, includeIncomplete, cards);
     if (!review.profiles.length) {
-      showToast(review.omitted.map(({ profile, reasons }) => `${profile.profileName}: ${reasons.join(' ') || 'Marked Incomplete.'}`).join(' ') || 'No ready profiles to export.');
+      showToast(summarizeExportIssues(review.omitted.map(({ profile, reasons }) => ({ label: profile.profileName, reason: reasons[0] || 'Marked Incomplete.' }))));
       return;
     }
     // Cards saved only by their last 4 digits export as ****1234, after asking.
     const references = referenceOnlyCards(review.profiles, activeTemplate, cards);
     if (references.length && !window.confirm(referenceOnlyWarning(references))) return;
+    if (review.warnings.length && !window.confirm(exportWarningsPrompt(review.warnings))) return;
     setExportBusy(true);
     try {
       const output = await exportProfilesWithCards(review.profiles, activeTemplate, cards, undefined, groups, { allowCardReferences: true, readVault: () => useProfileStore.getState().cards });
       verifyExport(output, review.profiles, activeTemplate);
-      downloadFile(
+      const defaultFilename = `HabibiCart_Export_${Date.now()}.${exportExtension(activeTemplate)}`;
+      const saved = await saveExportFile(
         output,
-        `HabibiCart_Export_${Date.now()}.${exportExtension(activeTemplate)}`,
-        exportMimeType(activeTemplate)
+        defaultFilename,
+        exportMimeType(activeTemplate),
+        `Export ${review.profiles.length} profile${review.profiles.length === 1 ? '' : 's'} (${activeTemplate.name})`
       );
+      if (saved.canceled) return;
       const included = review.profiles.filter(p => p.status === 'incomplete').length, leftOut = target.length - review.profiles.length;
-      showToast(`Exported ${review.profiles.length} profile${review.profiles.length === 1 ? '' : 's'}${included ? ` (${included} incomplete)` : ''}${leftOut ? `; ${leftOut} left out as ${includeIncomplete ? 'missing billing or required details' : 'incomplete'}` : ''}.`);
+      showToast(`Exported ${review.profiles.length} profile${review.profiles.length === 1 ? '' : 's'} to ${saved.filename || defaultFilename}${included ? ` (${included} incomplete)` : ''}${leftOut ? `; ${leftOut} skipped as incomplete` : ''}.`);
     } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Export failed.');
+      const msg = error instanceof Error ? error.message : 'Export failed.';
+      showToast(msg.length > 220 ? `${msg.slice(0, 220)}…` : msg);
     } finally {
       setExportBusy(false);
     }

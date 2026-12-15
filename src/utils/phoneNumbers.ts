@@ -62,7 +62,7 @@ export function northAmericanPhoneDigits(phone: string): string | undefined {
   const hasCountryCode = digits.length === 11 && digits.startsWith('1');
   if (main.startsWith('+') && !hasCountryCode) return undefined;
   const national = hasCountryCode ? digits.slice(1) : digits;
-  return /^[2-9]\d{9}$/.test(national) ? national : undefined;
+  return /^[2-9]\d{9}$/.test(national) && !/^[2-9]11/.test(national) ? national : undefined;
 }
 
 /** The area code of a 10-digit North American number, if it has a valid one. */
@@ -72,7 +72,7 @@ export function phoneAreaCode(phone: string): string | undefined {
 
 /** A random valid number in the area code: the exchange is never N11 or 555. Returns 10 digits. */
 export function randomPhoneInArea(area: string, random = Math.random, avoid: ReadonlySet<string> = new Set()): string {
-  if (!/^[2-9]\d{2}$/.test(area)) throw new Error('A valid 3-digit area code is needed to jig a phone number.');
+  if (!/^[2-9]\d{2}$/.test(area) || /^[2-9]11$/.test(area)) throw new Error('A valid 3-digit area code is needed to jig a phone number.');
   for (let attempt = 0; attempt < 200; attempt++) {
     const exchange = `${2 + Math.floor(random() * 8)}${Math.floor(random() * 10)}${Math.floor(random() * 10)}`;
     if (exchange === '555' || /^\d11$/.test(exchange)) continue;

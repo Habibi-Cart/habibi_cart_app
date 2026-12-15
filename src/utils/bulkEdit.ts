@@ -148,7 +148,8 @@ export function planBulkEdit(form: BulkEditForm, jigs: readonly BulkJig[], targe
     }
     if (jigs.includes('email')) {
       let email = p.email;
-      if (/@(gmail|googlemail)\.com$/i.test(p.email.trim())) {
+      const isGmail = /@(gmail|googlemail)\.com$/i.test(p.email.trim());
+      if (isGmail) {
         for (let attempt = 0; attempt < 40; attempt++) {
           const candidate = jigEmail(p.email, index + attempt * targets.length + 1);
           if (candidate !== p.email && !usedEmails.has(candidate.toLowerCase())) { email = candidate; break; }
@@ -156,14 +157,14 @@ export function planBulkEdit(form: BulkEditForm, jigs: readonly BulkJig[], targe
       }
       // A Gmail alias is the same mailbox, so the primary email follows it.
       if (email !== p.email) p = mergeProfileUpdates(p, { email, ...(p.coreIdentity ? { coreIdentity: { ...p.coreIdentity, email } } : {}) });
-      tally('email', email !== original.email, 'not a Gmail address');
+      tally('email', email !== original.email, isGmail ? 'no unused Gmail alias left' : 'not a Gmail address');
     }
     usedEmails.add(p.email.trim().toLowerCase());
     if (jigs.includes('phone')) {
       try {
         const phone = jigPhoneKeepingArea(p.shippingPhone, p.shippingCountry || 'US', random, usedPhones);
         usedPhones.add(phone.replace(/\D/g, ''));
-        p = mergeProfileUpdates(p, { shippingPhone: phone });
+        p = mergeProfileUpdates(p, { shippingPhone: phone, unverifiedFields: [...new Set([...(p.unverifiedFields ?? []), 'phone' as const])] });
         tally('phone', true);
       } catch { tally('phone', false, 'no 10-digit phone'); }
     }

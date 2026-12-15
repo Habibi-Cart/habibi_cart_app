@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Check, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { PRESET_COLORS } from './groupActions';
 
@@ -10,7 +11,13 @@ export const GroupEditorModal: React.FC = () => {
 };
 
 const GroupEditorForm: React.FC<{ groupId: string | null }> = ({ groupId }) => {
-  const { groups, addGroup, updateGroup, closeGroupEditor, showToast } = useProfileStore();
+  const { groups, addGroup, updateGroup, closeGroupEditor, showToast } = useProfileStore(useShallow(s => ({
+    groups: s.groups,
+    addGroup: s.addGroup,
+    updateGroup: s.updateGroup,
+    closeGroupEditor: s.closeGroupEditor,
+    showToast: s.showToast
+  })));
   const editing = groups.find(g => g.id === groupId);
   const [name, setName] = useState(editing?.name || '');
   const [color, setColor] = useState(editing?.color || PRESET_COLORS[Math.floor(Math.random() * PRESET_COLORS.length)]);

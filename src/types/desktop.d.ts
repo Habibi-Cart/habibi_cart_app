@@ -1,4 +1,33 @@
 import type { OrderWorkspace, OrderProgress, OrderAssignment } from './orders';
+export interface CreatorTestLogStatus {
+  active: boolean;
+  uiEnabled?: boolean;
+  id?: string;
+  label?: string;
+  startedAt?: string;
+  elapsedMs?: number;
+  eventCount?: number;
+  sessionDir?: string;
+  jsonlPath?: string;
+  timelinePath?: string;
+  summaryPath?: string;
+  lastSession?: {
+    id: string;
+    sessionDir: string;
+    jsonlPath: string;
+    timelinePath: string;
+    summaryPath: string;
+    eventCount: number;
+    elapsedMs: number;
+  };
+}
+
+export interface CreatorSecretRecord {
+  password?: string;
+  phone?: string;
+  proxy?: string;
+}
+
 export interface UpdateResult {
   status: 'current' | 'available' | 'manual' | 'installing' | 'error';
   version?: string;
@@ -57,6 +86,7 @@ export interface ProxySettings {
   proxies: { id: string; server: string; username?: string; password?: string; groupId: string; authenticated: boolean; running: boolean;
     accounts: { id: string; email: string }[] }[];
   groupAccounts: Record<string, { id: string; email: string }[]>;
+  brokenAccounts?: { id: string; email: string; missingGroupId: string }[];
 }
 
 export interface ImapBridgeStatus {
@@ -181,7 +211,7 @@ declare global {
         ordersDiscordConfigure: (input: import('./orders').DiscordScanSettings) => Promise<EmailResult<OrderWorkspace>>;
         ordersOpenDiscord: (input: { id: string; sourceId: string }) => Promise<EmailResult<boolean>>;
         ordersScan: (input?: { failedOnly: boolean } | { incompleteOnly: boolean } | { withTracking: boolean }) => Promise<EmailResult<OrderProgress>>;
-        ordersScanRaffles?: (input?: { days?: 7 | 30 | 90 | 365 }) => Promise<EmailResult<OrderProgress>>;
+        ordersScanRaffles?: (input?: { days?: 1 | 7 | 14 | 30 | 90 }) => Promise<EmailResult<OrderProgress>>;
         ordersRafflesStatus?: () => Promise<EmailResult<OrderProgress>>;
         ordersCancelRaffles?: (input?: { runId?: string }) => Promise<EmailResult<boolean>>;
         ordersUpdateRaffle?: (input: { id: string; claimed: boolean }) => Promise<EmailResult<OrderWorkspace>>;
@@ -210,19 +240,33 @@ declare global {
         exportAccounts: (input: { scope: 'all' } | { scope: 'selected'; ids: string[] }) =>
           Promise<EmailResult<{ cancelled: boolean; count: number; missingPasswords: number }>>;
         listProxies: () => Promise<EmailResult<ProxySettings>>;
-        getGroupProxyLines?: (groupId?: string) => Promise<EmailResult<string[]>>;
-        startSignupTask?: (input: { task: any }) => Promise<EmailResult<{ started: boolean; taskId: string }>>;
+        getGroupProxyLines?: (input?: string | { groupId?: string; excludeActive?: boolean }) => Promise<EmailResult<string[]>>;
+        loadCreatorSecrets?: () => Promise<EmailResult<{ version: number; entries: Record<string, CreatorSecretRecord> }>>;
+        saveCreatorSecrets?: (input: {
+          upsert?: Record<string, CreatorSecretRecord | null>;
+          removeIds?: string[];
+          replaceAll?: Record<string, CreatorSecretRecord>;
+        }) => Promise<EmailResult<{ count: number }>>;
+        copyProxies?: (input?: { ids?: string[]; groupId?: string }) => Promise<EmailResult<{ count: number }>>;
+        exportProxies?: (input?: { ids?: string[]; groupId?: string }) => Promise<EmailResult<{ cancelled: boolean; count: number }>>;
+        getProxyForEdit?: (input: { id: string }) => Promise<EmailResult<{ id: string; line: string; groupId: string }>>;
+        updateProxy?: (input: { id: string; line: string; groupId?: string }) => Promise<EmailResult<ProxySettings>>;
+        bulkUpdateProxies?: (input: { ids: string[]; username?: string; password?: string; clearAuth?: boolean; scheme?: 'http:' | 'https:' | 'socks5:' | '' }) => Promise<EmailResult<ProxySettings & { updated: number; skipped: number }>>;
+        startSignupTask?: (input: { task: any }) => Promise<EmailResult<{ started: boolean; taskId: string; slotIndex?: number; proxy?: string }>>;
         stopSignupTask?: (input: { taskId: string }) => Promise<EmailResult<{ stopped: boolean }>>;
-        signupTaskStatus?: (input: { taskId: string }) => Promise<EmailResult<{ running: boolean; status?: string }>>;
+        signupTaskStatus?: (input: { taskId: string }) => Promise<EmailResult<{ running: boolean; status?: string; slotIndex?: number }>>;
         showSignupBrowser?: (input: { taskId: string }) => Promise<EmailResult<{ shown: boolean }>>;
         submitSignupCode?: (input: { taskId: string; code: string }) => Promise<EmailResult<{ submitted: boolean }>>;
         clearIcloudCookies?: (input: { accountId: string }) => Promise<EmailResult<{ cleared: boolean; profileDir?: string }>>;
         onSignupProgress?: (listener: (progress: {
           taskId: string;
+          slotIndex?: number;
           stage: string;
           message: string;
           status?: string;
           code?: string;
+          /** How the failed attempt ran ('strict' = fresh browser context, no warm profile). */
+          isolation?: 'strict' | 'persistent';
           timestamp?: string;
           credentials?: { password?: string; phone?: string; username?: string };
           createdEmail?: { id: string; email: string; label: string; createdAt: number };
@@ -240,6 +284,9 @@ declare global {
         connect: (id?: string, chooseAccount?: boolean, showWindow?: boolean, attemptId?: string) => Promise<EmailResult<EmailAccount>>;
         cancelConnect: (input?: { attemptId: string }) => Promise<EmailResult<boolean>>;
         respondToTestEmail: (input: { id: string; attemptId: string; allow: boolean }) => Promise<EmailResult<OutlookTestEmail | null>>;
+        sendTestEmail?: (input: { id: string }) => Promise<EmailResult<OutlookTestEmail | null>>;
+        setMessagesRead?: (input: { id: string; messageIds: string[]; isRead: boolean }) =>
+          Promise<EmailResult<{ synced: boolean; updated: string[]; failed: string[]; reason?: string }>>;
         showLoginTask: (input: { id: string; attemptId: string }) => Promise<EmailResult<boolean>>;
         resetLoginTask: (id: string) => Promise<EmailResult<boolean>>;
         saveLoginPassword: (input: { id: string; password: string }) => Promise<EmailResult<EmailAccount>>;
@@ -287,6 +334,16 @@ declare global {
       decryptCardNumber: (encrypted: string) => Promise<{ value?: string; error?: string }>;
       matchCardNumbers?: (input: { number: string; candidates: string[] }) =>
         Promise<{ value?: Array<'same' | 'different' | 'unavailable'>; error?: string }>;
+      libraryStorage?: {
+        read: () => Promise<{ value?: string | null; error?: string }>;
+        write: (value: string) => Promise<{ value?: boolean; error?: string }>;
+        remove: () => Promise<{ value?: boolean; error?: string }>;
+      };
+      saveExportFile?: (input: {
+        content: string | Uint8Array;
+        defaultFilename: string;
+        title?: string;
+      }) => Promise<{ value?: { canceled: boolean; filePath?: string; filename?: string }; error?: string }>;
       checkForUpdates: () => Promise<UpdateResult>;
       installUpdate: () => Promise<UpdateResult>;
       openDownloadPage?: () => Promise<void>;
@@ -295,6 +352,23 @@ declare global {
       toggleMaximize: () => void;
       close: () => void;
       setActiveTasksState?: (state: { active: boolean; runningCount: number; queuedCount: number }) => void;
+      testLogger?: {
+        start: (input?: { label?: string }) => Promise<EmailResult<CreatorTestLogStatus>>;
+        stop: (input?: { reason?: string }) => Promise<EmailResult<CreatorTestLogStatus>>;
+        status: () => Promise<EmailResult<CreatorTestLogStatus>>;
+        addNote: (input: { text: string }) => Promise<EmailResult<{ added: boolean; status: CreatorTestLogStatus }>>;
+        openFolder: (input?: { dir?: string }) => Promise<EmailResult<{ opened: boolean; path: string }>>;
+        logEvent: (payload: {
+          source: string;
+          event: string;
+          taskId?: string;
+          slotIndex?: number;
+          retailer?: string;
+          email?: string;
+          stage?: string;
+          data?: Record<string, unknown>;
+        }) => void;
+      };
     };
   }
 }

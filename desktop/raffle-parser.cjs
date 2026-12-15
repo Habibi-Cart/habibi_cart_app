@@ -1,8 +1,9 @@
 const { createHash } = require('node:crypto');
 const { compile } = require('html-to-text');
 const { hosts: orderRetailerHosts, retailerName } = require('./order-retailers.cjs');
+const { decodeHtmlEntities } = require('./order-parser.cjs');
 
-const RAFFLE_PARSER_VERSION = 2;
+const RAFFLE_PARSER_VERSION = 3;
 
 const textFromHtml = compile({
   wordwrap: false,
@@ -103,7 +104,7 @@ const NON_RETAIL_DOMAINS = [
 
 function cleanBody(body, html = false) {
   const source = String(body ?? '').slice(0, 150_000);
-  return (html ? textFromHtml(source) : source)
+  return (html ? textFromHtml(source) : decodeHtmlEntities(source))
     .replace(/\r/g, '')
     .replace(/[\u00a0\u202f]/g, ' ')
     .replace(/[\u00ad\u034f\u200b-\u200d\ufeff]/g, '')
@@ -290,8 +291,8 @@ function extractClaimUrl(rawBody, isHtml) {
   const anchorRe = /<a\b[^>]*\bhref\s*=\s*["'](https:\/\/[^"'\s>]{8,1000})["'][^>]*>([\s\S]{0,400}?)<\/a>/gi;
   let match;
   while ((match = anchorRe.exec(html)) !== null) {
-    const href = match[1].replace(/&amp;/g, '&').trim();
-    const label = match[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const href = decodeHtmlEntities(match[1]).trim();
+    const label = decodeHtmlEntities(match[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
     if (!/\b(?:claim|purchase|buy\s+now|shop\s+now|order\s+now|complete\s+(?:your\s+)?(?:order|purchase)|view\s+(?:invitation|offer|entry|win)|redeem|checkout|access\s+now|go\s+to\s+product)\b/i.test(label)) {
       continue;
     }
@@ -320,7 +321,7 @@ function makeSnippet(text) {
 function parseRaffleMessage(message) {
   const rawText = cleanBody(message.body, message.html);
   const text = rawText.replace(/<?https?:\/\/[^\s>]+>?/gi, '');
-  const subject = String(message.subject ?? '').slice(0, 500).trim();
+  const subject = decodeHtmlEntities(String(message.subject ?? '')).slice(0, 500).trim();
   const normSubject = normalizeApostrophes(subject);
   const normHead = normalizeApostrophes(text.slice(0, 2500));
 

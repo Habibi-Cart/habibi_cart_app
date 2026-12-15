@@ -2,6 +2,7 @@ import {AddressJigSettings} from './AddressJigSettings';
 import {planAddressBatch} from '../../utils/propertyAddress';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Sparkles, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { createAddressJigConfiguration, createProfileConfiguration, withWizardNameControls, creationNameSummary, isAddressJigBatch, updateConfiguration, configurationErrors, configurationWarnings, profileNamePreview, paymentCards, prepareConfiguredProfiles, completeConfiguredProfiles, type PreparedProfileCreation, type ProfileCreationConfiguration, type ConfigurationPatch } from '../../utils/profileCreation';
 import { detectAddressType, type ShippingFields } from '../../utils/shippingValidation';
@@ -16,11 +17,13 @@ import { PaymentReferenceEditor } from '../cards/PaymentReferenceEditor';
 import { useDialogAccessibility } from './useDialogAccessibility';
 import { US_STATES } from '../../data/regions';
 import { formatPhoneInput, phoneAreaCode } from '../../utils/phoneNumbers';
+import { cleanDomainName } from '../../utils/batchProfileGenerator';
+import { jigCatchAllEmail } from '../../utils/jigEngine';
 import type { CardReference } from '../../types';
 import { componentAddressFormats } from '../../utils/componentAddressGeneration';
 import { fiveDigitZip, lookupCityZips, lookupZipLocation, preloadZipLocations } from '../../data/zipLookup';
 import { AddressCardAssignmentPanel } from './AddressCardAssignmentPanel';
-import { addressCardCoverage } from '../../utils/addressCardAssignments';
+import { addressCardCoverage, savedAddressCardIds } from '../../utils/addressCardAssignments';
 import { CreationNameControls } from './CreationNameControls';
 import {planCreationNames} from '../../utils/creationNameSettings';
 import { ShippingZipSuggestions } from './ShippingZipSuggestions';
@@ -91,7 +94,17 @@ export function ProfileCreationWizard() {
   return open ? <WizardForm /> : null;
 }
 function WizardForm() {
-  const { groups, filterGroupId, cards, profiles, setBulkModalOpen, stagePreview, savedAddresses, savedLists, wizardMode } = useProfileStore();
+  const { groups, filterGroupId, cards, profiles, setBulkModalOpen, stagePreview, savedAddresses, savedLists, wizardMode } = useProfileStore(useShallow(s => ({
+    groups: s.groups,
+    filterGroupId: s.filterGroupId,
+    cards: s.cards,
+    profiles: s.profiles,
+    setBulkModalOpen: s.setBulkModalOpen,
+    stagePreview: s.stagePreview,
+    savedAddresses: s.savedAddresses,
+    savedLists: s.savedLists,
+    wizardMode: s.wizardMode
+  })));
   const startGroup = groups.find(g => g.id === filterGroupId)?.id || groups[0].id;
   const [jigSeed] = useState(() => Math.floor(Math.random() * 2 ** 31));
   // Saved Library's Jig Addresses opens straight on choosing addresses.
@@ -99,6 +112,7 @@ function WizardForm() {
   const [nameScope,setNameScope]=useState<'all'|'address'>('all');
   const [nameAddressId,setNameAddressId]=useState('');
   const shippingZipOwnership = useRef<ZipAutofillState>({ kind: 'untouched' });
+  const paymentModeTouched = useRef(false);
   const [step, setStep] = useState<WizardStep>(() => wizardMode === 'addresses' ? 3 : 0);
   // Address jigs chosen as a method on the first step keep that step first; from Saved Library, addresses come first.
   const [jigFromMethod, setJigFromMethod] = useState(false);
@@ -123,8 +137,9 @@ function WizardForm() {
   const jigMode = isAddressJigBatch(config);
   const order = jigMode ? (jigFromMethod ? [0, 3, 1, 2, 4, 5, 6] : [3, 0, 1, 2, 4, 5, 6]) : [0, 1, 2, 3, 4, 5, 6];
   const stepNames = jigMode ? jigSteps : steps;
-  const jigPlan = useMemo(() => jigMode ? planSavedAddressJigs(config.addressJigs!, profiles) : undefined, [jigMode, config.addressJigs, profiles]);
-  const namePlan=useMemo(()=>jigMode&&config.names.independent?planCreationNames(config.names,config.quantity,jigPlan?.rows,()=>0.5,profiles.filter(p=>p.groupId===config.groupId).map(p=>p.shippingName)):undefined,[jigMode,config.names,config.quantity,jigPlan,profiles,config.groupId]);
+  const groupProfiles = useMemo(() => profiles.filter(p => p.groupId === config.groupId), [profiles, config.groupId]);
+  const jigPlan = useMemo(() => jigMode ? planSavedAddressJigs(config.addressJigs!, groupProfiles) : undefined, [jigMode, config.addressJigs, groupProfiles]);
+  const namePlan=useMemo(()=>jigMode&&config.names.independent?planCreationNames(config.names,config.quantity,jigPlan?.rows,()=>0.5,groupProfiles.map(p=>p.shippingName)):undefined,[jigMode,config.names,config.quantity,jigPlan,groupProfiles]);
   const previewQuantity=config.names.allowPartial&&namePlan&&!namePlan.errors.length?namePlan.rows.length:config.quantity;
   // The profile count follows the chosen addresses.
   useEffect(() => { if (jigPlan && jigPlan.total !== config.quantity) setConfig(c => ({ ...c, quantity: jigPlan.total })); }, [jigPlan?.total]);
@@ -201,7 +216,7 @@ function WizardForm() {
     setReturnToReview(false);
   };
   // Address jigs with fewer supplied emails or cards than profiles: ask what to do with the rest first.
-  const emailSupply = config.email.mode === 'random' ? null : new Set(parseQuickEmails(config.email.text).map(e => e.toLowerCase())).size;
+  const emailSupply = config.email.mode === 'random' || config.email.mode === 'catchall' ? null : new Set(parseQuickEmails(config.email.text).map(e => e.toLowerCase())).size;
   const cardSupply = config.payment.mode === 'later' || config.payment.mode === 'address' ? null : paymentCards(config, cards).length;
   const shortEmails = jigMode && emailSupply !== null && emailSupply < previewQuantity;
   const shortCards = jigMode && cardSupply !== null && cardSupply < previewQuantity;
@@ -265,6 +280,7 @@ function WizardForm() {
     setError([]);
   };
   const choosePaymentMode = (mode: Config['payment']['mode']) => {
+    paymentModeTouched.current = true;
     setConfig(c => {
       const payment = { ...c.payment, mode, newCard: mode === 'add' ? c.payment.newCard : undefined };
       return { ...c, payment, billing: mode === 'address' ? { ...c.billing, mode: 'card', shippingFallback: false } : billingForCards(c, paymentCards({ ...c, payment }, cards)) };
@@ -298,14 +314,14 @@ function WizardForm() {
   const stepTitle = step === 'address-shortage' ? 'Standard options exhausted' : step === 'advanced-warning' ? 'Advanced jigging warning' : resourceDecision ? 'Not enough emails or cards' : step === 'random-quantity' ? 'How many random profiles?' : step === 'random-confirmation' ? 'Create all-random profiles?' : step === 0 ? (jigMode ? 'Group & profile names' : 'Choose a generation method') : step === 3 && jigMode ? 'Which saved addresses, and how many jigs each?' : stepNames[typeof step === 'number' ? step : 6];
   const jigSettings = config.addressJigs;
   const namesSummary = creationNameSummary(config.names)+(jigMode?`; ${config.addressJigs!.addresses.filter(a=>Object.keys(config.names.addressOverrides?.[a.id]??{}).length).length} addresses with overrides${config.names.allowPartial?`; reviewing ${previewQuantity} of ${config.quantity} planned profiles`:''}`:'');
-  const emailsText = config.email.mode === 'random' ? 'Unique synthetic emails at example.invalid; not deliverable' : config.email.mode === 'saved' ? `${savedEmails.length} saved emails from "${savedList?.name || 'a removed list'}"` : `${(jigMode ? parseQuickEmails(config.email.text) : validateQuickEmails(config.email.text).emails).length} pasted emails`;
+  const emailsText = config.email.mode === 'random' ? 'Unique synthetic emails at example.invalid; not deliverable' : config.email.mode === 'catchall' ? `Unique catch-all emails at @${cleanDomainName(config.email.catchAllDomain || '') || 'domain'}` : config.email.mode === 'saved' ? `${savedEmails.length} saved emails from "${savedList?.name || 'a removed list'}"` : `${(jigMode ? parseQuickEmails(config.email.text) : validateQuickEmails(config.email.text).emails).length} pasted emails`;
   // Each summary is [step it edits, title, text], shown in the order the steps were taken.
   const summaries: [number, string, string][] = [
-    [0, jigMode ? 'Group & naming' : 'Group & method', `${group?.name || 'Missing group'}${config.groupId === NEW_GROUP ? ' (new)' : ''} · ${jigMode ? 'Jig saved addresses' : config.method === 'random' ? 'Random Generate' : 'Smart Jig / Customized'} · ${config.quantity} profile${config.quantity === 1 ? '' : 's'} · Names: ${config.naming.mode === 'email' ? 'same as email' : config.naming.mode === 'fullName' ? 'same as full name' : `${namePreview.slice(0, 2).join(', ')}…`}`],
+    [0, jigMode ? 'Group & naming' : 'Group & method', `${group?.name || 'Missing group'}${config.groupId === NEW_GROUP ? ' (new)' : ''} · ${jigMode ? 'Jig by Saved Addresses' : config.method === 'random' ? 'Random' : 'Jig from Emails'} · ${config.quantity} profile${config.quantity === 1 ? '' : 's'} · Names: ${config.naming.mode === 'email' ? 'same as email' : config.naming.mode === 'fullName' ? 'same as full name' : `${namePreview.slice(0, 2).join(', ')}…`}`],
     [1, 'Emails', `${emailsText}${shortEmails ? ` for ${config.quantity} profiles` : ''}`],
     [2, 'Names', namesSummary],
     [3, jigMode ? 'Addresses' : 'Shipping', jigSettings ? `${jigSettings.addresses.length} saved address${jigSettings.addresses.length === 1 ? '' : 'es'} × ${jigSettings.perAddress} jigs = ${jigPlan?.total ?? 0} profiles${jigPlan && jigPlan.total < jigPlan.requested ? ` (${jigPlan.requested - jigPlan.total} short)` : ''}${jigSettings.allowAdvanced ? ' · advanced allowed' : ''} · ${jigSettings.phone === 'jig' ? 'phones jigged in each area code' : 'saved phones'}` : config.shipping.mode === 'random' ? 'Synthetic addresses with phones in each state’s area code; unverified' : `${config.shipping.address1} ${config.shipping.address2}, ${config.shipping.city}, ${config.shipping.state} ${config.shipping.zip} · ${config.shipping.phoneMode === 'jig' ? `phones jigged in area code ${phoneAreaCode(config.shipping.phone)}` : config.shipping.phone}`],
-    [4, 'Payment', config.payment.mode === 'address' ? `Address-Specific Assignment: ${config.addressJigs?.addresses.map(a => { const count = jigPlan?.addresses.find(row => row.address.id === a.id)?.planned ?? config.addressJigs!.perAddress; const coverage = addressCardCoverage(a.cardAssignment, a.id, count, cards, profiles); return `${a.label}: ${coverage.selected} cards selected, ${coverage.assigned} of ${count} profiles receive a card${coverage.waiting ? `, ${coverage.waiting} waiting` : ''} (${a.cardAssignment?.allowReuse ? 'reuse enabled' : 'one use per card'})`; }).join('; ')}` : config.payment.mode === 'later' ? 'Assign Later' : config.payment.mode === 'add' ? (config.payment.newCard ? `${config.payment.newCard.nickname} · not saved to Card Vault` : 'Enter a new card') : `${config.payment.cardIds.map(id => { const c = cards.find(c => c.id === id); return c ? `${c.nickname} · ${c.brand} · ${c.last4}` : 'Removed card'; }).join(', ') || 'Select saved cards'}${rotation ? ` · ${rotation}` : ''}`],
+    [4, 'Payment', config.payment.mode === 'address' ? `Address-Specific Assignment: ${config.addressJigs?.addresses.map(a => { const count = jigPlan?.addresses.find(row => row.address.id === a.id)?.planned ?? config.addressJigs!.perAddress; const coverage = addressCardCoverage(a.cardAssignment, a.id, count, cards, groupProfiles); const eligible = Math.max(0, coverage.selected - coverage.alreadyUsed); return `${a.label}: ${coverage.selected} selected, ${eligible} eligible, ${coverage.assigned}/${count} assigned${coverage.waiting ? ` (${coverage.waiting} waiting)` : ''}`; }).join('; ')}` : config.payment.mode === 'later' ? 'Assign Later' : config.payment.mode === 'add' ? (config.payment.newCard ? `${config.payment.newCard.nickname} · not saved to Card Vault` : 'Enter a new card') : `${config.payment.cardIds.map(id => { const c = cards.find(c => c.id === id); return c ? `${c.nickname} · ${c.brand} · ${c.last4}` : 'Removed card'; }).join(', ') || 'Select saved cards'}${rotation ? ` · ${rotation}` : ''}`],
     [5, 'Billing', config.billing.mode === 'shipping' ? (selectedCards.length ? "Each profile's own address under the cardholder's name (not recommended unless it is the card's billing)" : 'Use shipping address') : config.billing.mode === 'card' ? `Billing saved with each card${config.billing.shippingFallback && selectedCards.some(c => !c.billing) ? '; cards without it use the shipping address (not recommended)' : ''}` : `${config.billing.firstName} ${config.billing.lastName} · ${config.billing.address1} ${config.billing.address2}, ${config.billing.city}, ${config.billing.state} ${config.billing.zip}`]
   ];
   return <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby="creation-title" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
@@ -343,7 +359,7 @@ function WizardForm() {
         {step === 0 && <>
           <label className="block space-y-1 text-xs font-medium">Destination group<select aria-label="Destination group" className={input} value={config.groupId} onChange={e => section('groupId', e.target.value)}>{groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}<option value={NEW_GROUP}>+ New group…</option></select></label>
           {config.groupId === NEW_GROUP && <label className="block space-y-1 text-xs font-medium">New group name<input aria-label="New group name" autoFocus className={input} placeholder="e.g. Target Drop 3" value={newGroupName} onChange={e => { setNewGroupName(e.target.value); setError([]); }} /><span className="block text-[11px] font-normal text-slate-500 dark:text-slate-400">The group is created when you generate the profiles.</span></label>}
-          {(!jigMode || jigFromMethod) && <div className="grid gap-3 sm:grid-cols-3"><Choice title="Random Generate" active={!jigMode && config.method === 'random'} onClick={() => chooseMethod('random')}>Choose a quantity, then confirm to create and add all-random profiles.</Choice><Choice title="Smart Jig / Customized Generation" active={!jigMode && config.method === 'custom'} onClick={() => chooseMethod('custom')}>Choose random or customized values for each section.</Choice><Choice title="Jig Saved Addresses" active={jigMode} onClick={switchToAddressJigs}>Pick addresses from Saved Library and how many jigs each, e.g. 30 × 5 = 150 profiles.</Choice></div>}
+          {(!jigMode || jigFromMethod) && <div className="grid gap-3 sm:grid-cols-3"><Choice title="Random" active={!jigMode && config.method === 'random'} onClick={() => chooseMethod('random')}>Choose a quantity, then confirm to create all-random profiles.</Choice><Choice title="Jig from Emails" active={!jigMode && config.method === 'custom'} onClick={() => chooseMethod('custom')}>Build profiles from your email list or catch-all and customize names, shipping, and cards.</Choice><Choice title="Jig by Saved Addresses" active={jigMode} onClick={switchToAddressJigs}>Pick addresses from Saved Library and how many profiles per address, e.g. 10 × 5 = 50 profiles.</Choice></div>}
           <fieldset className="space-y-2">
             <legend className="text-xs font-medium">Profile names</legend>
             <div role="radiogroup" aria-label="Profile names" className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-slate-100/70 p-1 text-xs dark:border-slate-700 dark:bg-slate-800/70">
@@ -364,23 +380,70 @@ function WizardForm() {
           <p className="text-sm font-medium">Proceed will create and immediately add all {config.quantity} {config.quantity === 1 ? 'profile' : 'profiles'}. Go back to change the quantity.</p>
         </div>}
         {step === 1 && <>
-          <div className="grid gap-3 sm:grid-cols-3"><Choice title="Random Emails" active={config.email.mode === 'random'} onClick={() => section('email', { ...config.email, mode: 'random' })}>Unique synthetic values, with no claim of mailbox ownership or delivery.</Choice><Choice title="Paste Emails" active={config.email.mode === 'paste'} onClick={() => section('email', { ...config.email, mode: 'paste' })}>{jigMode ? 'One email per line. With fewer than profiles, you choose what happens to the rest.' : 'One email per line, up to 50. The list determines the profile count.'}</Choice><Choice title="Saved Emails" active={config.email.mode === 'saved'} onClick={() => pickSavedEmails(config.email.listId ?? savedEmailLists[0]?.id, config.quantity || 1)}>Use a list from Saved Library. Emails already in this group are skipped.</Choice></div>
-          {config.email.mode === 'saved' ? (savedList ? <>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <Choice title="Random Emails" active={config.email.mode === 'random'} onClick={() => section('email', { ...config.email, mode: 'random' })}>Unique synthetic values, with no claim of mailbox ownership or delivery.</Choice>
+            <Choice title="Catch-All Domain" active={config.email.mode === 'catchall'} onClick={() => section('email', { ...config.email, mode: 'catchall' })}>Unique natural handles generated on your own catch-all domain.</Choice>
+            <Choice title="Paste Emails" active={config.email.mode === 'paste'} onClick={() => section('email', { ...config.email, mode: 'paste' })}>{jigMode ? 'One email per line. With fewer than profiles, you choose what happens to the rest.' : 'One email per line, up to 50. The list determines the profile count.'}</Choice>
+            <Choice title="Saved Emails" active={config.email.mode === 'saved'} onClick={() => pickSavedEmails(config.email.listId ?? savedEmailLists[0]?.id, config.quantity || 1)}>Use a list from Saved Library. Emails already in this group are skipped.</Choice>
+          </div>
+          {config.email.mode === 'catchall' ? (
+            <div className="space-y-3">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="block space-y-1 text-xs">Catch-all domain
+                  <input
+                    aria-label="Catch-all domain"
+                    className={input}
+                    placeholder="yourdomain.com"
+                    value={config.email.catchAllDomain ?? ''}
+                    onChange={e => section('email', { ...config.email, mode: 'catchall', catchAllDomain: e.target.value })}
+                  />
+                </label>
+                {!jigMode && <label className="block space-y-1 text-xs">Quantity<input aria-label="Email quantity" className={input} type="number" min="1" max="50" value={Number.isNaN(config.quantity) ? '' : config.quantity} onChange={e => section('quantity', Number(e.target.value))} /></label>}
+              </div>
+              {(() => {
+                const domain = cleanDomainName(config.email.catchAllDomain || '');
+                const preview = domain && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain)
+                  ? [
+                      jigCatchAllEmail(domain, config.names.firstName || 'Daniel', config.names.lastName || 'Martinez', 0),
+                      jigCatchAllEmail(domain, config.names.firstName || 'Emily', config.names.lastName || 'Chen', 1),
+                      jigCatchAllEmail(domain, config.names.firstName || 'David', config.names.lastName || 'Park', 2)
+                    ]
+                  : [];
+                return preview.length > 0 ? (
+                  <p className="rounded-lg bg-slate-50 p-2 font-mono text-[11px] leading-relaxed text-slate-700 dark:bg-slate-800/70 dark:text-slate-300">
+                    Examples: {preview.join(', ')}
+                  </p>
+                ) : (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Enter your catch-all domain (without @). Each profile receives a unique, varied handle matched to its name.</p>
+                );
+              })()}
+            </div>
+          ) : config.email.mode === 'saved' ? (savedList ? <>
             <div className="grid gap-4 sm:grid-cols-2">
               <label className="block space-y-1 text-xs">Saved email list<select aria-label="Saved email list" className={input} value={savedList.id} onChange={e => pickSavedEmails(e.target.value, config.quantity)}>{savedEmailLists.map(list => <option key={list.id} value={list.id}>{list.name} ({list.items.length})</option>)}</select></label>
               {!jigMode && <label className="block space-y-1 text-xs">Quantity<input aria-label="Email quantity" className={input} type="number" min="1" max="50" value={Number.isNaN(config.quantity) ? '' : config.quantity} onChange={e => pickSavedEmails(savedList.id, Number(e.target.value))} /></label>}
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400">{unusedSaved.length} of {savedList.items.length} emails in this list are not used in {group?.name || 'this group'} yet.{jigMode ? ` ${savedEmails.length} will be used for ${config.quantity} profiles${savedEmails.length < config.quantity ? '; you choose what happens to the rest before generating' : ''}.` : ''}{savedEmails.length ? ' These will be used:' : ''}</p>
             {savedEmails.length > 0 && <p className="rounded-lg bg-slate-50 p-2 font-mono text-[11px] leading-relaxed text-slate-700 dark:bg-slate-800/70 dark:text-slate-300">{savedEmails.slice(0, 5).join(', ')}{savedEmails.length > 5 ? `, … and ${savedEmails.length - 5} more` : ''}</p>}
-          </> : <p className="rounded-xl border border-dashed border-slate-300 p-4 text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400">No saved emails yet. Add a list in Saved Library → Saved Emails, then choose it here.</p>) : config.email.mode === 'paste' ? <><label className="block space-y-1 text-xs">Emails<textarea aria-label="Emails" rows={7} className={input} value={config.email.text} onChange={e => section('email', { mode: 'paste', text: e.target.value })} /></label><p className="text-xs">{jigMode ? (() => { const n = parseQuickEmails(config.email.text).length, q = config.quantity; return `${n} email${n === 1 ? '' : 's'} for ${q} profiles${n < q ? '. You choose what happens to the rest before generating.' : n > q ? `. Only the first ${q} are used.` : '.'}`; })() : `${config.quantity} profiles requested. Names and payment eligibility will be checked again if this list changes.`}</p>{(jigMode ? emailListErrors(parseQuickEmails(config.email.text)) : validateQuickEmails(config.email.text).errors).map(message => <p key={message} className="text-xs text-red-600 dark:text-red-400">{message}</p>)}</> : jigMode ? <p className="text-xs text-slate-500 dark:text-slate-400">{config.quantity} profiles from your addresses, each with its own synthetic email.</p> : <label className="block space-y-1 text-xs">Quantity<input aria-label="Email quantity" className={input} type="number" min="1" max="50" value={Number.isNaN(config.quantity) ? '' : config.quantity} onChange={e => section('quantity', Number(e.target.value))} /></label>}
+          </> : <p className="rounded-xl border border-dashed border-slate-300 p-4 text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400">No saved emails yet. Add a list in Saved Library → Saved Emails, then choose it here.</p>) : config.email.mode === 'paste' ? <><label className="block space-y-1 text-xs">Emails<textarea aria-label="Emails" rows={7} className={input} value={config.email.text} onChange={e => section('email', { ...config.email, mode: 'paste', text: e.target.value })} /></label><p className="text-xs">{jigMode ? (() => { const n = parseQuickEmails(config.email.text).length, q = config.quantity; return `${n} email${n === 1 ? '' : 's'} for ${q} profiles${n < q ? '. You choose what happens to the rest before generating.' : n > q ? `. Only the first ${q} are used.` : '.'}`; })() : `${config.quantity} profiles requested. Names and payment eligibility will be checked again if this list changes.`}</p>{(jigMode ? emailListErrors(parseQuickEmails(config.email.text)) : validateQuickEmails(config.email.text).errors).map(message => <p key={message} className="text-xs text-red-600 dark:text-red-400">{message}</p>)}</> : jigMode ? <p className="text-xs text-slate-500 dark:text-slate-400">{config.quantity} profiles from your addresses, each with its own synthetic email.</p> : <label className="block space-y-1 text-xs">Quantity<input aria-label="Email quantity" className={input} type="number" min="1" max="50" value={Number.isNaN(config.quantity) ? '' : config.quantity} onChange={e => section('quantity', Number(e.target.value))} /></label>}
         </>}
         {step === 2 && <CreationNameControls names={config.names} onChange={names=>section('names',names)} addresses={jigSettings?.addresses} lists={savedLists} quantity={config.quantity} plan={namePlan} scope={nameScope} onScope={setNameScope} addressId={nameAddressId} onAddress={setNameAddressId}/> }
-        {step === 3 && jigSettings && jigPlan && <AddressJigPicker savedAddresses={savedAddresses} settings={jigSettings} plan={jigPlan} onChange={next => section('addressJigs', next)} />}
+        {step === 3 && jigSettings && jigPlan && <AddressJigPicker savedAddresses={savedAddresses} settings={jigSettings} plan={jigPlan} onChange={next => {
+          setConfig(c => {
+            const updated = updateConfiguration(c, { section: 'addressJigs', value: next });
+            const hasAssignedCards = next.addresses.some(a => savedAddressCardIds(a.cardAssignment).length > 0);
+            if (!paymentModeTouched.current && hasAssignedCards && updated.payment.mode === 'later') {
+              return { ...updated, payment: { ...updated.payment, mode: 'address' }, billing: { ...updated.billing, mode: 'card', shippingFallback: false } };
+            }
+            return updated;
+          });
+          setError([]);
+        }} />}
         {step === 3 && !jigMode && <>
           <div className="grid gap-3 sm:grid-cols-2"><Choice title="Random Shipping" active={config.shipping.mode === 'random'} onClick={() => section('shipping', { ...config.shipping, mode: 'random' })}>Synthetic test addresses and fictional phone numbers. Delivery is unverified.</Choice><Choice title="Custom Shipping" active={config.shipping.mode === 'custom'} onClick={() => section('shipping', { ...config.shipping, mode: 'custom' })}>Keep the street and any existing unit; generate secondary-address variants.</Choice></div>
           {config.shipping.mode === 'custom' && <>
-            {!!savedAddresses.length && <label className="block text-xs">Load saved address<select aria-label="Load saved address" className={input} defaultValue="" onChange={e => { const a = savedAddresses.find(a => a.id === e.target.value); if (a) { shippingZipOwnership.current = { kind: 'manual' }; section('shipping', { ...config.shipping, address1: a.address1, address2: a.address2 || '', city: a.city, state: a.state, zip: a.zip, country: a.country, phone: a.phone }); } }}><option value="">Choose from Saved Library</option>{savedAddresses.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}</select></label>}
-            <AddressJigSettings value={config.shipping.addressJigOptions??{}} onChange={addressJigOptions=>section('shipping',{...config.shipping,addressJigOptions})}/>
+            {!!savedAddresses.length && <label className="block text-xs">Load saved address<select aria-label="Load saved address" className={input} defaultValue="" onChange={e => { const a = savedAddresses.find(a => a.id === e.target.value); if (a) { shippingZipOwnership.current = { kind: 'manual' }; section('shipping', { ...config.shipping, address1: a.address1, address2: a.address2 || '', city: a.city, state: a.state, zip: a.zip, country: a.country, phone: a.phone, addressType: a.addressJigOptions?.addressType ?? 'auto', addressJigOptions: a.addressJigOptions }); } }}><option value="">Choose from Saved Library</option>{savedAddresses.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}</select></label>}
+            <AddressJigSettings value={config.shipping.addressJigOptions??{}} onChange={addressJigOptions=>section('shipping',{...config.shipping,addressJigOptions,addressType:addressJigOptions.addressType??'auto'})}/>
             <ShippingConfigurationFields zipOwnership={shippingZipOwnership} value={config.shipping} onChange={s => section('shipping', { ...config.shipping, ...s })} />
             {phoneAreaCode(config.shipping.phone) && <div role="radiogroup" aria-label="Phone number on each profile" className="space-y-1.5 rounded-xl border border-slate-200 p-3 text-xs dark:border-slate-700">
               <span className="font-medium">Phone number on each profile</span>
@@ -388,17 +451,21 @@ function WizardForm() {
               <label className="flex items-center gap-2"><input type="radio" name="phone-mode" checked={config.shipping.phoneMode === 'jig'} onChange={() => section('shipping', { ...config.shipping, phoneMode: 'jig' })} />Keep area code ({phoneAreaCode(config.shipping.phone)}) and jig the other 7 digits for each profile</label>
               {config.shipping.phoneMode === 'jig' && <p className="pl-5 text-[11px] text-slate-500 dark:text-slate-400">Billing keeps your real number. Jigged numbers are random and not verified.</p>}
             </div>}
-            <label className="block space-y-1 text-xs">Shipping address type<select aria-label="Shipping address type" className={input} value={config.shipping.addressType} onChange={e => section('shipping', { ...config.shipping, addressType: e.target.value as ShippingFields['addressType'] })}><option value="auto">Suggested: {detectAddressType(config.shipping.address1, config.shipping.address2) === 'house' ? 'House' : 'Apartment / Unit'}</option><option value="house">House</option><option value="apartment">Apartment / Unit</option></select></label>
+            <label className="block space-y-1 text-xs">Shipping address type<select aria-label="Shipping address type" className={input} value={config.shipping.addressType} onChange={e => { const nextType = e.target.value as ShippingFields['addressType']; section('shipping', { ...config.shipping, addressType: nextType, addressJigOptions: { ...config.shipping.addressJigOptions, addressType: nextType === 'auto' ? undefined : nextType } }); }}><option value="auto">Suggested: {detectAddressType(config.shipping.address1, config.shipping.address2) === 'house' ? 'House' : 'Apartment / Unit'}</option><option value="house">House</option><option value="apartment">Apartment / Unit</option></select></label>
             {addressCapacity}
             <p className="rounded-xl bg-amber-50 p-3 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">{customAddressPlan?.distinctAvailable??0} supported representations available. Existing apartment identity and number are preserved. Optional house secondary details are hypothetical, not confirmed delivery information. Unused formats are used first, then reused to fill the requested profiles. Delivery is unverified. {shippingFormats.diagnostics.join(' ')}</p>
           </>}
         </>}
         {step === 4 && <>
-          <div className={`grid grid-cols-2 gap-2 ${jigMode ? 'sm:grid-cols-4' : 'sm:grid-cols-3'}`}><Choice compact title="Use Saved Cards" active={config.payment.mode === 'saved'} onClick={() => choosePaymentMode('saved')} /><Choice compact title="Enter a New Card" active={config.payment.mode === 'add'} onClick={() => choosePaymentMode('add')} /><Choice compact title="Assign Later" active={config.payment.mode === 'later'} onClick={() => choosePaymentMode('later')} />
-          {jigMode && <Choice compact title="Address-Specific Assignment" active={config.payment.mode === 'address'} onClick={() => choosePaymentMode('address')} />}</div>
+          <div className={`grid grid-cols-2 gap-2 ${jigMode ? 'sm:grid-cols-4' : 'sm:grid-cols-3'}`}>
+            {jigMode && <Choice compact title="Address-Specific Assignment" active={config.payment.mode === 'address'} onClick={() => choosePaymentMode('address')} />}
+            <Choice compact title="Use Saved Cards" active={config.payment.mode === 'saved'} onClick={() => choosePaymentMode('saved')} />
+            <Choice compact title="Enter a New Card" active={config.payment.mode === 'add'} onClick={() => choosePaymentMode('add')} />
+            <Choice compact title="Assign Later" active={config.payment.mode === 'later'} onClick={() => choosePaymentMode('later')} />
+          </div>
           {config.payment.mode === 'address' && <div className="space-y-3">
             <p className="text-xs text-slate-500 dark:text-slate-400">Choose an address, then check its cards. Counts apply to this batch; each card keeps its saved billing.</p>
-            <AddressCardAssignmentPanel addresses={config.addressJigs?.addresses ?? []} cards={cards} profiles={profiles} profileCount={id => jigPlan?.addresses.find(row => row.address.id === id)?.planned ?? config.addressJigs!.perAddress} onChange={(id, cardAssignment) => section('addressJigs', { ...config.addressJigs!, addresses: config.addressJigs!.addresses.map(old => old.id === id ? { ...old, cardAssignment } : old) })} />
+            <AddressCardAssignmentPanel addresses={config.addressJigs?.addresses ?? []} cards={cards} profiles={groupProfiles} allProfiles={profiles} profileCount={id => jigPlan?.addresses.find(row => row.address.id === id)?.planned ?? config.addressJigs!.perAddress} onChange={(id, cardAssignment) => section('addressJigs', { ...config.addressJigs!, addresses: config.addressJigs!.addresses.map(old => old.id === id ? { ...old, cardAssignment } : old) })} />
             <button type="button" className={button} onClick={() => { const live = useProfileStore.getState(); live.withPersistenceTransaction(() => { for (const a of config.addressJigs?.addresses ?? []) { const original = live.savedAddresses.find(old => old.id === a.id); if (original) live.updateSavedAddress(a.id, { ...original, cardAssignment: a.cardAssignment }); } }); live.showToast('Saved address-card defaults. Existing profiles were not changed.'); }}>Save these address-card defaults</button>
           </div>}
           {config.payment.mode === 'add' && (config.payment.newCard
@@ -416,8 +483,8 @@ function WizardForm() {
           </div> : <p className="text-xs text-slate-500 dark:text-slate-400">No cards saved yet. Choose Enter a New Card, or add cards in Card Vault.</p>)}
         </>}
         {step === 5 && config.payment.mode === 'address' && <div className="space-y-2 text-xs">
-          <p>Address-specific assignments use each card?s authoritative billing. Shipping names, phones and addresses remain separate. Missing billing stays visible as Incomplete and requires review.</p>
-          {selectedCards.map(card => <p key={card.id}>{card.nickname}: {card.billing ? 'Saved billing will load in Preview.' : 'No saved billing ? Complete save is blocked until billing is reviewed.'}</p>)}
+          <p>Address-specific assignments use each card’s authoritative billing. Shipping names, phones and addresses remain separate. Missing billing stays visible as Incomplete and requires review.</p>
+          {selectedCards.map(card => <p key={card.id}><strong>{card.nickname}</strong>: {card.billing ? 'Saved billing will load in Preview.' : 'No saved billing — Complete save is blocked until billing is reviewed.'}</p>)}
         </div>}
         {step === 5 && config.payment.mode !== 'address' && <>
           <p className="rounded-xl bg-amber-50 p-3 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">Billing must match the card. Incorrect billing details can cause verification failures or payment declines.</p>

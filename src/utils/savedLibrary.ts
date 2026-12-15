@@ -1,6 +1,6 @@
 import Papa from 'papaparse';
 import type { Profile, SavedAddress, SavedList } from '../types';
-import { parseCsvFile } from './csvHandler';
+import { escapeCsvCell, parseCsvFile } from './csvHandler';
 import { formatPhoneInput, normalizePhone } from './phoneNumbers';
 import { emailListErrors, parseAccounts, type EmailAccount } from './quickGeneration';
 import { normalizeCountry, normalizeState } from './regionNames';
@@ -22,7 +22,21 @@ export const addressCsvTemplate = () => `${Object.keys(ADDRESS_CSV_COLUMNS).join
 
 /** All saved addresses in the template's layout, so the file can be edited and imported again. */
 export function savedAddressesCsv(addresses: readonly SavedAddress[]): string {
-  return Papa.unparse({ fields: Object.keys(ADDRESS_CSV_COLUMNS), data: addresses.map(a => [a.label, a.firstName, a.lastName, a.address1, a.address2 || '', a.city, a.state, a.zip, a.country, a.phone]) });
+  return Papa.unparse({
+    fields: Object.keys(ADDRESS_CSV_COLUMNS),
+    data: addresses.map(a => [
+      escapeCsvCell(a.label),
+      escapeCsvCell(a.firstName),
+      escapeCsvCell(a.lastName),
+      escapeCsvCell(a.address1),
+      escapeCsvCell(a.address2 || ''),
+      escapeCsvCell(a.city),
+      escapeCsvCell(a.state),
+      escapeCsvCell(a.zip),
+      escapeCsvCell(a.country),
+      escapeCsvCell(a.phone, { allowInternationalPhone: true })
+    ])
+  });
 }
 
 /**

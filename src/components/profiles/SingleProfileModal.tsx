@@ -48,11 +48,14 @@ import { cancelAddressCorrection, confirmedCorrectionBilling, confirmManualAddre
 import { captureCardReview, linkedCardIssues } from '../../utils/cardConsistency';
 import { validateProfile } from '../../utils/validator';
 import {
+  gmailDotCapacity,
   jigFirstName,
   jigLastName,
   jigName,
   jigEmail,
-  jigPhone} from '../../utils/jigEngine';
+  jigPhone
+} from '../../utils/jigEngine';
+import { areaCodeForState, formatPhoneInput, jigPhoneKeepingArea, northAmericanPhoneDigits, randomPhoneInArea } from '../../utils/phoneNumbers';
 import { fiveDigitZip, lookupZipLocation, preloadZipLocations } from '../../data/zipLookup';
 import { useGenerationPreference } from '../bulk/useGenerationPreference';
 import { followsGroupNumbering, groupProfileName, jigProfileAddress } from '../../utils/profileCreation';
@@ -77,7 +80,7 @@ const SingleProfileForm: React.FC<SingleProfileProps> = ({panelProfileId,onDismi
   const [draftStatus,setDraftStatus]=useState<'complete'|'incomplete'>('complete');
   const [cardStatusRequested, setCardStatusRequested] = useState(false);
   const panelContext=useContextMenu();
-  const [nameJigStyle] = useGenerationPreference('nameJigStyle');
+  const [nameJigStyle, setNameJigStyle] = useGenerationPreference('nameJigStyle');
   const {
     singleModalOpen,
     setSingleModalOpen,
@@ -144,7 +147,16 @@ const SingleProfileForm: React.FC<SingleProfileProps> = ({panelProfileId,onDismi
 
   const [selectedCardId, setSelectedCardId] = useState<string>('');
   const [cardFilter, setCardFilter] = useState<CardPickerFilter>({ query: '', usage: 'all' });
-  const usedCards = useMemo(() => new Set(profiles.filter(p => p.groupId === groupId && p.id !== editingProfileId && p.cardId).map(p => p.cardId!)), [profiles, groupId, editingProfileId]);
+  const cardUsageCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of profiles) {
+      if (p.groupId === groupId && p.id !== editingProfileId && p.cardId) {
+        counts.set(p.cardId, (counts.get(p.cardId) || 0) + 1);
+      }
+    }
+    return counts;
+  }, [profiles, groupId, editingProfileId]);
+  const usedCards = useMemo(() => new Set(cardUsageCounts.keys()), [cardUsageCounts]);
   const shownCards = filterPickerCards(cards, cardFilter, usedCards);
   const [cardReview, setCardReview] = useState<Profile['cardReview']>();
   const [cardNickname, setCardNickname] = useState('');
@@ -523,12 +535,11 @@ const SingleProfileForm: React.FC<SingleProfileProps> = ({panelProfileId,onDismi
     validationProfile.billingFirstName ||= saveIdentity.firstName;
     validationProfile.billingLastName ||= saveIdentity.lastName;
   }
-  const checked = validateProfile(validationProfile, profiles, cards);
+  const rawChecked = validateProfile(validationProfile, profiles, cards);
   const cardConflicts = billingContactConflicts(currentProfileData, cards.find(card => card.id === selectedCardId), editingProfile || undefined);
-  if (cardConflicts.length) {
-    checked.status = 'error';
-    checked.issues.push(...cardConflicts.map(message => ({ field: 'billing', message, severity: 'error' as const })));
-  }
+  const checked = cardConflicts.length
+    ? { ...rawChecked, status: 'error' as const, issues: [...rawChecked.issues, ...cardConflicts.map(message => ({ field: 'billing', message, severity: 'error' as const }))] }
+    : rawChecked;
   // Values repeated inside the destination group are listed here; they never block saving.
   const peerWarnings = useMemo(() => createProfilePeerWarnings(profiles, groupId, editingProfileId || 'draft'), [profiles, groupId, editingProfileId]);
   const repeats = editingProfileId ? peerWarnings(currentProfileData) : [];
@@ -860,7 +871,9 @@ const SingleProfileForm: React.FC<SingleProfileProps> = ({panelProfileId,onDismi
                       title="Jig email (Gmail dot trick or plus alias)"
                       onClick={() => {
                         // A Gmail alias is the same mailbox, so it stays a verified, primary email.
-                        const jigged = jigEmail(email, Math.floor(Math.random() * 500));
+                        const dotCap = gmailDotCapacity(email);
+                        const idx = dotCap > 0 ? Math.floor(Math.random() * dotCap) : Math.floor(Math.random() * 50);
+                        const jigged = jigEmail(email, idx);
                         if (jigged === email) { showToast('Email jigging works on Gmail addresses (dots and +tags). Edit other emails directly.'); return; }
                         recordFieldChange('email', email);
                         setEmail(jigged);
@@ -1079,6 +1092,17 @@ const SingleProfileForm: React.FC<SingleProfileProps> = ({panelProfileId,onDismi
                           <option value="masculine" className="bg-white dark:bg-slate-900 text-zinc-700 dark:text-slate-300">Masc</option>
                           <option value="feminine" className="bg-white dark:bg-slate-900 text-zinc-700 dark:text-slate-300">Fem</option>
                           <option value="neutral" className="bg-white dark:bg-slate-900 text-zinc-700 dark:text-slate-300">Neutral</option>
+                        </select>
+                        <select
+                          aria-label="Name jig style"
+                          value={nameJigStyle}
+                          onChange={e => setNameJigStyle(e.target.value as 'smart' | 'family' | 'initial')}
+                          className="rounded border border-zinc-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[11px] text-zinc-700 dark:text-slate-300 focus:outline-none"
+                          title="Name jig style for first-name and full-name Jig buttons"
+                        >
+                          <option value="smart">Nicknames + Initial</option>
+                          <option value="family">Nicknames Only</option>
+                          <option value="initial">Same Initial Only</option>
                         </select>
                         {fieldHistory['shippingFirstName']?.length ? (
                           <button
@@ -1341,10 +1365,24 @@ const SingleProfileForm: React.FC<SingleProfileProps> = ({panelProfileId,onDismi
                       {/* Jig Phone */}
                       <button
                         type="button"
-                        title="Jig phone number"
+                        title="Jig shipping phone (keeps area code, randomizes last 7 digits)"
                         onClick={() => {
                           recordFieldChange('shippingPhone', shippingPhone);
-                          setShippingPhone(jigPhone(shippingPhone || '(212) 555-0143', Math.floor(Math.random() * 50) + 1));
+                          const used = new Set(profiles.filter(x => x.id !== editingProfileId).map(x => northAmericanPhoneDigits(x.shippingPhone)).filter((d): d is string => d !== undefined));
+                          try {
+                            if (northAmericanPhoneDigits(shippingPhone)) {
+                              setShippingPhone(jigPhoneKeepingArea(shippingPhone, shippingCountry || 'US', Math.random, used));
+                              setUnverifiedFields(previous => [...new Set([...previous, 'phone' as const])]);
+                            } else if (!shippingPhone.trim()) {
+                              const area = areaCodeForState(shippingState || 'NY');
+                              setShippingPhone(formatPhoneInput(randomPhoneInArea(area, Math.random, used), shippingCountry || 'US'));
+                              setUnverifiedFields(previous => [...new Set([...previous, 'phone' as const])]);
+                            } else {
+                              setShippingPhone(jigPhone(shippingPhone, Math.floor(Math.random() * 4)));
+                            }
+                          } catch {
+                            setShippingPhone(jigPhone(shippingPhone || '(212) 555-0143', Math.floor(Math.random() * 4)));
+                          }
                         }}
                         className="rounded border border-zinc-200 dark:border-slate-800 bg-purple-50 dark:bg-purple-950/40 p-2 text-purple-600 dark:text-purple-400 hover:bg-purple-100 dark:hover:bg-purple-950/40 transition-colors"
                       >
@@ -1661,7 +1699,7 @@ const SingleProfileForm: React.FC<SingleProfileProps> = ({panelProfileId,onDismi
                     {selectedCardId && !shownCards.some(c => c.id === selectedCardId) && cards.some(c => c.id === selectedCardId) && <option value={selectedCardId}>{cards.find(c => c.id === selectedCardId)!.nickname} · Selected (outside filters)</option>}
                     {shownCards.map(c => (
                       <option key={c.id} value={c.id}>
-                        {c.brand} •••• {c.last4} — {c.nickname} ({c.cardholderName}) Exp: {c.expirationMonth}/{c.expirationYear}{(() => { const used = profiles.filter(p => p.cardId === c.id && p.groupId === groupId && p.id !== editingProfileId).length; return used ? ` · used ${used}× in group` : ''; })()}
+                        {c.brand} •••• {c.last4} — {c.nickname} ({c.cardholderName}) Exp: {c.expirationMonth}/{c.expirationYear}{(() => { const used = cardUsageCounts.get(c.id) || 0; return used ? ` · used ${used}× in group` : ''; })()}
                       </option>
                     ))}
                   </select>
@@ -1719,9 +1757,9 @@ const SingleProfileForm: React.FC<SingleProfileProps> = ({panelProfileId,onDismi
                       <input id="profile-card-number" type={showCardNumber ? 'text' : 'password'} inputMode="numeric" autoComplete="off" maxLength={25}
                         value={cardNumber} disabled={savingCard || revealingCard}
                         onChange={e => { setCardNumber(e.target.value.replace(/[^0-9 -]/g, '')); setSelectedCardId(''); setCardNickname(''); }}
-                        placeholder={cardNumberLast4 ? `Saved ending in ${cardNumberLast4} ? leave blank to keep` : 'Full number or last 4 digits'}
+                        placeholder={cardNumberLast4 ? `Saved ending in ${cardNumberLast4} · leave blank to keep` : 'Full number or last 4 digits'}
                         className="min-w-0 flex-1 rounded-xl border border-zinc-200 dark:border-slate-800 bg-zinc-50 dark:bg-slate-800 px-3 py-2 text-sm text-zinc-900 dark:text-slate-100 focus:border-purple-500 focus:outline-none" />
-                      <button type="button" disabled={savingCard || revealingCard} onClick={toggleCardNumber} className="text-[13px] text-purple-700 dark:text-purple-400">{revealingCard ? 'Loading?' : showCardNumber ? 'Hide' : 'Show'}</button>
+                      <button type="button" disabled={savingCard || revealingCard} onClick={toggleCardNumber} className="text-[13px] text-purple-700 dark:text-purple-400">{revealingCard ? 'Loading…' : showCardNumber ? 'Hide' : 'Show'}</button>
                     </div>
                     <p className="text-xs text-zinc-500 dark:text-slate-400">Full numbers are saved encrypted.</p>
 

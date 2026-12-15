@@ -44,9 +44,10 @@ function shippingReference(order: OrderRecord) {
 function recordedDay(value: string | undefined, source: DeliveryDateSource): RecordedDelivery | undefined {
   const day = deliveryDay(value, undefined);
   if (!day) return;
-  if (!value?.includes('T')) return { day, source };
-  const timestamp = new Date(value);
+  if (!value || !/[T ]\d{2}:\d{2}/.test(value)) return { day, source };
+  const timestamp = new Date(value.includes(' ') && !value.includes('T') ? value.replace(' ', 'T') : value);
   if (Number.isFinite(timestamp.getTime())) return { day: localDay(timestamp), source };
+  return { day, source };
 }
 
 function manualDeliveryDay(order: OrderRecord) {

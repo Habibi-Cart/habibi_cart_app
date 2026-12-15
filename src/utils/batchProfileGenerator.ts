@@ -1,4 +1,13 @@
-import { generateRandomFirstName, generateRandomLastName } from '../data/sampleData';
+import dataPool from '../data/data_pool.json';
+
+export const EMAIL_HANDLE_ARCHETYPES = [
+  'full_name',
+  'initial',
+  'first_last_initial',
+  'nickname'
+] as const;
+export type EmailHandleArchetype = (typeof EMAIL_HANDLE_ARCHETYPES)[number];
+export const EMAIL_DATA_POOL = dataPool;
 
 export interface TaskBirthdate {
   month: number;
@@ -42,14 +51,110 @@ export interface BatchGeneratorOptions {
   random?: () => number;
 }
 
-export function generateHandle(firstName: string, lastName: string, random = Math.random): string {
-  const cleanFirst = firstName.toLowerCase().replace(/[^a-z]/g, '') || 'user';
-  const cleanLast = lastName.toLowerCase().replace(/[^a-z]/g, '') || 'name';
-  const digitCount = Math.floor(random() * 3) + 5; // 5, 6, or 7 digits
-  const min = Math.pow(10, digitCount - 1);
-  const max = Math.pow(10, digitCount) - 1;
-  const digits = Math.floor(min + random() * (max - min + 1));
-  return `${cleanFirst}.${cleanLast}${digits}`;
+function pickIndex(length: number, random: () => number): number {
+  const value = random();
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  if (value >= 1) return length - 1;
+  return Math.floor(value * length);
+}
+
+function pickFrom<T>(items: readonly T[], random: () => number): T {
+  return items[pickIndex(items.length, random)];
+}
+
+/** Pick random digits within data_pool.digits (10–99999), balanced across 2–5 digit lengths for organic handles. */
+function pickPoolDigits(random: () => number): string {
+  const minBound = Math.max(10, Math.floor(dataPool.digits?.min ?? 10));
+  const maxBound = Math.max(minBound, Math.floor(dataPool.digits?.max ?? 99999));
+  const minLen = String(minBound).length;
+  const maxLen = String(maxBound).length;
+  const length = minLen + pickIndex(maxLen - minLen + 1, random);
+  const low = Math.max(minBound, Math.pow(10, length - 1));
+  const high = Math.min(maxBound, Math.pow(10, length) - 1);
+  const r = random();
+  const clamped = Math.min(0.999999999, Math.max(0, Number.isFinite(r) ? r : 0));
+  return String(Math.floor(low + clamped * (high - low + 1)));
+}
+
+function sanitizeOutlookHandle(raw: string, fallbackPrefix = 'a'): string {
+  let cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '')
+    .replace(/[._-]{2,}/g, '.')
+    .replace(/^[._-]+|[._-]+$/g, '');
+  if (!cleaned || !/^[a-z]/.test(cleaned)) {
+    cleaned = `${fallbackPrefix}${cleaned}`;
+  }
+  if (cleaned.length > 32) {
+    cleaned = cleaned.slice(0, 32).replace(/[._-]+$/g, '');
+  }
+  return cleaned;
+}
+
+export interface HandleGenerationOptions {
+  archetype?: EmailHandleArchetype;
+}
+
+/**
+ * Recipe System (4 Archetypes) backed by `src/data/data_pool.json`:
+ * - Archetype A (`full_name`):          First + Noun + Digits                      (e.g. `elenarun88`)
+ * - Archetype B (`initial`):            First Initial + Separator + Noun + Digits  (e.g. `m_drift21`)
+ * - Archetype C (`first_last_initial`): First + Last Initial + Sep + Noun + Digits (e.g. `sarahj-glow47`)
+ * - Archetype D (`nickname`):           Nickname + Separator + Noun + Digits       (e.g. `izzy-mist82`)
+ */
+export function generateHandle(
+  firstName: string,
+  lastName: string,
+  random = Math.random,
+  options?: HandleGenerationOptions
+): string {
+  const cleanFirst = firstName.toLowerCase().replace(/[^a-z]/g, '') || pickFrom(dataPool.first_names, random).toLowerCase();
+  const cleanLast = lastName.toLowerCase().replace(/[^a-z]/g, '') || pickFrom(dataPool.last_names, random).toLowerCase();
+  const firstInitial = cleanFirst[0] || 'a';
+  const lastInitial = cleanLast[0] || 's';
+
+  const archetype = options?.archetype ?? pickFrom(EMAIL_HANDLE_ARCHETYPES, random);
+  const noun = pickFrom(dataPool.nouns, random).toLowerCase().replace(/[^a-z]/g, '') || 'pulse';
+  const separator = pickFrom(dataPool.separators, random);
+  const digits = pickPoolDigits(random);
+
+  let candidate: string;
+  switch (archetype) {
+    case 'full_name':
+      // Archetype A: First + Noun + Digits (e.g. elenarun88)
+      candidate = `${cleanFirst}${noun}${digits}`;
+      break;
+    case 'initial':
+      // Archetype B: First Initial + Separator + Noun + Digits (e.g. m_drift21)
+      candidate = `${firstInitial}${separator}${noun}${digits}`;
+      break;
+    case 'first_last_initial':
+      // Archetype C: First + Last Initial + Separator + Noun + Digits (e.g. sarahj-glow47)
+      candidate = `${cleanFirst}${lastInitial}${separator}${noun}${digits}`;
+      break;
+    case 'nickname': {
+      // Archetype D: Nickname + Separator + Noun + Digits (e.g. izzy-mist82)
+      const nickname = pickFrom(dataPool.nicknames, random).toLowerCase().replace(/[^a-z]/g, '') || cleanFirst;
+      candidate = `${nickname}${separator}${noun}${digits}`;
+      break;
+    }
+  }
+
+  return sanitizeOutlookHandle(candidate, firstInitial);
+}
+
+/** Pick random first name, last name, and recipe-built Outlook handle from `data_pool.json`. */
+export function pickRandomEmailTaskIdentity(random = Math.random): {
+  firstName: string;
+  lastName: string;
+  handle: string;
+  archetype: EmailHandleArchetype;
+} {
+  const firstName = pickFrom(dataPool.first_names, random);
+  const lastName = pickFrom(dataPool.last_names, random);
+  const archetype = pickFrom(EMAIL_HANDLE_ARCHETYPES, random);
+  const handle = generateHandle(firstName, lastName, random, { archetype });
+  return { firstName, lastName, handle, archetype };
 }
 
 export function generateStandardPassword(minLength = 12, maxLength = 16, random = Math.random): string {
@@ -125,12 +230,19 @@ export function generateBatchProfiles({
         : []);
 
   const profiles: GeneratedBatchProfile[] = [];
+  const usedHandles = new Set<string>();
   const addedAt = Date.now();
 
   for (let i = 0; i < safeCount; i++) {
-    const firstName = generateRandomFirstName('mixed', random);
-    const lastName = generateRandomLastName(random);
-    const handle = generateHandle(firstName, lastName, random);
+    let { firstName, lastName, handle } = pickRandomEmailTaskIdentity(random);
+    for (let attempt = 0; attempt < 16 && usedHandles.has(handle); attempt++) {
+      ({ firstName, lastName, handle } = pickRandomEmailTaskIdentity(random));
+    }
+    if (usedHandles.has(handle)) {
+      const suffix = String(i + 1);
+      handle = sanitizeOutlookHandle(`${handle.slice(0, Math.max(1, 32 - suffix.length))}${suffix}`, 'a');
+    }
+    usedHandles.add(handle);
     const email = `${handle}@outlook.com`;
     const backupEmail = `${handle}@${cleanDomain}`;
     const password = passwordMode === 'shared' && sharedPassword.trim()
@@ -240,8 +352,8 @@ export function buildBatchAccountEntries({
 }): GeneratedBatchAccountEntry[] {
   const cleanShared = sharedPassword.trim();
   return entries.map((entry, idx) => {
-    const firstName = generateRandomFirstName('mixed', random);
-    const lastName = generateRandomLastName(random);
+    const firstName = pickFrom(dataPool.first_names, random);
+    const lastName = pickFrom(dataPool.last_names, random);
     const birthdate = generateBirthdate(random);
 
     let password: string | undefined;

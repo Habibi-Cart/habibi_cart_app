@@ -3,17 +3,25 @@ import type { EmailAccount } from '../../types/desktop';
 import type { OrderWorkspace } from '../../types/orders';
 import { OrderModal as Modal } from './OrderModal';
 const button = 'ord-button', primary = 'ord-button ord-primary', input = 'ord-field';
+const LOOKBACK_OPTIONS: readonly [number, string][] = [
+  [1, 'Today (past 24 hours)'],
+  [7, 'Past 7 days'],
+  [14, 'Past 14 days'],
+  [30, 'Past 30 days'],
+  [90, 'Past 90 days']
+];
 export function ScanSettingsDialog({ accounts, settings, onSave, onClose, busy, error }: { accounts: EmailAccount[]; settings: OrderWorkspace['settings']; onSave: (value: OrderWorkspace['settings'] & { rescan?: boolean }) => void; onClose: () => void; busy: boolean; error: string }) {
   const [ids, setIds] = useState(() => settings.accountIds.filter(id => accounts.some(account => account.id === id)));
-  const [days, setDays] = useState(settings.days), [automatic, setAutomatic] = useState(settings.automatic), [rescan, setRescan] = useState(false);
+  const [days, setDays] = useState(() => LOOKBACK_OPTIONS.some(([d]) => d === settings.days) ? settings.days : Math.min(settings.days || 30, 90));
+  const [automatic, setAutomatic] = useState(settings.automatic), [rescan, setRescan] = useState(false);
   const connectedIds = accounts.filter(account => account.connected).map(account => account.id);
   const selectedCount = connectedIds.filter(id => ids.includes(id)).length;
-  return <Modal title="Scan settings" subtitle="Choose which connected inboxes to scan." busy={busy} onClose={onClose}
+  return <Modal title="Scan settings" subtitle="Shared lookback for Orders and Raffle Tracker." busy={busy} onClose={onClose}
     footer={<button className={primary} disabled={busy} onClick={() => onSave({ accountIds: ids, days, automatic, rescan })}>Save scan settings</button>}>
     {error && <p role="alert" className="ord-form-error">{error}</p>}
-    <label className="ord-form-label">Initial history
+    <label className="ord-form-label">Initial history (max 90 days)
       <select className={input} disabled={busy} value={days} onChange={e => setDays(Number(e.target.value))}>
-        {[7, 30, 90, 365].map(d => <option key={d} value={d}>Past {d} days</option>)}
+        {LOOKBACK_OPTIONS.map(([d, label]) => <option key={d} value={d}>{label}</option>)}
       </select>
     </label>
     <fieldset className="ord-form-section"><legend>Inboxes to scan</legend>

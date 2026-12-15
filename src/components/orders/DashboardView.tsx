@@ -1,7 +1,7 @@
-import { BadgeCheck, Boxes, CalendarClock, CalendarDays, ChartNoAxesColumnIncreasing, ChevronRight, CircleX, Mail, MapPin, RefreshCw, Share2, ShoppingCart, Trophy, type LucideIcon } from 'lucide-react';
+import { BadgeCheck, Boxes, CalendarClock, CalendarDays, ChartNoAxesColumnIncreasing, ChevronRight, CircleX, Mail, MapPin, Share2, ShoppingCart, Trophy, type LucideIcon } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useProfileStore } from '../../store/useProfileStore';
-import type { OrderProgress, OrderWorkspace, RaffleKind, RaffleRecord } from '../../types/orders';
+import type { OrderWorkspace, RaffleKind, RaffleRecord } from '../../types/orders';
 import { dashboardReport, localDay, presetRange, upcomingDeliveries, validRange, type DatePreset, type ReportRange } from '../../utils/order-reporting';
 import { DashboardShareDialog } from './DashboardShareDialog';
 import { ProductPhoto } from './ProductPhoto';
@@ -82,17 +82,24 @@ const raffleKindLabel: Record<RaffleKind, string> = { won: 'Won', selected: 'Sel
 function RaffleTracker({
   workspace,
   scanning,
-  onScan,
   onOpenRaffle,
   onOpenAll
 }: {
   workspace?: OrderWorkspace;
   scanning: boolean;
-  onScan: () => void;
   onOpenRaffle: (id: string) => void;
   onOpenAll: () => void;
 }) {
-  const nowMs = Date.now();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const onVisibility = () => { if (!document.hidden) setNowMs(Date.now()); };
+    const timer = window.setInterval(() => { if (!document.hidden) setNowMs(Date.now()); }, 60_000);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
   const recentRaffles = useMemo(() => {
     const cutoff = nowMs - RAFFLE_WINDOW_MS;
     return (workspace?.raffles ?? []).filter(r => {
@@ -107,16 +114,6 @@ function RaffleTracker({
       <h2>Raffle Tracker</h2>
       <span className="nd-raffle-window" title="Showing wins, selections, and invites from the past 24 hours">24h</span>
       <div className="nd-raffle-actions">
-        <button
-          type="button"
-          className="nd-raffle-scan"
-          aria-label={scanning ? 'Scanning connected emails for raffles' : 'Scan connected emails for raffles'}
-          title={scanning ? 'Scanning connected emails…' : 'Scan connected emails for raffles'}
-          disabled={!workspace || scanning}
-          onClick={onScan}
-        >
-          <RefreshCw size={14} className={scanning ? 'animate-spin' : undefined} aria-hidden="true"/>
-        </button>
         <button type="button" className="nd-card-link" aria-label="View all raffles" disabled={!workspace} onClick={onOpenAll}>
           View all<ChevronRight size={16} aria-hidden="true"/>
         </button>
@@ -169,12 +166,14 @@ function StickRate({ summary, loaded }: { summary: ReturnType<typeof dashboardRe
   const retained = summary.activePlaced.length;
   const lost = summary.placed.length - retained;
   const lostLabel = summary.placed.some(order => order.status === 'declined') ? 'not retained' : 'canceled';
-  return <article className="nd-stat nd-panel nd-retained" aria-label="Stick rate"><span className="nd-icon"><BadgeCheck size={23} aria-hidden="true"/></span>
+  const metricNote = 'Share of confirmed checkouts that stayed active (excludes bank declines before confirmation). Share Recap’s Success Rate includes bank declines.';
+  return <article className="nd-stat nd-panel nd-retained" aria-label="Stick rate" title={metricNote}><span className="nd-icon"><BadgeCheck size={23} aria-hidden="true"/></span>
     <div className="nd-stat-content"><h2>Stick Rate</h2><div className="nd-stick-summary"><strong className="nd-stat-value">{loaded && summary.stickRate !== undefined ? percent(summary.stickRate) : '—'}</strong><span>retained</span></div>
-      <div className="nd-stick-track" role="img" aria-label={summary.placed.length ? `${retained} retained and ${lost} ${lostLabel} out of ${summary.placed.length} checkouts` : 'No checkouts in this period'}>
+      <div className="nd-stick-track" role="img" aria-label={summary.placed.length ? `${retained} retained and ${lost} ${lostLabel} out of ${summary.placed.length} confirmed checkouts` : 'No checkouts in this period'}>
         {retained > 0 && <span className="nd-stick-active" style={{ flexGrow: retained }}/>} {lost > 0 && <span className="nd-stick-lost" style={{ flexGrow: lost }}/>}
       </div>
       <div className="nd-stick-labels"><span><b>{loaded ? retained.toLocaleString() : '—'}</b> active</span><span><b>{loaded ? lost.toLocaleString() : '—'}</b> {lostLabel}</span></div>
+      <p className="sr-only">{metricNote}</p>
     </div>
   </article>;
 }
@@ -220,35 +219,11 @@ export function DashboardView({
   const [sharing, setSharing] = useState(false);
   const [raffleModalOpen, setRaffleModalOpen] = useState(false);
   const [selectedRaffleId, setSelectedRaffleId] = useState<string | undefined>(undefined);
-  const [raffleProgress, setRaffleProgress] = useState<OrderProgress | null>(null);
-  const raffleScanning = Boolean(raffleProgress?.running || workspace?.raffleScan?.running);
+  const raffleScanning = Boolean(workspace?.raffleScan?.running);
 
-  useEffect(() => {
-    if (!raffleScanning || !api?.ordersRafflesStatus) return;
-    let alive = true;
-    const poll = async () => {
-      const status = await api.ordersRafflesStatus?.();
-      if (!alive || !status?.value) return;
-      setRaffleProgress(status.value);
-      if (!status.value.running) {
-        const refreshed = await api.ordersList();
-        if (alive && refreshed.value) onWorkspaceUpdate?.(refreshed.value);
-      }
-    };
-    void poll();
-    const timer = setInterval(() => void poll(), 1200);
-    return () => { alive = false; clearInterval(timer); };
-  }, [raffleScanning, api, onWorkspaceUpdate]);
-
-  async function startRaffleScan(days: 7 | 30 | 90 | 365 = 30) {
-    if (!api?.ordersScanRaffles) return;
-    const res = await api.ordersScanRaffles({ days });
-    if (res.value) setRaffleProgress(res.value);
-    else if (res.error) setRaffleProgress({ running: false, checked: 0, matched: 0, accounts: [], errors: [{ message: res.error }] });
-  }
-
-  async function cancelRaffleScan() {
-    await api?.ordersCancelRaffles?.({ runId: raffleProgress?.runId });
+  function openScanSettings() {
+    try { sessionStorage.setItem('habibi-settings-category', 'orders'); } catch {}
+    useProfileStore.getState().setActiveTab('settings');
   }
 
   async function toggleRaffleClaimed(id: string, claimed: boolean) {
@@ -302,7 +277,6 @@ export function DashboardView({
         <RaffleTracker
           workspace={workspace}
           scanning={raffleScanning}
-          onScan={() => void startRaffleScan(30)}
           onOpenRaffle={id => { setSelectedRaffleId(id); setRaffleModalOpen(true); }}
           onOpenAll={() => { setSelectedRaffleId(undefined); setRaffleModalOpen(true); }}
         />
@@ -314,9 +288,10 @@ export function DashboardView({
         raffles={workspace?.raffles ?? []}
         initialSelectedId={selectedRaffleId}
         lastScan={workspace?.raffleScan?.lastScan}
-        scanProgress={raffleProgress}
-        onStartScan={days => void startRaffleScan(days)}
-        onCancelScan={() => void cancelRaffleScan()}
+        scanning={raffleScanning}
+        scanDays={workspace?.settings?.days}
+        failedInboxes={workspace?.raffleScan?.failedInboxes}
+        onOpenScanSettings={() => { setRaffleModalOpen(false); openScanSettings(); }}
         onToggleClaimed={toggleRaffleClaimed}
         onDismiss={dismissRaffles}
         onOpenInbox={onOpenRaffleInbox}

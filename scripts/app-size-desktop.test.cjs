@@ -52,6 +52,19 @@ async function fixture() {
     './tracking-pages.cjs': { createTrackingPageReader: () => async () => {} },
     './tracking-scraper.cjs': { createScrapedTrackingReader: () => async () => {} },
     './product-photo-prepare.cjs': { createProductPhotoPreparer: () => async () => {} },
+    './creator-test-logger.cjs': {
+      createCreatorTestLogger: () => ({
+        isActive: () => false,
+        start: () => ({ active: true }),
+        stop: () => ({ active: false }),
+        status: () => ({ active: false }),
+        log: () => null,
+        addNote: () => null
+      }),
+      setGlobalTestLogger() {}
+    },
+    './network-safety.cjs': require('../desktop/network-safety.cjs'),
+    './library-storage.cjs': { createLibraryStorage: () => ({ read: async () => null, write: async () => true, remove: async () => true }) },
     './sms-providers.cjs': {
       createSmsProviderService: () => ({
         list: async () => ({ defaultProvider: null, providers: [] }),

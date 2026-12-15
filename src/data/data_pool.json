@@ -1,0 +1,55 @@
+{
+  "first_names": [
+    "Elena", "Marcus", "Sarah", "Daniel", "Maya", "Liam", "Chloe", "Noah", "Sophia", "Lucas",
+    "Olivia", "Ethan", "Hannah", "Mason", "Ava", "Logan", "Zoe", "Caleb", "Nora", "Owen",
+    "Grace", "Julian", "Lily", "Nathan", "Audrey", "Isaac", "Claire", "Dylan", "Aria", "Leo",
+    "Stella", "Henry", "Ruby", "Gavin", "Hazel", "Evan", "Violet", "Adrian", "Layla", "Wyatt",
+    "Naomi", "Carter", "Alice", "Miles", "Mila", "Roman", "Clara", "Cole", "Sadie", "Chase",
+    "Piper", "Austin", "Quinn", "Jordan", "Avery", "Blake", "Riley", "Cameron", "Morgan", "Taylor",
+    "Parker", "Reese", "Rowan", "Soren", "Emerson", "Peyton", "Harper", "Brooks", "Elliot", "Sienna",
+    "Tessa", "Victor", "Wendy", "Xavier", "Yara", "Zane", "Lydia", "Grant", "Paige", "Trevor",
+    "Nadia", "Simon", "Fiona", "Wesley", "Bianca", "Declan", "Gemma", "Nolan", "Freya", "Ronan",
+    "Celine", "Dante", "Iris", "Felix", "Margo", "Silas", "Talia", "Oscar", "Keira", "Jonah"
+  ],
+  "nicknames": [
+    "Izzy", "Sof", "M", "Elle", "Marc", "Sam", "Dan", "Liv", "Lex", "Max",
+    "Jules", "Cam", "Rory", "Tess", "Kev", "Benji", "Tori", "Zac", "Maddy", "Eli",
+    "Gabe", "Leo", "Kai", "Ari", "Bea", "Cal", "Dee", "Em", "Finn", "Gia",
+    "Hal", "Jax", "Kit", "Lou", "Mel", "Nate", "Ollie", "Pip", "Ray", "Syd",
+    "Taz", "Val", "Wes", "Xan", "Zed", "Bex", "Cat", "Dom", "Evie", "Faye",
+    "Gus", "Haze", "Ike", "Jay", "Kat", "Lulu", "Mac", "Nico", "Oti", "Paz",
+    "Quin", "Remy", "Sky", "Theo", "Uma", "Vick", "Will", "Yoshi", "Zara", "Ash",
+    "Brie", "Cory", "Drew", "Emi", "Fran", "Gio", "Hana", "Ines", "Joss", "Kira",
+    "Luka", "Mimi", "Nia", "Ora", "Peri", "Rafi", "Sora", "Toby", "Uri", "Vivi",
+    "Wren", "Yuki", "Zuri", "Al", "Bo", "Cy", "Ed", "Jo", "K", "T"
+  ],
+  "last_names": [
+    "Johnson", "Martinez", "Chen", "Park", "Williams", "Brown", "Garcia", "Miller", "Davis", "Wilson",
+    "Anderson", "Taylor", "Thomas", "Moore", "Jackson", "Martin", "Lee", "Perez", "Thompson", "White",
+    "Harris", "Sanchez", "Clark", "Ramirez", "Lewis", "Robinson", "Walker", "Young", "Allen", "King",
+    "Wright", "Scott", "Torres", "Nguyen", "Hill", "Flores", "Green", "Adams", "Nelson", "Baker",
+    "Hall", "Rivera", "Campbell", "Mitchell", "Carter", "Roberts", "Gomez", "Phillips", "Evans", "Turner",
+    "Diaz", "Parker", "Cruz", "Edwards", "Collins", "Reyes", "Stewart", "Morris", "Morales", "Murphy",
+    "Cook", "Rogers", "Gutierrez", "Ortiz", "Morgan", "Cooper", "Peterson", "Bailey", "Reed", "Kelly",
+    "Howard", "Ramos", "Kim", "Cox", "Ward", "Richardson", "Watson", "Brooks", "Chavez", "Wood",
+    "James", "Bennett", "Gray", "Mendoza", "Ruiz", "Hughes", "Price", "Alvarez", "Castillo", "Sanders",
+    "Patel", "Myers", "Long", "Ross", "Foster", "Jimenez", "Powell", "Jenkins", "Perry", "Russell"
+  ],
+  "nouns": [
+    "run", "drift", "glow", "ocean", "pulse", "mist", "spark", "wave", "echo", "trail",
+    "peak", "cloud", "breeze", "ridge", "creek", "stone", "flame", "frost", "bloom", "dawn",
+    "dusk", "amber", "cedar", "pine", "sage", "vale", "shore", "tide", "orbit", "nova",
+    "swift", "glide", "crest", "haven", "meadow", "grove", "brook", "flint", "slate", "quartz",
+    "coral", "birch", "aspen", "maple", "willow", "linden", "harbor", "summit", "canyon", "mesa",
+    "delta", "fjord", "glade", "heath", "knoll", "marsh", "oasis", "plaza", "prairie", "reef",
+    "river", "sierra", "tundra", "valley", "vista", "zephyr", "aurora", "beacon", "cinder", "clover",
+    "comet", "cosmos", "ember", "falcon", "ferry", "horizon", "indigo", "ivory", "jasper", "kestrel",
+    "lagoon", "lantern", "laurel", "lotus", "lunar", "marina", "meteor", "monarch", "nebula", "nexus",
+    "onyx", "opal", "osprey", "prism", "quasar", "raven", "solace", "solstice", "terra", "zenith"
+  ],
+  "separators": [".", "-", "_", ""],
+  "digits": {
+    "min": 10,
+    "max": 99999
+  }
+}

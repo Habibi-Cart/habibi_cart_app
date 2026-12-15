@@ -1,3 +1,6 @@
+const { randomUUID } = require('node:crypto');
+const { isSafeTrackingSubresourceUrl } = require('./network-safety.cjs');
+
 const trackingUrl = (carrier, tracking) => {
   if (!/^[A-Z0-9]{8,34}$/i.test(tracking ?? '')) throw new Error('Choose a valid saved tracking number.');
   const base = { USPS: 'https://tools.usps.com/go/TrackConfirmAction?tLabels=', UPS: 'https://www.ups.com/track?tracknum=', FedEx: 'https://www.fedex.com/fedextrack/?trknbr=' }[carrier];
@@ -36,14 +39,21 @@ function parseTrackingPage(text, tracking, carrier = 'USPS') {
 }
 function createTrackingPageReader({ BrowserWindow }) {
   return async function readTrackingPage({ carrier, tracking, signal }) {
-    const window = new BrowserWindow({ show: false, skipTaskbar: true, webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false, partition: 'tracking-pages' } });
+    const window = new BrowserWindow({ show: false, skipTaskbar: true, webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false, partition: `tracking-pages-${randomUUID()}` } });
     const domains = { USPS: ['tools.usps.com', 'www.usps.com', 'usps.com'], UPS: ['www.ups.com', 'ups.com'], FedEx: ['www.fedex.com', 'fedex.com'] }[carrier] ?? [];
-    const allowed = raw => { try { const url = new URL(raw); return url.protocol === 'https:' && domains.includes(url.hostname); } catch { return false; } };
+    const allowed = raw => { try { const url = new URL(raw); return url.protocol === 'https:' && !url.username && !url.password && domains.includes(url.hostname); } catch { return false; } };
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event, url) => { if (!allowed(event.url ?? url)) event.preventDefault(); });
     window.webContents.on('will-redirect', (event, url) => { if (!allowed(event.url ?? url)) event.preventDefault(); });
     const session = window.webContents.session;
     session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+    session.setPermissionCheckHandler?.(() => false);
+    session.webRequest?.onBeforeRequest((details, callback) => {
+      const ok = details.resourceType === 'mainFrame'
+        ? allowed(details.url)
+        : isSafeTrackingSubresourceUrl(details.url, details.resourceType);
+      callback({ cancel: !ok });
+    });
     const close = () => { if (!window.isDestroyed()) window.destroy(); };
     signal?.addEventListener('abort', close, { once: true });
     try {

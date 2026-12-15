@@ -9,6 +9,13 @@ export interface PersistenceFeedback {
 
 const SAVE_ERROR = 'Unable to save changes. Your previous saved data is intact. Check storage access or free space, then retry your action.';
 const LOAD_ERROR = 'Unable to read your saved library. No library changes can be saved until it is loaded. Restore storage access, then reload saved data.';
+const LOCAL_STORAGE_MIRROR_LIMIT = 2 * 1024 * 1024;
+const desktopHydrators: Array<() => Promise<void>> = [];
+
+/** Hydrate any disk-backed Electron profile library before the UI mounts. */
+export async function hydrateDesktopLibraryStorage(): Promise<void> {
+  await Promise.all(desktopHydrators.map(fn => fn()));
+}
 class PersistenceFailure extends Error {
   constructor(message = SAVE_ERROR) { super(message); this.name = 'PersistenceFailure'; }
 }
@@ -49,8 +56,13 @@ export function durablePersist<T extends PersistenceFeedback, U>(
     let initializing = true;
     let needsReload = true;
     let initialError: string | null = null;
+    let desktopEnvelope: string | null | undefined = undefined;
+    let lastConfirmedState: T | undefined;
+    let diskWriteQueue = Promise.resolve();
     const project = options.partialize ?? ((state: T) => state as unknown as U);
     const backend = () => typeof window === 'undefined' ? globalThis.localStorage : window.localStorage;
+    const desktopDisk = () => typeof window !== 'undefined' ? window.desktopApp?.libraryStorage : undefined;
+    const sourceKey = `${options.name}_source`;
 
     const feedback = (message: string | null) => {
       initialError = message;
@@ -97,9 +109,40 @@ export function durablePersist<T extends PersistenceFeedback, U>(
           const commit = pending as { key: string; value: StorageValue<U> } | undefined;
           if (!commit) throw new PersistenceFailure();
           const stateJson = sameProjection(next, commit.value.state) ? nextJson : JSON.stringify(sanitize(commit.value.state));
-          try { backend().setItem(commit.key, storageEnvelope(commit.value, stateJson)); }
-          catch { throw new PersistenceFailure(); }
-          accepted = { ...accepted, persistenceError: null, storageNeedsReload: false };
+          const envelope = storageEnvelope(commit.value, stateJson);
+          const disk = desktopDisk();
+          if (disk && envelope.length > LOCAL_STORAGE_MIRROR_LIMIT) {
+            // Large desktop libraries bypass localStorage's ~5 MB quota and persist atomically to disk.
+            desktopEnvelope = envelope;
+            try {
+              backend().removeItem(commit.key);
+              backend().setItem(sourceKey, 'disk');
+            } catch { /* Non-fatal if localStorage is unavailable while disk IPC is active. */ }
+            const rollbackTarget = lastConfirmedState ?? before;
+            const committedState = { ...accepted, persistenceError: null, storageNeedsReload: false };
+            diskWriteQueue = diskWriteQueue.then(async () => {
+              const res = await disk.write(envelope);
+              if (res?.error) {
+                desktopEnvelope = undefined;
+                set({ ...rollbackTarget, persistenceError: res.error || SAVE_ERROR, storageNeedsReload: false } as T, true);
+              } else {
+                lastConfirmedState = committedState;
+              }
+            }).catch(() => {
+              set({ ...rollbackTarget, persistenceError: SAVE_ERROR, storageNeedsReload: false } as T, true);
+            });
+            accepted = committedState;
+          } else {
+            try { backend().setItem(commit.key, envelope); }
+            catch { throw new PersistenceFailure(); }
+            if (disk) {
+              desktopEnvelope = undefined;
+              try { backend().removeItem(sourceKey); } catch { /* ignore */ }
+              diskWriteQueue = diskWriteQueue.then(() => disk.write(envelope).then(() => {})).catch(() => {});
+            }
+            accepted = { ...accepted, persistenceError: null, storageNeedsReload: false };
+            lastConfirmedState = accepted;
+          }
         }
       } catch (error) {
         draft = undefined; pending = undefined; active = false;
@@ -117,7 +160,7 @@ export function durablePersist<T extends PersistenceFeedback, U>(
 
     const storage: PersistStorage<U> = {
       getItem: key => {
-        const value = backend().getItem(key);
+        const value = desktopEnvelope !== undefined ? desktopEnvelope : backend().getItem(key);
         if (value === null) return null;
         const envelope = JSON.parse(value) as StorageValue<U> | null;
         if (!envelope || typeof envelope !== 'object' || envelope.state == null ||
@@ -130,10 +173,26 @@ export function durablePersist<T extends PersistenceFeedback, U>(
       setItem: (key, value) => {
         if (active) { pending = { key, value }; return; }
         // Only native version migration reaches this path; retain existing migration behavior.
-        try { backend().setItem(key, JSON.stringify({ ...value, state: sanitize(value.state) })); }
+        const serialized = JSON.stringify({ ...value, state: sanitize(value.state) });
+        const disk = desktopDisk();
+        if (disk && serialized.length > LOCAL_STORAGE_MIRROR_LIMIT) {
+          desktopEnvelope = serialized;
+          try { backend().removeItem(key); backend().setItem(sourceKey, 'disk'); } catch { /* ignore */ }
+          diskWriteQueue = diskWriteQueue.then(() => disk.write(serialized).then(() => {})).catch(() => {});
+          return;
+        }
+        try { backend().setItem(key, serialized); }
         catch { throw new PersistenceFailure(); }
       },
-      removeItem: key => backend().removeItem(key)
+      removeItem: key => {
+        desktopEnvelope = undefined;
+        const disk = desktopDisk();
+        if (disk) {
+          try { backend().removeItem(sourceKey); } catch { /* ignore */ }
+          diskWriteQueue = diskWriteQueue.then(() => disk.remove().then(() => {})).catch(() => {});
+        }
+        backend().removeItem(key);
+      }
     };
 
     // Native persist captures this setter for its public setState override.
@@ -166,6 +225,28 @@ export function durablePersist<T extends PersistenceFeedback, U>(
       return persistedSet(partial as T | Partial<T> | ((state: T) => T | Partial<T>));
     })) as typeof api.setState;
     initializing = false;
+    desktopHydrators.push(async () => {
+      const disk = desktopDisk();
+      if (!disk) return;
+      let localRaw: string | null = null;
+      let sourceFlag: string | null = null;
+      try {
+        localRaw = backend().getItem(options.name);
+        sourceFlag = backend().getItem(sourceKey);
+      } catch { /* ignore */ }
+      try {
+        const res = await disk.read();
+        if (res?.error) return;
+        const diskRaw = res?.value ?? null;
+        if (diskRaw && (sourceFlag === 'disk' || localRaw === null)) {
+          desktopEnvelope = diskRaw;
+          const persistApi = (api as unknown as { persist?: { rehydrate: () => unknown } }).persist;
+          await persistApi?.rehydrate();
+        } else if (!diskRaw && localRaw) {
+          diskWriteQueue = diskWriteQueue.then(() => disk.write(localRaw!).then(() => {})).catch(() => {});
+        }
+      } catch { /* Keep localStorage state if disk read fails. */ }
+    });
     return { ...initialized, persistenceError: initialError, storageNeedsReload: needsReload };
   };
 }

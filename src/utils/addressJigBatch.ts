@@ -14,7 +14,7 @@ export interface AddressJigSettings {
   perAddress: number;
   /** Use nonstandard formats for an address once its standard ones run out. */
   allowAdvanced: boolean;
-  secondaryOptions?: Pick<import('../types').AddressJigOptions,'descriptorFamilies'|'maxFloors'|'addUnitToLine1'|'addUnitToLine2'>;
+  secondaryOptions?: Pick<import('../types').AddressJigOptions,'descriptorFamilies'|'maxFloors'|'addUnitToLine1'|'addUnitToLine2'|'addRandomPrefix'|'varyDirectionals'>;
   /** 'same' puts each address's saved name on all its jigs, 'jig' varies the first name per jig, 'generate' uses the Names step. */
   names: 'same' | 'jig' | 'generate';
   /** 'jig' keeps the area code of the address's phone and randomizes the rest for each profile. */
@@ -44,8 +44,30 @@ export interface AddressJigRow {
   /** Order emails and cards are handed out in: the first jig of every address, then the second, and so on. */
   spreadRank: number;
 }
-export interface AddressJigSummary { address: SavedAddress; planned: number; advanced: number; problems: string[]; diagnostics?: string[]; distinct?: number; reused?: number }
-export interface AddressJigPlan { rows: AddressJigRow[]; addresses: AddressJigSummary[]; total: number; requested: number; distinct?: number; reused?: number }
+export interface AddressJigSummary {
+  address: SavedAddress;
+  planned: number;
+  advanced: number;
+  problems: string[];
+  diagnostics?: string[];
+  distinct?: number;
+  reused?: number;
+  propertyType?: 'house' | 'apartment';
+  uniqueInBatch?: number;
+  formattingCount?: number;
+  standardAvailable?: number;
+}
+export interface AddressJigPlan {
+  rows: AddressJigRow[];
+  addresses: AddressJigSummary[];
+  total: number;
+  requested: number;
+  distinct?: number;
+  reused?: number;
+  uniqueInBatch?: number;
+  formattingCount?: number;
+  houseTagCount?: number;
+}
 
 /** Profiles retain source order. Unused formats precede explicit reuse, including overlapping saved sources. */
 export function planSavedAddressJigs(settings: AddressJigSettings, existing: readonly Profile[]): AddressJigPlan {
@@ -53,6 +75,7 @@ export function planSavedAddressJigs(settings: AddressJigSettings, existing: rea
   const reserved: Profile[] = [...existing];
   const rows: AddressJigRow[] = [];
   const distinctKeys=new Set<string>();
+  const batchUniqueKeys=new Set<string>();
   const addresses: AddressJigSummary[] = [];
   const perAddress = Number.isInteger(settings.perAddress) && settings.perAddress > 0 ? Math.min(settings.perAddress, MAX_JIGS_PER_ADDRESS) : 0;
   settings.addresses.forEach((address, addressIndex) => {
@@ -62,15 +85,47 @@ export function planSavedAddressJigs(settings: AddressJigSettings, existing: rea
     input.addressJigOptions={...input.addressJigOptions,...settings.secondaryOptions};
     const plan = planAddressBatch(input, perAddress, reserved, settings.allowAdvanced, random,undefined,true);
     for(const key of plan.distinctKeys??[])distinctKeys.add(key);
+    const addrUniqueKeys = new Set<string>();
     plan.variants.forEach((jig, jigIndex) => {
       rows.push({ address, addressIndex, jigIndex, jig, spreadRank: 0 });
+      if (jig.representation?.key) {
+        batchUniqueKeys.add(jig.representation.key);
+        addrUniqueKeys.add(jig.representation.key);
+      }
       // Overlapping sources consume unused formats first; any necessary reuse is recorded.
       reserved.push({ shippingAddress1: jig.address1, shippingAddress2: jig.address2, shippingCity: input.city, shippingState: input.state, shippingZip: input.zip, shippingCountry: input.country, addressJigSourceKey: jig.sourceKey, addressJigPropertyType: jig.propertyType } as Profile);
     });
-    addresses.push({ address, planned: plan.variants.length, advanced: plan.advancedCount, problems: [], diagnostics:plan.diagnostics,distinct:plan.distinctAvailable,reused:plan.reusedCount });
+    const propType = plan.variants[0]?.propertyType;
+    const fmtCount = plan.variants.filter(v => v.mode !== 'advanced').length;
+    addresses.push({
+      address,
+      planned: plan.variants.length,
+      advanced: plan.advancedCount,
+      problems: [],
+      diagnostics: plan.diagnostics,
+      distinct: plan.distinctAvailable,
+      reused: plan.reusedCount,
+      propertyType: propType,
+      uniqueInBatch: addrUniqueKeys.size,
+      formattingCount: fmtCount,
+      standardAvailable: plan.standardAvailable
+    });
   });
   [...rows].sort((a, b) => a.jigIndex - b.jigIndex || a.addressIndex - b.addressIndex).forEach((row, rank) => { row.spreadRank = rank; });
-  return { rows, addresses, total: rows.length, requested: settings.addresses.length * perAddress,distinct:distinctKeys.size,reused:rows.filter(r=>r.jig.representation?.reused).length };
+  const reusedTotal = rows.filter(r=>r.jig.representation?.reused).length;
+  const houseTagCount = rows.filter(r=>r.jig.mode === 'advanced').length;
+  const formattingCount = rows.length - houseTagCount;
+  return {
+    rows,
+    addresses,
+    total: rows.length,
+    requested: settings.addresses.length * perAddress,
+    distinct: distinctKeys.size,
+    reused: reusedTotal,
+    uniqueInBatch: batchUniqueKeys.size,
+    formattingCount,
+    houseTagCount
+  };
 }
 
 /** Why the address step cannot continue yet. */
@@ -132,7 +187,7 @@ export function addressJigNames(settings: AddressJigSettings, names: NameConfigu
   return rows.map(row => {
     const name = base.get(row.address)!;
     if (settings.names === 'same' || row.jigIndex === 0) return name;
-    // The surname stays, so every jig is still addressed to the household; only the first name varies.
-    return { firstName: jigFirstName(name.firstName, row.jigIndex - 1) || name.firstName, lastName: name.lastName, generated: name.generated };
+    // The surname stays, so every jig is still addressed to the household; only the first name varies (nicknames + same-letter).
+    return { firstName: jigFirstName(name.firstName, row.jigIndex - 1, 'smart') || name.firstName, lastName: name.lastName, generated: name.generated };
   });
 }

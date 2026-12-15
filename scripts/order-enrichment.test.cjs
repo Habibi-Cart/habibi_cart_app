@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { createOrders } = require('../desktop/orders.cjs');
 const { parseOrderMessage, buildOrder, PARSER_VERSION } = require('../desktop/order-parser.cjs');
-const { productIdentity, approvedUrl, validatePhoto, pageImage, sourceProductLink, sourcePhotoProduct, findProductPhoto, catalogImages, findCatalogProductPhoto, catalogName } = require('../desktop/product-photos.cjs');
+const { productIdentity, approvedUrl, validatePhoto, pageImage, sourceProductLink, sourcePhotoProduct, findProductPhoto, catalogImages, matchTcgplayerHit, findCatalogProductPhoto, catalogName } = require('../desktop/product-photos.cjs');
 const { parseTrackingPage, trackingUrl } = require('../desktop/tracking-pages.cjs');
 const { parseDiscordMessages } = require('../desktop/order-discord.cjs');
 
@@ -229,4 +229,77 @@ test('Costco AVIF product photos on gdx-assets.costco.com are extracted, validat
   assert.match(fetched.photo, /^data:image\/avif;base64,/);
   assert.equal(fetched.exact, true);
   assert.equal(validatePhoto(fetched.photo), fetched.photo);
+});
+
+test('Pokémon TCG sealed-product catalog fallback resolves Pokémon Center exclusives, display boxes, booster bundles, and mini tins without leaking SKUs or confusing cases/regular ETBs', async () => {
+  const sampleHits = [
+    { productId: 735052, productName: 'Flowing Fists Elite Trainer Box Case', setName: 'ME07: Flowing Fists' },
+    { productId: 735050, productName: 'Flowing Fists Elite Trainer Box', setName: 'ME07: Flowing Fists' },
+    { productId: 735049, productName: 'Flowing Fists Pokemon Center Elite Trainer Box (Exclusive)', setName: 'ME07: Flowing Fists' },
+    { productId: 735044, productName: 'Flowing Fists Booster Box Case', setName: 'ME07: Flowing Fists' },
+    { productId: 735045, productName: 'Flowing Fists Booster Box', setName: 'ME07: Flowing Fists' },
+    { productId: 735053, productName: 'Flowing Fists Half Booster Box', setName: 'ME07: Flowing Fists' },
+    { productId: 735066, productName: 'Flowing Fists Booster Bundle', setName: 'ME07: Flowing Fists' },
+    { productId: 735067, productName: 'Flowing Fists Booster Bundle Case', setName: 'ME07: Flowing Fists' },
+    { productId: 704184, productName: '30th Celebration Mini Tin [Night Pikachu]', setName: 'ME: 30th Celebration' },
+    { productId: 704177, productName: '30th Celebration Mini Tin [Day Pikachu]', setName: 'ME: 30th Celebration' },
+    { productId: 704182, productName: '30th Celebration Mini Tin [Umbreon]', setName: 'ME: 30th Celebration' },
+    { productId: 704186, productName: '30th Celebration Mini Tin Display', setName: 'ME: 30th Celebration' },
+  ];
+
+  assert.equal(matchTcgplayerHit(sampleHits, 'Pokémon TCG: Mega Evolution-Flowing Fists Pokémon Center Elite Trainer Box')?.id, 735049);
+  assert.equal(matchTcgplayerHit(sampleHits, 'Pokémon TCG: Mega Evolution-Flowing Fists Elite Trainer Box')?.id, 735050);
+  assert.equal(matchTcgplayerHit(sampleHits, 'Pokémon TCG: Mega Evolution-Flowing Fists Booster Display Box (36 Packs)')?.id, 735045);
+  assert.equal(matchTcgplayerHit(sampleHits, 'Pokémon TCG: Mega Evolution-Flowing Fists Booster Bundle (6 Packs)')?.id, 735066);
+  assert.equal(matchTcgplayerHit(sampleHits, 'Pokemon TCG: 30th Celebration Mini Tin – Pikachu (Night)')?.id, 704184);
+  assert.equal(matchTcgplayerHit(sampleHits, 'Pokemon TCG: 30th Celebration Mini Tin – Pikachu (Day)')?.id, 704177);
+  assert.equal(matchTcgplayerHit(sampleHits, 'Pokemon TCG: 30th Celebration Mini Tin – Umbreon (Night)')?.id, 704182);
+
+  const seenUrls = [];
+  const found = await findCatalogProductPhoto({
+    product: { name: 'Pokémon TCG: Mega Evolution-Flowing Fists Booster Bundle (6 Packs)', sku: '10-10740-108' },
+    fetch: async url => {
+      seenUrls.push(url);
+      if (url.startsWith('https://www.gamestop.com/search/')) return new Response('<html><body>No server results</body></html>');
+      if (url.startsWith('https://mp-search-api.tcgplayer.com/v1/search/request')) {
+        return Response.json({ results: [{ results: sampleHits }] });
+      }
+      if (url === 'https://tcgplayer-cdn.tcgplayer.com/product/735066_in_400x400.jpg') {
+        return new Response(Buffer.from(png.split(',')[1], 'base64'), { headers: { 'content-type': 'image/png' } });
+      }
+      throw new Error('Unexpected URL: ' + url);
+    }
+  });
+  assert.equal(found.photo, png);
+  assert.equal(found.exact, true);
+  assert.doesNotMatch(seenUrls.join(' '), /10-10740-108/, 'Retailer SKU never leaks into catalog queries');
+});
+
+test('Discord embeds preserve allowlisted retailer thumbnails and parse plural multi-item Products fields', () => {
+  const channel = { id: '100000000000000001', name: 'checkouts', guildId: '100000000000000002' };
+  const [thumbEvent] = parseDiscordMessages({
+    id: '100000000000000010', channel_id: channel.id, timestamp: '2026-12-14T18:00:00Z', author: { bot: true },
+    embeds: [{
+      title: 'Successful Checkout!',
+      thumbnail: { url: 'https://target.scene7.com/is/image/Target/GUEST_example' },
+      fields: [{ name: 'Site', value: 'Target' }, { name: 'Order ID', value: '999888' }, { name: 'Product', value: 'Example booster bundle' }]
+    }]
+  }, channel);
+  assert.equal(thumbEvent.products[0].imageUrl, 'https://target.scene7.com/is/image/Target/GUEST_example');
+
+  const [multiEvent] = parseDiscordMessages({
+    id: '100000000000000011', channel_id: channel.id, timestamp: '2026-12-14T18:19:15Z', author: { bot: true },
+    embeds: [{
+      title: '**Successful Checkout!**',
+      fields: [
+        { name: 'Site', value: 'Pokemon Center US' },
+        { name: 'Order ID', value: '||P0043549371||' },
+        { name: 'Email', value: '||buyer@example.test||' },
+        { name: 'Products', value: '2x Pokemon TCG: Mega Evolution-Flowing Fists Pokemon Center Elite Trainer Box - 59.99\n1x Pokemon TCG: Mega Evolution-Flowing Fists Booster Display Box (36 Packs) - 161.64\n3x Pokemon TCG: Mega Evolution-Flowing Fists Booster Bundle (6 Packs) - 26.94' }
+      ]
+    }]
+  }, channel);
+  assert.equal(multiEvent.products.length, 3);
+  assert.deepEqual(multiEvent.products.map(p => p.quantity), [2, 1, 3]);
+  assert.deepEqual(multiEvent.products[0].unitPrice, { cents: 5999, currency: 'USD' });
 });

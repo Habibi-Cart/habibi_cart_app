@@ -114,8 +114,9 @@ test('pasted mailboxes trim whitespace, detect case-insensitive duplicates and s
 });
 test('email edits recalculate quantity and preserve unrelated settings while reporting downstream shortages', () => {
   let c = createProfileConfiguration('home'); c.names = { mode:'smart', gender:'masculine', firstName:'Daniel', lastName:'Zephyr', sameInitial:false }; c.shipping = shipping;
-  c = updateConfiguration(c, { section:'email', value:{mode:'paste', text:'one@example.com\ntwo@example.com'} });
-  assert.equal(c.quantity, 2); assert.deepEqual(c.shipping, shipping);
+  const twentyFive = Array.from({ length: 25 }, (_, i) => `p${i + 1}@example.com`).join('\n');
+  c = updateConfiguration(c, { section:'email', value:{mode:'paste', text:twentyFive} });
+  assert.equal(c.quantity, 25); assert.deepEqual(c.shipping, shipping);
   assert.match(configurationErrors(c,[group],[],[]).join(' '), /distinct surnames/);
 });
 test('curated names prioritize nicknames, spellings, and optional same-initial fallback with gender filtering', () => {

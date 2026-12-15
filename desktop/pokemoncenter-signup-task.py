@@ -9,7 +9,6 @@ visible manual handoff if any verification challenge appears.
 
 import argparse
 import ctypes
-from ctypes import wintypes
 from datetime import datetime
 import json
 import os
@@ -20,6 +19,11 @@ import sys
 import tempfile
 import threading
 import time
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:
+    wintypes = None
 
 try:
     if sys.platform != "darwin":
@@ -91,7 +95,18 @@ BROWSER_EXTRA_PREFS = {
 DIAG_DIR = Path(tempfile.gettempdir()) / "habibi-diag"
 
 
-def capture_failure_artifacts(browser_context, label="pokemoncenter"):
+def reveal_position(slot_index: int = 0) -> tuple[int, int]:
+    slot = max(0, int(slot_index or 0)) % 4
+    return (100 + slot * 52, 80 + slot * 40)
+
+
+def sanitize_diag_token(task_id: str | None = None) -> str:
+    raw = str(task_id or os.getpid())
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "", raw)[:16]
+    return cleaned or str(os.getpid())
+
+
+def capture_failure_artifacts(browser_context, label="pokemoncenter", task_id=None):
     """Save a screenshot + page URL of whatever was on screen when a task failed."""
     try:
         pages = [p for p in browser_context.pages if not p.is_closed()]
@@ -102,7 +117,8 @@ def capture_failure_artifacts(browser_context, label="pokemoncenter"):
     page = pages[-1]
     try:
         DIAG_DIR.mkdir(parents=True, exist_ok=True)
-        path = DIAG_DIR / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
+        token = sanitize_diag_token(task_id)
+        path = DIAG_DIR / f"{label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{token}.png"
         page.screenshot(path=str(path), full_page=False)
         report_status("diag", f"{path} | {(page.url or '').split('?')[0]}")
         return str(path)
@@ -131,11 +147,12 @@ def report_status(stage: str, message: str):
 
 
 class BrowserWindowController:
-    """Parks headed Firefox off-screen & off-taskbar on Windows while hidden, with instant Show Browser reveal."""
+    """Parks headed Firefox off-screen on Windows / hidden on macOS while hidden, with instant Show Browser reveal."""
 
-    def __init__(self, hide_initially: bool, show_signal_path: str | None = None):
+    def __init__(self, hide_initially: bool, show_signal_path: str | None = None, slot_index: int = 0):
         self.is_hidden = bool(hide_initially)
         self.show_signal_path = show_signal_path
+        self.slot_index = max(0, int(slot_index or 0))
         self._stop_event = threading.Event()
         self._thread = None
         self._managed_hwnds: set[int] = set()
@@ -143,7 +160,7 @@ class BrowserWindowController:
         self._root_pid = os.getpid()
 
     def start(self):
-        if sys.platform != "win32":
+        if sys.platform not in ("win32", "darwin"):
             return
         self._thread = threading.Thread(target=self._watch_loop, daemon=True)
         self._thread.start()
@@ -153,17 +170,60 @@ class BrowserWindowController:
         if self._thread is not None:
             self._thread.join(timeout=1.5)
 
-    def reveal(self):
+    def _darwin_set_visibility(self, visible: bool):
+        import subprocess
+        try:
+            out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True, timeout=2)
+            children: dict[int, list[int]] = {}
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    children.setdefault(int(parts[1]), []).append(int(parts[0]))
+            pids: list[int] = []
+            stack = [self._root_pid]
+            seen = {self._root_pid}
+            while stack:
+                pid = stack.pop()
+                for child in children.get(pid, ()):
+                    if child not in seen:
+                        seen.add(child)
+                        pids.append(child)
+                        stack.append(child)
+            if not pids:
+                return
+            x, y = reveal_position(self.slot_index)
+            pid_list = ",".join(str(p) for p in pids)
+            script = (
+                f'tell application "System Events"\n'
+                f'  repeat with p in (every application process whose unix id is in {{{pid_list}}})\n'
+                + (
+                    f'    set visible of p to true\n'
+                    f'    set frontmost of p to true\n'
+                    f'    try\n      set position of front window of p to {{{x}, {y}}}\n    end try\n'
+                    if visible
+                    else '    set visible of p to false\n'
+                )
+                + '  end repeat\nend tell'
+            )
+            subprocess.run(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except Exception:
+            pass
+
+    def reveal(self, force: bool = False):
         with self._lock:
             was_hidden = self.is_hidden
             self.is_hidden = False
             hwnds = list(self._managed_hwnds)
         if sys.platform == "win32":
-            if not hwnds:
-                hwnds = self._find_child_windows()
+            if not hwnds or force:
+                found = self._find_child_windows()
+                if found:
+                    hwnds = list(dict.fromkeys([*hwnds, *found]))
             for hwnd in hwnds:
                 self._show_hwnd(hwnd)
-        if was_hidden:
+        elif sys.platform == "darwin":
+            self._darwin_set_visibility(True)
+        if was_hidden or force:
             report_status("browser_shown", "Browser window opened on screen.")
 
     def _descendant_pids(self) -> set[int]:
@@ -257,36 +317,55 @@ class BrowserWindowController:
         GWL_EXSTYLE = -20
         WS_EX_TOOLWINDOW = 0x00000080
         WS_EX_APPWINDOW = 0x00040000
+        SW_HIDE = 0
+        SW_SHOWNORMAL = 1
         SW_RESTORE = 9
+        HWND_TOPMOST = -1
+        HWND_NOTOPMOST = -2
         SWP_NOSIZE = 0x0001
         SWP_SHOWWINDOW = 0x0040
         SWP_FRAMECHANGED = 0x0020
 
+        x, y = reveal_position(self.slot_index)
         ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         new_style = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
         if new_style != ex_style:
+            user32.ShowWindow(hwnd, SW_HIDE)
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        user32.ShowWindow(hwnd, SW_SHOWNORMAL)
         user32.ShowWindow(hwnd, SW_RESTORE)
         user32.SetWindowPos(
-            hwnd, 0, 100, 80, 0, 0,
+            hwnd, HWND_TOPMOST, x, y, 0, 0,
             SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         )
+        user32.SetWindowPos(
+            hwnd, HWND_NOTOPMOST, x, y, 0, 0,
+            SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        )
+        user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
 
     def _watch_loop(self):
         while not self._stop_event.is_set():
             try:
-                if self.is_hidden and self.show_signal_path and Path(self.show_signal_path).exists():
-                    self.reveal()
+                if self.show_signal_path and Path(self.show_signal_path).exists():
+                    try:
+                        Path(self.show_signal_path).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    self.reveal(force=True)
                 if self.is_hidden:
-                    hwnds = self._find_child_windows()
-                    with self._lock:
-                        for hwnd in hwnds:
-                            self._managed_hwnds.add(hwnd)
-                        should_hide = self.is_hidden
-                    if should_hide:
-                        for hwnd in hwnds:
-                            self._hide_hwnd(hwnd)
+                    if sys.platform == "win32":
+                        hwnds = self._find_child_windows()
+                        with self._lock:
+                            for hwnd in hwnds:
+                                self._managed_hwnds.add(hwnd)
+                            should_hide = self.is_hidden
+                        if should_hide:
+                            for hwnd in hwnds:
+                                self._hide_hwnd(hwnd)
+                    elif sys.platform == "darwin":
+                        self._darwin_set_visibility(False)
             except Exception:
                 pass
             self._stop_event.wait(0.08 if self.is_hidden else 0.35)
@@ -710,6 +789,8 @@ def run_pokemoncenter_signup(config: dict):
     headless = bool(config.get("headless", True))
     warmup_enabled = config.get("warmupEnabled", True) is not False
     show_signal_path = config.get("showBrowserSignalPath")
+    task_id = config.get("taskId")
+    slot_index = max(0, int(config.get("slotIndex") or 0))
 
     proxy_config = parse_proxy(proxy_raw) if proxy_raw else None
     report_status(
@@ -719,7 +800,7 @@ def run_pokemoncenter_signup(config: dict):
         f" | Hidden: {headless}",
     )
 
-    window_ctrl = BrowserWindowController(hide_initially=headless, show_signal_path=show_signal_path)
+    window_ctrl = BrowserWindowController(hide_initially=headless, show_signal_path=show_signal_path, slot_index=slot_index)
 
     def execute_in_context(browser_context):
         page = browser_context.new_page()
@@ -727,7 +808,15 @@ def run_pokemoncenter_signup(config: dict):
 
         # Step 1: Load Pokemon Center homepage
         report_status("landing", "Step 1/5: Navigating to https://www.pokemoncenter.com/ ...")
-        page.goto("https://www.pokemoncenter.com/", wait_until="domcontentloaded", timeout=60000)
+        try:
+            page.goto("https://www.pokemoncenter.com/", wait_until="domcontentloaded", timeout=60000)
+        except Exception as nav_err:
+            lowered = f"{type(nav_err).__name__}: {nav_err}".lower()
+            if proxy_config is not None and "closed" not in lowered:
+                raise RuntimeError(
+                    f"Proxy initial site load failed ({proxy_config['server']}): {type(nav_err).__name__}: {nav_err}"
+                ) from nav_err
+            raise
         time.sleep(random.uniform(1.4, 2.8) * _SESSION_PACE["speed"])
         wait_for_manual_challenge(page, window_ctrl, "Step 1/5 (Landing)")
 
@@ -830,7 +919,7 @@ def run_pokemoncenter_signup(config: dict):
             raise RuntimeError("Neither invisible_playwright nor playwright is installed in the signup runtime.")
         report_status("browser_launch", "Launching Firefox browser for Pokemon Center signup...")
         with sync_playwright() as p:
-            launch_args = {"headless": bool(headless) if sys.platform != "win32" else False, "firefox_user_prefs": BROWSER_EXTRA_PREFS}
+            launch_args = {"headless": False if sys.platform in ("win32", "darwin") else bool(headless), "firefox_user_prefs": BROWSER_EXTRA_PREFS}
             if proxy_config:
                 launch_args["proxy"] = proxy_config
             browser = p.firefox.launch(**launch_args)
@@ -842,7 +931,7 @@ def run_pokemoncenter_signup(config: dict):
                 try:
                     execute_in_context(ctx)
                 except Exception:
-                    capture_failure_artifacts(ctx, "pokemoncenter")
+                    capture_failure_artifacts(ctx, "pokemoncenter", task_id=task_id)
                     raise
             finally:
                 browser.close()
@@ -869,7 +958,7 @@ def run_pokemoncenter_signup(config: dict):
                 try:
                     execute_in_context(ctx)
                 except Exception:
-                    capture_failure_artifacts(ctx, "pokemoncenter")
+                    capture_failure_artifacts(ctx, "pokemoncenter", task_id=task_id)
                     raise
             finally:
                 ctx_mgr.__exit__(None, None, None)
@@ -881,14 +970,24 @@ def run_pokemoncenter_signup(config: dict):
 
 def main():
     parser = argparse.ArgumentParser(description="Pokemon Center Email Updates signup worker")
-    parser.add_argument("--config", required=True, help="Path to JSON task configuration file")
+    parser.add_argument("--config", help="Path to JSON task configuration file")
     args = parser.parse_args()
 
-    try:
-        config = json.loads(Path(args.config).read_text(encoding="utf-8"))
-    except Exception as exc:
-        report_status("error", f"Could not read config file: {exc}")
-        sys.exit(1)
+    config = {}
+    if args.config and Path(args.config).exists():
+        try:
+            config = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        except Exception as exc:
+            report_status("error", f"Could not read config file: {exc}")
+            sys.exit(1)
+    elif not sys.stdin.isatty():
+        try:
+            data = sys.stdin.read().strip()
+            if data:
+                config = json.loads(data)
+        except Exception as exc:
+            report_status("error", f"Could not parse stdin JSON: {exc}")
+            sys.exit(1)
 
     if not config or not config.get("email"):
         report_status("error", "No task configuration provided.")

@@ -1,17 +1,21 @@
 import { useRef, useState } from 'react';
 import { Copy, Download, Eye, EyeOff, Search, Trash2, Upload, X } from 'lucide-react';
 import type { SavedList } from '../../types';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { emailListErrors, formatAccount, parseAccounts, type EmailAccount } from '../../utils/quickGeneration';
 import { emailFileText, listAccounts } from '../../utils/savedLibrary';
-import { downloadFile } from '../../utils/profileExport';
+import { saveExportFile } from '../../utils/profileExport';
 import { useDialogAccessibility } from '../profiles/useDialogAccessibility';
 
 const tool = 'inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40';
 
 /** Every email in a saved list, passwords hidden until shown. Actions apply to the ticked emails, or else to the ones shown. */
 export function EmailListDialog({ list, onClose }: { list: SavedList; onClose: () => void }) {
-  const { updateSavedList, showToast } = useProfileStore();
+  const { updateSavedList, showToast } = useProfileStore(useShallow(s => ({
+    updateSavedList: s.updateSavedList,
+    showToast: s.showToast
+  })));
   const dialog = useDialogAccessibility(onClose);
   const input = useRef<HTMLInputElement>(null);
   const accounts = listAccounts(list);
@@ -76,7 +80,7 @@ export function EmailListDialog({ list, onClose }: { list: SavedList; onClose: (
         </div>
         <button type="button" className={tool} disabled={!target.length} onClick={() => copy(target.map(a => a.email).join('\n'), `Copied ${target.length} email${target.length === 1 ? '' : 's'}.`)}><Copy className="h-3 w-3" />Copy emails ({scope})</button>
         <button type="button" className={tool} disabled={!target.length} onClick={() => copy(target.map(formatAccount).join('\n'), `Copied ${target.length} email:password line${target.length === 1 ? '' : 's'}.`)}><Copy className="h-3 w-3" />Copy email:password ({scope})</button>
-        <button type="button" className={tool} disabled={!target.length} onClick={() => downloadFile(target.map(formatAccount).join('\r\n') + '\r\n', `${list.name.replace(/[^\w -]+/g, '').trim() || 'emails'}.txt`, 'text/plain')}><Download className="h-3 w-3" />Export ({scope})</button>
+        <button type="button" className={tool} disabled={!target.length} onClick={() => { const fname = `${list.name.replace(/[^\w -]+/g, '').trim() || 'emails'}.txt`; void saveExportFile(target.map(formatAccount).join('\r\n') + '\r\n', fname, 'text/plain', 'Export saved emails').then(res => { if (!res.canceled) showToast(`Exported ${target.length} email${target.length === 1 ? '' : 's'} to ${res.filename || fname}.`); }).catch(err => showToast(err instanceof Error ? err.message : 'Export failed.')); }}><Download className="h-3 w-3" />Export ({scope})</button>
         <button type="button" className={tool} onClick={() => input.current?.click()}><Upload className="h-3 w-3" />Import</button>
         <input ref={input} type="file" aria-label="Import emails into this list" accept=".txt,.csv,text/plain,text/csv" className="sr-only" onChange={e => void importFile(e.target.files?.[0])} />
         <button type="button" className={tool} disabled={!selected.size} onClick={removeSelected}><Trash2 className="h-3 w-3" />Remove selected</button>

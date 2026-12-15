@@ -222,8 +222,9 @@ const BulkEditForm: React.FC = () => {
                   </span>
                 </button>
                 {tool.id === 'name' && on && <div className="mt-2 flex rounded-lg bg-white/70 p-0.5 dark:bg-slate-800">
+                  <button type="button" className={segment(nameJigStyle === 'smart')} onClick={() => setNameJigStyle('smart')} title="Daniel → Dan, Danny, David, Derek; surname swaps to same initial">Smart</button>
                   <button type="button" className={segment(nameJigStyle === 'family')} onClick={() => setNameJigStyle('family')} title="Daniel → Dan, Danny; surname swaps to same initial">Nicknames</button>
-                  <button type="button" className={segment(nameJigStyle === 'initial')} onClick={() => setNameJigStyle('initial')} title="Dan Hatab → Darnold Harrison">Same initials</button>
+                  <button type="button" className={segment(nameJigStyle === 'initial')} onClick={() => setNameJigStyle('initial')} title="Dan Hatab → David Harrison">Same initials</button>
                 </div>}
               </div>;
             })}

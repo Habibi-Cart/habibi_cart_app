@@ -14,14 +14,27 @@ import {
   Wifi,
   RotateCw,
   Upload,
-  Phone, LayoutGrid, List, Columns3, Ellipsis
+  Phone, LayoutGrid, List, Columns3, Ellipsis, RotateCcw, AlertTriangle
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { CardReference } from '../../types';
 import { CvvField } from './CvvField';
 import { ShippingConfigurationFields } from '../profiles/ProfileCreationWizard';
 import type { ShippingFields } from '../../utils/shippingValidation';
-import { billingFields as billingFromCard, buildCardFromForm, emptyCardBilling as emptyBilling } from '../../utils/cardForm';
+import {
+  billingFields as billingFromCard,
+  buildCardFromForm,
+  cardExpiryWarning,
+  defaultExpiryYear,
+  emptyCardBilling as emptyBilling,
+  expiryYearOptions,
+  findDuplicateVaultCard,
+  isCardExpired,
+  isValidCardNumber,
+  type CardDuplicateMatch
+} from '../../utils/cardForm';
+import { savedAddressCardIds } from '../../utils/addressCardAssignments';
 import { CardVaultImport } from './CardVaultImport';
 import { useContextMenu } from '../common/ContextMenu';
 import { AccessibleDialog } from '../common/AccessibleDialog';
@@ -52,12 +65,28 @@ export const CardVaultView: React.FC = () => {
   const {
     cards,
     profiles,
+    savedAddresses,
+    history,
     addCard,
     updateCard,
     deleteCard,
-    setAssignCardModalOpen
-  } = useProfileStore();
+    undo,
+    setAssignCardModalOpen,
+    showToast
+  } = useProfileStore(useShallow(s => ({
+    cards: s.cards,
+    profiles: s.profiles,
+    savedAddresses: s.savedAddresses,
+    history: s.history,
+    addCard: s.addCard,
+    updateCard: s.updateCard,
+    deleteCard: s.deleteCard,
+    undo: s.undo,
+    setAssignCardModalOpen: s.setAssignCardModalOpen,
+    showToast: s.showToast
+  })));
   const [importOpen, setImportOpen] = useState(false);
+  const [deletingCard, setDeletingCard] = useState<CardReference | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [initialDisplay] = useState(readDisplayPreferences);
@@ -88,24 +117,38 @@ export const CardVaultView: React.FC = () => {
   const [brand, setBrand] = useState<'Visa' | 'Mastercard' | 'Amex' | 'Discover' | 'Other'>('Visa');
   const [cardNumber, setCardNumber] = useState('');
   const [cvv, setCvv] = useState('');
+  const [cardNumberDirty, setCardNumberDirty] = useState(false);
+  const [cvvDirty, setCvvDirty] = useState(false);
+  const [duplicateMatch, setDuplicateMatch] = useState<CardDuplicateMatch | null>(null);
   const [showNumber, setShowNumber] = useState(false);
   const [formError, setFormError] = useState('');
   const [saving, setSaving] = useState(false);
   const [revealing, setRevealing] = useState(false);
   const [expirationMonth, setExpirationMonth] = useState('08');
-  const [expirationYear, setExpirationYear] = useState('2028');
+  const [expirationYear, setExpirationYear] = useState(() => defaultExpiryYear());
   const [notes, setNotes] = useState('');
   const [addBilling, setAddBilling] = useState(false);
   const [billing, setBilling] = useState<ShippingFields>(emptyBilling);
 
   const requestId = useRef(0);
-  useEffect(() => () => { requestId.current++; }, []);
+  const revealedNumberRef = useRef('');
+  const revealedCvvRef = useRef('');
+  useEffect(() => () => {
+    requestId.current++;
+    revealedNumberRef.current = '';
+    revealedCvvRef.current = '';
+  }, []);
 
   const closeModal = () => {
     requestId.current++;
+    revealedNumberRef.current = '';
+    revealedCvvRef.current = '';
     setModalOpen(false);
     setCardNumber('');
     setCvv('');
+    setCardNumberDirty(false);
+    setCvvDirty(false);
+    setDuplicateMatch(null);
     setShowNumber(false);
     setFormError('');
     setRevealing(false);
@@ -118,13 +161,18 @@ export const CardVaultView: React.FC = () => {
     setCardholderName('');
     setBrand('Visa');
     requestId.current++;
+    revealedNumberRef.current = '';
+    revealedCvvRef.current = '';
     setCardNumber('');
     setCvv('');
+    setCardNumberDirty(false);
+    setCvvDirty(false);
+    setDuplicateMatch(null);
     setShowNumber(false);
     setFormError('');
     setRevealing(false);
     setExpirationMonth('08');
-    setExpirationYear('2028');
+    setExpirationYear(defaultExpiryYear());
     setNotes('');
     setAddBilling(false);
     setBilling(emptyBilling);
@@ -137,8 +185,13 @@ export const CardVaultView: React.FC = () => {
     setCardholderName(card.cardholderName);
     setBrand(card.brand);
     requestId.current++;
+    revealedNumberRef.current = '';
+    revealedCvvRef.current = '';
     setCardNumber('');
     setCvv('');
+    setCardNumberDirty(false);
+    setCvvDirty(false);
+    setDuplicateMatch(null);
     setShowNumber(false);
     setFormError('');
     setRevealing(false);
@@ -163,7 +216,9 @@ export const CardVaultView: React.FC = () => {
         const result = await window.desktopApp?.decryptCardNumber(editingCard.encryptedCardNumber);
         if (currentRequest !== requestId.current) return;
         if (!result?.value) throw new Error(result?.error || 'Could not unlock saved number.');
+        revealedNumberRef.current = result.value.replace(/\D/g, '');
         setCardNumber(result.value);
+        setCardNumberDirty(false);
         setShowNumber(true);
       } catch (error) {
         if (currentRequest === requestId.current) setFormError((error as Error).message);
@@ -175,7 +230,7 @@ export const CardVaultView: React.FC = () => {
     }
   };
 
-  const handleSave = async () => {
+  const handleSave = async (allowDuplicate = false) => {
     if (saving || revealing) return;
     setFormError('');
     if (!nickname.trim()) {
@@ -185,8 +240,30 @@ export const CardVaultView: React.FC = () => {
     const currentRequest = requestId.current;
     setSaving(true);
     try {
-      const values = await buildCardFromForm({ nickname, cardholderName, brand, cardNumber, cvv, expirationMonth, expirationYear, notes, addBilling, billing }, editingCard);
+      const cardNumberUnchanged = !!editingCard && (
+        !cardNumberDirty ||
+        (!!revealedNumberRef.current && cardNumber.replace(/\D/g, '') === revealedNumberRef.current)
+      );
+      const cvvUnchanged = !!editingCard && (
+        !cvvDirty ||
+        (!!revealedCvvRef.current && cvv === revealedCvvRef.current)
+      );
+      const effectiveCardNumber = cardNumberUnchanged ? '' : cardNumber;
+      const effectiveCvv = cvvUnchanged ? '' : cvv;
+      const values = await buildCardFromForm(
+        { nickname, cardholderName, brand, cardNumber: effectiveCardNumber, cvv: effectiveCvv, expirationMonth, expirationYear, notes, addBilling, billing },
+        editingCard
+      );
       if (currentRequest !== requestId.current) return;
+      const shouldCheckDuplicate = !allowDuplicate && (!editingCard || effectiveCardNumber.replace(/\D/g, '').length > 0);
+      if (shouldCheckDuplicate) {
+        const duplicate = await findDuplicateVaultCard(values, cards, editingCard?.id);
+        if (currentRequest !== requestId.current) return;
+        if (duplicate) {
+          setDuplicateMatch(duplicate);
+          return;
+        }
+      }
       if (editingCard) updateCard(editingCard.id, values);
       else addCard(values);
 
@@ -267,8 +344,21 @@ export const CardVaultView: React.FC = () => {
   useEffect(() => setCardPage(page => Math.min(page, totalPages)), [totalPages]);
 
   const billingValue = (card: CardReference, column: string) => column === 'name' ? card.cardholderName : column === 'address' ? [card.billing?.address1,card.billing?.address2].filter(Boolean).join(', ') : column === 'city' ? [card.billing?.city,card.billing?.state,card.billing?.zip].filter(Boolean).join(', ') : column === 'country' ? card.billing?.country : card.billing?.phone;
-  const cardMenu = (event:React.MouseEvent,card:CardReference)=>context.open(event,[{ label:'View billing info',icon:MapPin,onSelect:()=>setBillingInfo(card) },{label:'Edit card',icon:Edit2,onSelect:()=>openEdit(card)},{label:'Delete card',icon:Trash2,danger:true,onSelect:()=>{if(window.confirm(`Delete saved card "${card.nickname}"?`))deleteCard(card.id);}}]);
+  const cardMenu = (event:React.MouseEvent,card:CardReference)=>context.open(event,[{ label:'View billing info',icon:MapPin,onSelect:()=>setBillingInfo(card) },{label:'Edit card',icon:Edit2,onSelect:()=>openEdit(card)},{label:'Delete card',icon:Trash2,danger:true,onSelect:()=>setDeletingCard(card)}]);
   const totalAssigned = profiles.filter(p => !!p.cardId).length;
+  const expiredCount = cards.filter(c => isCardExpired(c.expirationMonth, c.expirationYear)).length;
+  const deletingLinkedProfiles = deletingCard ? profiles.filter(p => p.cardId === deletingCard.id).length : 0;
+  const deletingLinkedAddresses = deletingCard ? savedAddresses.filter(a => savedAddressCardIds(a.cardAssignment).includes(deletingCard.id)).length : 0;
+  const confirmDeleteCard = () => {
+    if (!deletingCard) return;
+    const deleted = deletingCard;
+    deleteCard(deleted.id);
+    setDeletingCard(null);
+    showToast(`Deleted "${deleted.nickname}". Use Undo to restore.`);
+  };
+  const modalExpiryWarning = cardExpiryWarning(expirationMonth, expirationYear);
+  const numberDigits = cardNumber.replace(/\D/g, '');
+  const showLuhnHint = (!editingCard || cardNumberDirty) && numberDigits.length >= 12 && !isValidCardNumber(numberDigits);
 
   return (
     <div className="hc-vault-workspace flex-1 min-h-0 flex flex-col overflow-y-auto p-5 gap-4">
@@ -283,11 +373,22 @@ export const CardVaultView: React.FC = () => {
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            {cards.length} saved cards · {totalAssigned} linked profiles · {window.desktopApp ? 'On-device vault' : 'Card references'}
+            {cards.length} saved cards · {totalAssigned} linked profiles{expiredCount > 0 ? <span className="text-amber-600 dark:text-amber-400 font-medium"> · {expiredCount} expired</span> : null} · {window.desktopApp ? 'On-device vault' : 'Card references'}
           </p>
         </div>
 
         <div className="flex items-center gap-2.5">
+          {history.length > 0 && (
+            <button
+              type="button"
+              onClick={() => { const desc = history[history.length - 1]?.description; undo(); showToast(desc ? `Undid: ${desc}` : 'Undid last change.'); }}
+              title={`Undo: ${history[history.length - 1]?.description || 'last change'}`}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 shadow-2xs transition-colors"
+            >
+              <RotateCcw className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+              <span>Undo</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setAssignCardModalOpen(true)}
@@ -373,12 +474,13 @@ export const CardVaultView: React.FC = () => {
           )}
         </div>
       ) : vaultView==='list' ? (
-        <div className="hc-vault-table-wrap"><table className="hc-vault-table" aria-label="Saved cards"><thead><tr>{['Card name','Cardholder','Brand','Card ending','Expiration'].map(label=><th key={label}>{label}</th>)}{billingOptions.filter(([key])=>billingColumns.includes(key)).map(([key,label])=><th key={key}>{label}</th>)}<th><span className="sr-only">Actions</span></th></tr></thead><tbody>{displayedCards.map(card=><tr key={card.id} onContextMenu={e=>cardMenu(e,card)}><td><button type="button" className="font-semibold hover:underline" onClick={()=>setBillingInfo(card)}>{card.nickname}</button></td><td>{card.cardholderName||'—'}</td><td>{card.brand}</td><td className="font-mono">{card.last4?'•••• '+card.last4:'—'}</td><td>{card.expirationMonth}/{card.expirationYear?.slice(-2)}</td>{billingOptions.filter(([key])=>billingColumns.includes(key)).map(([key])=><td key={key}>{billingValue(card,key)||'—'}</td>)}<td><button type="button" className="hc-icon" aria-label={'Actions for '+card.nickname} onClick={e=>cardMenu(e,card)}><Ellipsis size={17}/></button></td></tr>)}</tbody></table></div>
+        <div className="hc-vault-table-wrap"><table className="hc-vault-table" aria-label="Saved cards"><thead><tr>{['Card name','Cardholder','Brand','Card ending','Expiration'].map(label=><th key={label}>{label}</th>)}{billingOptions.filter(([key])=>billingColumns.includes(key)).map(([key,label])=><th key={key}>{label}</th>)}<th><span className="sr-only">Actions</span></th></tr></thead><tbody>{displayedCards.map(card=>{const expired=isCardExpired(card.expirationMonth,card.expirationYear);return <tr key={card.id} onContextMenu={e=>cardMenu(e,card)}><td><button type="button" className="font-semibold hover:underline" onClick={()=>setBillingInfo(card)}>{card.nickname}</button></td><td>{card.cardholderName||'—'}</td><td>{card.brand}</td><td className="font-mono">{card.last4?'•••• '+card.last4:'—'}</td><td><span className={expired?'text-amber-600 dark:text-amber-400 font-semibold':undefined}>{card.expirationMonth}/{card.expirationYear?.slice(-2)}</span>{expired&&<span className="ml-1.5 inline-flex items-center rounded-full bg-amber-100 dark:bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">Expired</span>}</td>{billingOptions.filter(([key])=>billingColumns.includes(key)).map(([key])=><td key={key}>{billingValue(card,key)||'—'}</td>)}<td><button type="button" className="hc-icon" aria-label={'Actions for '+card.nickname} onClick={e=>cardMenu(e,card)}><Ellipsis size={17}/></button></td></tr>;})}</tbody></table></div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
           {displayedCards.map(card => {
             const assignedProfiles = profiles.filter(p => p.cardId === card.id);
             const style = getBrandCardStyle(card.brand);
+            const expired = isCardExpired(card.expirationMonth, card.expirationYear);
 
             const flipped = flippedIds.has(card.id);
             const face: React.CSSProperties = { backfaceVisibility: 'hidden', WebkitBackfaceVisibility: 'hidden' };
@@ -402,7 +504,7 @@ export const CardVaultView: React.FC = () => {
               >
                 <div className="hc-vault-face-top"><div className="hc-vault-chip" aria-hidden="true"/><strong>{style.tag}</strong></div>
                 <div className="hc-vault-face-number"><span>•••• •••• ••••</span> {card.last4 || '••••'}</div>
-                <div className="hc-vault-face-bottom"><div><small>Cardholder</small><strong>{card.cardholderName || 'CARDHOLDER'}</strong></div><div><small>Expires</small><strong>{card.expirationMonth}/{card.expirationYear.slice(-2)}</strong></div><button type="button" title="Show billing (back of card)" aria-label={`Show billing for ${card.nickname}`} tabIndex={flipped?-1:0} onClick={event=>{stop(event);toggleFlip(card.id)}}><RotateCw size={13}/> Flip</button></div>
+                <div className="hc-vault-face-bottom"><div><small>Cardholder</small><strong>{card.cardholderName || 'CARDHOLDER'}</strong></div><div><small>{expired ? 'Expired' : 'Expires'}</small><strong className={expired ? 'text-amber-300' : undefined}>{card.expirationMonth}/{card.expirationYear.slice(-2)}</strong></div><button type="button" title="Show billing (back of card)" aria-label={`Show billing for ${card.nickname}`} tabIndex={flipped?-1:0} onClick={event=>{stop(event);toggleFlip(card.id)}}><RotateCw size={13}/> Flip</button></div>
 
                 {/* Inline Assigned Profiles Drawer */}
                 {viewAssignmentsCardId === card.id && (
@@ -490,7 +592,7 @@ export const CardVaultView: React.FC = () => {
               </div>
               </div>
               </div>
-              <div className="hc-vault-card-caption"><div className="hc-vault-caption-text"><strong>{card.nickname}</strong><small>{card.brand} · •••• {card.last4||'—'}{card.billing?' · Billing saved':''}</small><button type="button" className="hc-vault-linked" onClick={()=>{if(flipped)toggleFlip(card.id);setViewAssignmentsCardId(viewAssignmentsCardId===card.id?null:card.id)}}>{assignedProfiles.length} linked profile{assignedProfiles.length===1?'':'s'}{groupsUsing>1?' · '+groupsUsing+' groups':''}</button></div><button type="button" className="hc-icon" aria-label={'Actions for '+card.nickname} onClick={e=>cardMenu(e,card)}><Ellipsis size={16}/></button></div>
+              <div className="hc-vault-card-caption"><div className="hc-vault-caption-text"><strong>{card.nickname}</strong><small>{card.brand} · •••• {card.last4||'—'}{card.billing?' · Billing saved':''}{expired ? ' · Expired' : ''}</small><button type="button" className="hc-vault-linked" onClick={()=>{if(flipped)toggleFlip(card.id);setViewAssignmentsCardId(viewAssignmentsCardId===card.id?null:card.id)}}>{assignedProfiles.length} linked profile{assignedProfiles.length===1?'':'s'}{groupsUsing>1?' · '+groupsUsing+' groups':''}</button></div><button type="button" className="hc-icon" aria-label={'Actions for '+card.nickname} onClick={e=>cardMenu(e,card)}><Ellipsis size={16}/></button></div>
               </div>
             );
           })}
@@ -501,10 +603,36 @@ export const CardVaultView: React.FC = () => {
       {filteredCards.length>0&&<div className="hc-vault-pagination"><span>Showing {(visiblePage-1)*pageSize+1}–{Math.min(visiblePage*pageSize,filteredCards.length)} of {filteredCards.length}</span><div><button className="hc-button" disabled={visiblePage===1} onClick={()=>setCardPage(visiblePage-1)}>Previous</button><span>Page {visiblePage} of {totalPages}</span><button className="hc-button" disabled={visiblePage===totalPages} onClick={()=>setCardPage(visiblePage+1)}>Next</button></div></div>}
       {billingInfo&&<AccessibleDialog label="Billing information" onClose={()=>setBillingInfo(null)} className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"><div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-5 w-full max-w-md space-y-3 max-h-[90vh] overflow-y-auto"><div className="flex justify-between items-center"><h2 className="font-semibold">Billing information · {billingInfo.nickname}</h2><button data-dialog-focus className="hc-icon" aria-label="Close billing information" onClick={()=>setBillingInfo(null)}><X size={18}/></button></div><dl className="space-y-2">{billingOptions.map(([key,label])=><div key={key} className="flex justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-2 text-xs"><dt className="text-slate-500 dark:text-slate-400">{label}</dt><dd className="text-right break-words">{billingValue(billingInfo,key)||'—'}</dd></div>)}</dl><button className="hc-button" onClick={()=>setBillingInfo(null)}>Close</button></div></AccessibleDialog>}
       {columnsOpen&&<AccessibleDialog label="Choose card columns" onClose={()=>setColumnsOpen(false)} className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"><div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-5 w-full max-w-sm space-y-3 max-h-[90vh] overflow-y-auto"><h2 className="font-semibold">Choose billing columns</h2><p className="text-xs text-slate-500">Select additional billing fields to show in List view.</p>{billingOptions.map(([key,label])=><label key={key} className="flex items-center gap-2 text-sm"><input data-dialog-focus={key==='name'?'':undefined} type="checkbox" checked={billingColumns.includes(key)} onChange={e=>setBillingColumns(prev=>e.target.checked?[...prev,key]:prev.filter(v=>v!==key))}/>{label}</label>)}<button className="hc-button" onClick={()=>setColumnsOpen(false)}>Done</button></div></AccessibleDialog>}
+      {deletingCard && (
+        <AccessibleDialog label="Delete saved card" onClose={() => setDeletingCard(null)} className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl text-slate-900 dark:text-slate-100 overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 px-5 py-4 bg-slate-50/50 dark:bg-slate-800/50">
+              <h3 className="font-semibold text-sm flex items-center gap-2 text-rose-600 dark:text-rose-400"><Trash2 className="h-4 w-4" />Delete saved card</h3>
+              <button type="button" aria-label="Close" onClick={() => setDeletingCard(null)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-700/60"><X className="h-4 w-4" /></button>
+            </div>
+            <div className="p-5 space-y-3 text-xs text-slate-600 dark:text-slate-300">
+              <p>Delete <strong className="text-slate-900 dark:text-slate-100">{deletingCard.nickname}</strong> ({deletingCard.brand} · •••• {deletingCard.last4 || '—'})?</p>
+              {(deletingLinkedProfiles > 0 || deletingLinkedAddresses > 0) ? (
+                <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-1 text-amber-800 dark:text-amber-300">
+                  {deletingLinkedProfiles > 0 && <p><strong>{deletingLinkedProfiles} linked profile{deletingLinkedProfiles === 1 ? '' : 's'}</strong> will be unbound and marked Incomplete.</p>}
+                  {deletingLinkedAddresses > 0 && <p><strong>{deletingLinkedAddresses} saved address default{deletingLinkedAddresses === 1 ? '' : 's'}</strong> reference this card and will mark it as unavailable.</p>}
+                </div>
+              ) : (
+                <p className="text-slate-500 dark:text-slate-400">No profiles or saved address defaults are linked to this card.</p>
+              )}
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">You can use Undo in Card Vault right after deleting to restore the card and its profile links.</p>
+            </div>
+            <div className="flex items-center justify-end gap-2.5 border-t border-slate-100 dark:border-slate-800 px-5 py-3.5 bg-slate-50/50 dark:bg-slate-800/50">
+              <button type="button" data-dialog-focus onClick={() => setDeletingCard(null)} className="px-3.5 py-1.5 text-xs font-medium rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-700/60">Cancel</button>
+              <button type="button" onClick={confirmDeleteCard} className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-rose-600 hover:bg-rose-700 text-white shadow-xs">Delete Card</button>
+            </div>
+          </div>
+        </AccessibleDialog>
+      )}
 
       {/* Add / Edit Card Modal */}
       {modalOpen && (
-        <div role="dialog" aria-modal="true" aria-label={editingCard ? 'Edit Payment Card' : 'Add Card to Vault'} className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
+        <AccessibleDialog label={editingCard ? 'Edit Payment Card' : 'Add Card to Vault'} onClose={closeModal} className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
           <div className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl text-slate-900 dark:text-slate-100 overflow-hidden animate-in fade-in zoom-in-95">
             {/* Modal Header */}
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 px-5 py-4 bg-slate-50/50 dark:bg-slate-800/50">
@@ -529,6 +657,17 @@ export const CardVaultView: React.FC = () => {
                 <div role="alert" className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 p-3 text-xs text-rose-700 dark:text-rose-400 flex items-center gap-2">
                   <X className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
                   <span>{formError}</span>
+                </div>
+              )}
+              {duplicateMatch && (
+                <div role="status" className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2">
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    {duplicateMatch.exact
+                      ? `This exact card number is already saved as "${duplicateMatch.card.nickname}" (•••• ${duplicateMatch.card.last4}).`
+                      : `A saved card ("${duplicateMatch.card.nickname}" · ${duplicateMatch.card.brand} •••• ${duplicateMatch.card.last4}, exp ${duplicateMatch.card.expirationMonth}/${duplicateMatch.card.expirationYear}) looks like a duplicate.`}{' '}
+                    Click <strong>{editingCard ? 'Save Anyway' : 'Add Anyway'}</strong> to confirm or cancel.
+                  </span>
                 </div>
               )}
 
@@ -568,7 +707,7 @@ export const CardVaultView: React.FC = () => {
                   <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Brand</label>
                   <select
                     value={brand}
-                    onChange={e => setBrand(e.target.value as any)}
+                    onChange={e => { setBrand(e.target.value as CardReference['brand']); setDuplicateMatch(null); }}
                     className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 focus:outline-none focus:ring-1 focus:ring-indigo-500"
                   >
                     <option value="Visa">Visa</option>
@@ -614,10 +753,13 @@ export const CardVaultView: React.FC = () => {
                   aria-label="Card Number"
                   autoComplete="off"
                   value={cardNumber}
-                  onChange={e => setCardNumber(e.target.value)}
+                  onChange={e => { setCardNumber(e.target.value); setCardNumberDirty(true); setDuplicateMatch(null); }}
                   placeholder={editingCard?.last4 ? `Saved ending in ${editingCard.last4} (enter to replace)` : 'Full 16 digits or 4 digits reference'}
                   className="w-full px-3 py-1.5 font-mono text-xs rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 focus:outline-none focus:ring-1 focus:ring-indigo-500"
                 />
+                {showLuhnHint && (
+                  <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">Card number fails check-digit validation. Double-check the digits.</p>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-3 text-xs">
@@ -625,7 +767,7 @@ export const CardVaultView: React.FC = () => {
                   <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Exp Month</label>
                   <select
                     value={expirationMonth}
-                    onChange={e => setExpirationMonth(e.target.value)}
+                    onChange={e => { setExpirationMonth(e.target.value); setDuplicateMatch(null); }}
                     className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 font-mono focus:outline-none focus:ring-1 focus:ring-indigo-500"
                   >
                     {Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(2, '0')).map(m => (
@@ -638,17 +780,36 @@ export const CardVaultView: React.FC = () => {
                   <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Exp Year</label>
                   <select
                     value={expirationYear}
-                    onChange={e => setExpirationYear(e.target.value)}
+                    onChange={e => { setExpirationYear(e.target.value); setDuplicateMatch(null); }}
                     className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 font-mono focus:outline-none focus:ring-1 focus:ring-indigo-500"
                   >
-                    {Array.from({ length: 12 }, (_, i) => String(2025 + i)).map(y => (
+                    {expiryYearOptions(expirationYear).map(y => (
                       <option key={y} value={y}>{y}</option>
                     ))}
                   </select>
                 </div>
 
               </div>
-              <CvvField value={cvv} encrypted={editingCard?.encryptedCardCvv} onChange={setCvv} disabled={saving} onError={setFormError} />
+              {modalExpiryWarning && (
+                <div className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>{modalExpiryWarning}</span>
+                </div>
+              )}
+              <CvvField
+                value={cvv}
+                encrypted={editingCard?.encryptedCardCvv}
+                onChange={(value, typed) => {
+                  setCvv(value);
+                  if (typed) setCvvDirty(true);
+                  else {
+                    revealedCvvRef.current = value;
+                    setCvvDirty(false);
+                  }
+                }}
+                disabled={saving}
+                onError={setFormError}
+              />
 
               {/* Billing saved with the card */}
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
@@ -690,15 +851,15 @@ export const CardVaultView: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={handleSave}
+                onClick={() => void handleSave(!!duplicateMatch)}
                 disabled={saving}
                 className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition-colors disabled:opacity-50"
               >
-                {saving ? 'Encrypting & Saving...' : editingCard ? 'Save Changes' : 'Add to Vault'}
+                {saving ? 'Encrypting & Saving...' : duplicateMatch ? (editingCard ? 'Save Anyway' : 'Add Anyway') : editingCard ? 'Save Changes' : 'Add to Vault'}
               </button>
             </div>
           </div>
-        </div>
+        </AccessibleDialog>
       )}
 
     </div>

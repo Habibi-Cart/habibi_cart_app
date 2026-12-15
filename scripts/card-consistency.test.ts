@@ -9,6 +9,8 @@ import { prepareProfileSave } from '../src/utils/profileWorkflow';
 import { DEFAULT_TEMPLATE } from '../src/data/templates';
 import { cardFingerprint, captureCardReview, linkedCardIssues } from '../src/utils/cardConsistency';
 import { parseLibraryBackup } from '../src/utils/libraryBackup';
+import { buildCardFromForm, cardExpiryWarning, emptyCardForm, expiryYearOptions, findDuplicateVaultCard, isCardExpired, isValidCardNumber } from '../src/utils/cardForm';
+import { validateProfile } from '../src/utils/validator';
 
 const memory = new Map<string, string>();
 Object.assign(globalThis, { localStorage: { getItem: (key: string) => memory.get(key) ?? null, setItem: (key: string, value: string) => memory.set(key, value), removeItem: (key: string) => memory.delete(key) } });
@@ -189,4 +191,99 @@ test('legacy commit callers cannot omit the staged fingerprint to bypass a chang
   const before = snapshot();
   assert.match(store.getState().commitPreview([legacy], 'home') || '', /card.*changed/i);
   assert.equal(snapshot(), before);
+});
+
+test('deleteCard records snapshot history so undo restores both card and linked profiles', () => {
+  setup([profile('unified')]);
+  const beforeCards = structuredClone(store.getState().cards);
+  const beforeProfiles = structuredClone(store.getState().profiles);
+  store.getState().deleteCard(card.id);
+  assert.equal(store.getState().cards.length, 0);
+  assert.equal(store.getState().profiles[0].cardId, undefined);
+  assert.equal(store.getState().profiles[0].status, 'incomplete');
+  store.getState().undo();
+  assert.deepEqual(store.getState().cards, beforeCards);
+  assert.deepEqual(store.getState().profiles, beforeProfiles);
+});
+
+test('cardForm validates Luhn, preserves untouched encrypted tokens on edit, detects duplicates, and tracks expiry', async () => {
+  assert.equal(isValidCardNumber('4111 1111 1111 1111'), true);
+  assert.equal(isValidCardNumber('4111 1111 1111 1112'), false);
+  assert.equal(isValidCardNumber('0000000000000000'), false);
+  await assert.rejects(
+    buildCardFromForm({ ...emptyCardForm(), nickname: 'Bad Luhn', cardNumber: '4111 1111 1111 1112' }),
+    /valid full card number/i
+  );
+
+  // Keeping cardNumber/cvv blank on edit preserves original ciphertext tokens and fingerprint.
+  const baseCard: CardReference = {
+    ...card,
+    billing: { ...card.billing!, address1: '500 Billing Rd', address2: 'Ste 007', phone: '(845) 999-9999' }
+  };
+  const preserved = await buildCardFromForm(
+    {
+      ...emptyCardForm(),
+      nickname: baseCard.nickname,
+      cardholderName: baseCard.cardholderName,
+      brand: baseCard.brand,
+      cardNumber: '',
+      cvv: '',
+      expirationMonth: baseCard.expirationMonth,
+      expirationYear: baseCard.expirationYear,
+      notes: 'Updated note only',
+      addBilling: true,
+      billing: { ...baseCard.billing!, address2: baseCard.billing!.address2 || '', phone: baseCard.billing!.phone || '', addressType: 'auto' }
+    },
+    baseCard
+  );
+  assert.equal(preserved.encryptedCardNumber, baseCard.encryptedCardNumber);
+  assert.equal(preserved.encryptedCardCvv, baseCard.encryptedCardCvv);
+  assert.equal(cardFingerprint({ ...baseCard, ...preserved }), cardFingerprint(baseCard));
+
+  // Dynamic expiry years include current year and preserve older/expired years when editing.
+  const fixedNow = new Date(2026, 5, 15);
+  const years = expiryYearOptions('2023', fixedNow, 15);
+  assert.equal(years[0], '2023');
+  assert.ok(years.includes('2026'));
+  assert.ok(years.includes('2040'));
+  assert.equal(isCardExpired('05', '2026', fixedNow), true);
+  assert.equal(isCardExpired('06', '2026', fixedNow), false);
+  assert.equal(isCardExpired('01', '24', fixedNow), true);
+  assert.match(cardExpiryWarning('05', '2026', fixedNow) || '', /Card expired \(05\/2026\)/);
+
+  // Duplicate detection uses encrypted PAN comparison when available and falls back to metadata otherwise.
+  const exactDup = await findDuplicateVaultCard(
+    { last4: '4242', brand: 'Visa', expirationMonth: '12', expirationYear: '2030', encryptedCardNumber: 'enc-new' },
+    [card],
+    undefined,
+    async () => ({ value: ['same'] })
+  );
+  assert.equal(exactDup?.exact, true);
+  assert.equal(exactDup?.card.id, card.id);
+  const distinctPan = await findDuplicateVaultCard(
+    { last4: '4242', brand: 'Visa', expirationMonth: '12', expirationYear: '2030', encryptedCardNumber: 'enc-other' },
+    [card],
+    undefined,
+    async () => ({ value: ['different'] })
+  );
+  assert.equal(distinctPan, null);
+  const refDup = await findDuplicateVaultCard(
+    { last4: '4242', brand: 'Visa', expirationMonth: '12', expirationYear: '2030', encryptedCardNumber: undefined },
+    [card],
+    undefined,
+    undefined
+  );
+  assert.equal(refDup?.exact, false);
+  assert.equal(refDup?.card.id, card.id);
+
+  // Validation and export review warn about expired cards without blocking completion or export.
+  const expiredCard: CardReference = { ...card, id: 'card-exp', expirationMonth: '01', expirationYear: '2020' };
+  const expiredProfile = bindPaymentCard(profile('unified', 'p-exp'), expiredCard, false);
+  const validation = validateProfile(expiredProfile, [], [expiredCard]);
+  assert.equal(validation.status, 'warning');
+  assert.ok(validation.issues.some(i => i.field === 'expirationYear' && i.severity === 'warning' && /Card expired/.test(i.message)));
+  const reviewed = reviewExport([expiredProfile], false, [expiredCard]);
+  assert.equal(reviewed.profiles.length, 1);
+  assert.equal(reviewed.warnings.length, 1);
+  assert.match(reviewed.warnings[0].reasons[0], /Card expired \(01\/2020\)/);
 });

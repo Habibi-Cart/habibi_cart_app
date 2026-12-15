@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { X, CreditCard, Check, Search } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
+import { AccessibleDialog } from '../common/AccessibleDialog';
 import { AddressCardAssignmentPanel } from '../profiles/AddressCardAssignmentPanel';
 import { planAddressCardAssignments } from '../../utils/addressCardAssignments';
 import { profileSaveReasons, recheckCardAssignment } from '../../utils/profileWorkflow';
@@ -18,7 +20,20 @@ const cardLabel = (c: CardReference) => `${c.brand} •••• ${c.last4} · $
 
 /** Pick a card (or several to rotate), then choose exactly which profiles receive it. */
 const AssignCardForm: React.FC = () => {
-  const { setAssignCardModalOpen, assignCardPresetId, profiles, cards, groups, selectedProfileIds, assignCardToProfiles, assignCardsSequentially, savedAddresses, updateSavedAddress, bulkUpdateProfiles, showToast } = useProfileStore();
+  const { setAssignCardModalOpen, assignCardPresetId, profiles, cards, groups, selectedProfileIds, assignCardToProfiles, assignCardsSequentially, savedAddresses, updateSavedAddress, bulkUpdateProfiles, showToast } = useProfileStore(useShallow(s => ({
+    setAssignCardModalOpen: s.setAssignCardModalOpen,
+    assignCardPresetId: s.assignCardPresetId,
+    profiles: s.profiles,
+    cards: s.cards,
+    groups: s.groups,
+    selectedProfileIds: s.selectedProfileIds,
+    assignCardToProfiles: s.assignCardToProfiles,
+    assignCardsSequentially: s.assignCardsSequentially,
+    savedAddresses: s.savedAddresses,
+    updateSavedAddress: s.updateSavedAddress,
+    bulkUpdateProfiles: s.bulkUpdateProfiles,
+    showToast: s.showToast
+  })));
 
   const [mode, setMode] = useState<'single' | 'rotate' | 'address'>('single');
   const [cardId, setCardId] = useState(() => cards.find(c => c.id === assignCardPresetId)?.id || cards[0]?.id || '');
@@ -94,7 +109,7 @@ const AssignCardForm: React.FC = () => {
   const tab = (active: boolean) => `flex-1 py-1.5 font-medium rounded-lg transition-all ${active ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 font-semibold shadow-2xs' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'}`;
 
   return (
-    <div role="dialog" aria-modal="true" aria-label="Assign Card to Profiles" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
+    <AccessibleDialog label="Assign Card to Profiles" onClose={close} className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
       <div className="flex max-h-[92vh] w-full max-w-2xl flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl text-slate-900 dark:text-slate-100 overflow-hidden">
         <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 px-5 py-4 bg-slate-50/50 dark:bg-slate-800/50">
           <div className="flex items-center gap-2">
@@ -106,8 +121,7 @@ const AssignCardForm: React.FC = () => {
           </button>
         </div>
 
-        {(
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 text-xs">
             {!cards.length && <p>No cards saved yet. Address-specific assignments can be reviewed and saved as Incomplete.</p>}
             <fieldset disabled={!!review} className="space-y-4">
             {/* Step 1: card */}
@@ -203,20 +217,19 @@ const AssignCardForm: React.FC = () => {
               </div>
             </div>
             </fieldset>
-            {review && <div className="space-y-2" aria-label="Address assignment review"><p className="font-semibold">Review address-card assignments</p><button type="button" className={field} onClick={() => { setReview(null); setError(''); }}>Back to assignment settings</button>{review.rows.map(p => <div key={p.id} className="rounded-lg border border-slate-200 p-2 dark:border-slate-700"><p>{p.profileName}: {cards.find(c => c.id === p.cardId)?.nickname || 'No resolved card'} ? {p.status === 'incomplete' ? 'Incomplete' : 'Complete'}</p>{profileSaveReasons(p, cards, targets.find(old => old.id === p.id)).map(reason => <p key={reason} className="text-amber-700 dark:text-amber-300">{reason}</p>)}</div>)}</div>}
+            {review && <div className="space-y-2" aria-label="Address assignment review"><p className="font-semibold">Review address-card assignments</p><button type="button" className={field} onClick={() => { setReview(null); setError(''); }}>Back to assignment settings</button>{review.rows.map(p => <div key={p.id} className="rounded-lg border border-slate-200 p-2 dark:border-slate-700"><p>{p.profileName}: {cards.find(c => c.id === p.cardId)?.nickname || 'No resolved card'} · {p.status === 'incomplete' ? 'Incomplete' : 'Complete'}</p>{profileSaveReasons(p, cards, targets.find(old => old.id === p.id)).map(reason => <p key={reason} className="text-amber-700 dark:text-amber-300">{reason}</p>)}</div>)}</div>}
             {error && <p role="alert" className="text-red-600 dark:text-red-400">{error}</p>}
           </div>
-        )}
 
         <div className="flex items-center justify-end gap-2.5 border-t border-slate-100 dark:border-slate-800 px-5 py-3.5 bg-slate-50/50 dark:bg-slate-800/50">
           <button type="button" onClick={close} className="px-3.5 py-1.5 text-xs font-medium rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-700/60 transition-colors">Cancel</button>
-          {review && <button type="button" className="text-xs" onClick={() => apply(true)}>Save all as Incomplete</button>}
+          {review && <button type="button" className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors" onClick={() => apply(true)}>Save all as Incomplete</button>}
           <button type="button" onClick={() => apply()} disabled={!canApply} className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition-colors disabled:opacity-40">
             <Check className="h-3.5 w-3.5" />
             {mode === 'address' && targets.length ? review ? 'Save reviewed assignments' : 'Review address assignments' : targets.length ? `Assign to ${targets.length} Profile${targets.length === 1 ? '' : 's'}` : 'Select profiles'}
           </button>
         </div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 };

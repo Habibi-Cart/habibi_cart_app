@@ -15,7 +15,7 @@ import { captureCardReview, cardPaymentMatches, linkedCardIssues, reviewLinkedCa
 import { parseLibraryBackup, snapshotLibrary, type LibrarySnapshot } from '../utils/libraryBackup';
 import { fillWaitingProfiles, prepareGeneration, recheckCardAssignment, type FillWaitingResult } from '../utils/profileWorkflow';
 import { readTheme, saveTheme } from '../utils/theme';
-import { migrateProfileLibrary, withoutSecurityCodes } from './libraryMigration';
+import { compactLibraryForStorage, migrateProfileLibrary, withoutSecurityCodes } from './libraryMigration';
 import { draftCommitErrors, prepareProfileSave } from '../utils/profileWorkflow';
 import { createProfileConfiguration, generateConfiguredProfiles, jigProfileAddress, type ProfileNaming } from '../utils/profileCreation';
 import { moveNameErrors } from '../utils/profileMove';
@@ -152,7 +152,7 @@ export interface ProfileStore {
 
   // Undo support
   history: Array<{ profiles: Profile[]; description: string; snapshot?: LibrarySnapshot }>;
-  pushHistory: (description: string) => void;
+  pushHistory: (description: string, includeSnapshot?: boolean) => void;
   undo: () => void;
 
   // Group actions
@@ -471,10 +471,10 @@ export const useProfileStore = create<ProfileStore>()(
       ...reconcileTemplates(),
       history: [],
 
-      pushHistory: description => {
+      pushHistory: (description, includeSnapshot = false) => {
         const currentProfiles = JSON.parse(JSON.stringify(get().profiles));
         set(state => ({
-          history: [...state.history.slice(-15), { profiles: currentProfiles, description, ...(description === 'Full data restore' ? {snapshot:snapshotLibrary(get())} : {}) }]
+          history: [...state.history.slice(-15), { profiles: currentProfiles, description, ...(includeSnapshot || description === 'Full data restore' ? {snapshot:snapshotLibrary(get())} : {}) }]
         }));
       },
 
@@ -700,8 +700,10 @@ export const useProfileStore = create<ProfileStore>()(
       },
 
       deleteCard: id => {
+        const oldCard = get().cards.find(c => c.id === id);
+        if (!oldCard) return;
+        get().pushHistory(`Delete card "${oldCard.nickname}"`, true);
         set(state => {
-          const oldCard = state.cards.find(c => c.id === id);
           const cards = state.cards.filter(c => c.id !== id);
           const profiles = state.profiles.map(p => {
             if (p.cardId !== id) return p;
@@ -893,11 +895,9 @@ export const useProfileStore = create<ProfileStore>()(
         savedLists: state.savedLists,
         templates: state.templates,
         activeTemplateId: state.activeTemplateId,
-        restoreRecovery: state.restoreRecovery,
-        viewMode: state.viewMode,
-        filterGroupId: state.filterGroupId
+        restoreRecovery: state.restoreRecovery
       })
     },
-    withoutSecurityCodes
+    value => compactLibraryForStorage(withoutSecurityCodes(value))
   )
 );

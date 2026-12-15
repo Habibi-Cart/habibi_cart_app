@@ -96,3 +96,13 @@ test('the history never grows without bound', () => {
   storage.setItem(emailFailureHistoryStorageKey, JSON.stringify({ version: 1, entries }));
   assert.equal(Object.keys(readEmailFailureHistory(storage).entries).length, 500);
 });
+
+test('per-retailer scope isolates parked addresses across providers', () => {
+  const storage = new MemoryStorage();
+  recordEmailFailure('shared@outlook.com', 'auth_denied', storage, 'target');
+  assert.equal(isEmailParkedForBatches('shared@outlook.com', storage, 'target'), true);
+  assert.equal(isEmailParkedForBatches('shared@outlook.com', storage, 'walmart'), false);
+  assert.equal(isEmailParkedForBatches('shared@outlook.com', storage, 'outlook'), false);
+  clearEmailFailure('shared@outlook.com', storage, 'target');
+  assert.equal(isEmailParkedForBatches('shared@outlook.com', storage, 'target'), false);
+});

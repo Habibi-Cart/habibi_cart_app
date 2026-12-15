@@ -48,7 +48,7 @@ export function mergeProfileUpdates(
 ): Profile {
   const merged = { ...profile, ...updates };
   // Historical string-only dismissals have no digest. Reassess them conservatively after contact edits.
-  const warningInputs=['email','shippingName','shippingFirstName','shippingLastName','shippingPhone','shippingAddress1','shippingAddress2','shippingCity','shippingState','shippingZip','shippingCountry','cardId'];
+  const warningInputs=['email','shippingName','shippingFirstName','shippingLastName','shippingPhone','shippingAddress1','shippingAddress2','shippingCity','shippingState','shippingZip','shippingCountry','cardId','expirationMonth','expirationYear'];
   if(profile.ignoredWarnings?.length && warningInputs.some(key=>Object.hasOwn(updates,key)&&updates[key as keyof Profile]!==profile[key as keyof Profile]))merged.ignoredWarnings=profile.ignoredWarnings.filter(message=>!!profile.ignoredWarningContext?.[message]);
   // UI metadata/status/contact-only edits must not rebaseline an inconsistent payer or address.
   const passiveKeys=new Set(['notes','ignoredWarnings','ignoredWarningContext','status','incompleteReasons','groupId','onlyOneCheckout','updatedAt']);

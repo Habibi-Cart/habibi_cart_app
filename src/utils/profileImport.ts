@@ -115,11 +115,20 @@ export function resolveImportMapping(headers: readonly string[], templates: read
 }
 
 type JsonLeaf = string | number | boolean | null;
-function flattenRecord(value: unknown, prefix = '', output: Record<string, string> = {}): Record<string, string> {
+const MAX_PROFILE_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_PROFILE_RECORDS = 25_000;
+const MAX_PROFILE_HEADERS = 512;
+const MAX_JSON_DEPTH = 20;
+
+function flattenRecord(value: unknown, prefix = '', output: Record<string, string> = {}, depth = 0): Record<string, string> {
+  if (depth > MAX_JSON_DEPTH) throw new Error('This JSON file is nested too deeply to import.');
   if (value && typeof value === 'object' && !Array.isArray(value)) {
-    for (const [key, child] of Object.entries(value)) flattenRecord(child, prefix ? `${prefix}.${key}` : key, output);
+    for (const [key, child] of Object.entries(value)) {
+      flattenRecord(child, prefix ? `${prefix}.${key}` : key, output, depth + 1);
+    }
   } else if (prefix) {
-    output[prefix] = Array.isArray(value) ? JSON.stringify(value) : value === null || value === undefined ? '' : String(value as JsonLeaf);
+    const serialized = Array.isArray(value) ? JSON.stringify(value) : value === null || value === undefined ? '' : String(value as JsonLeaf);
+    Object.defineProperty(output, prefix, { value: serialized, writable: true, enumerable: true, configurable: true });
   }
   return output;
 }
@@ -141,6 +150,9 @@ export interface ParsedProfileFile {
  * keyed by profile ID. Nested JSON becomes dot paths such as shipping.address.
  */
 export function parseProfileFile(text: string, parseCsv: (text: string) => { headers: string[]; rows: Record<string, string>[] }): ParsedProfileFile {
+  if (typeof text !== 'string' || text.length > MAX_PROFILE_FILE_BYTES) {
+    throw new Error('This file is too large to import (20 MB limit).');
+  }
   const trimmed = text.replace(/^﻿/, '').trim();
   if (!trimmed.startsWith('[') && !trimmed.startsWith('{')) return { format: 'csv', ...parseCsv(text) };
   let root: unknown;
@@ -151,15 +163,28 @@ export function parseProfileFile(text: string, parseCsv: (text: string) => { hea
   else if (isRecord(root) && Array.isArray(root.profiles)) records = root.profiles;
   else if (isRecord(root) && Object.values(root).length > 0 && Object.values(root).every(isRecord)) {
     // An object of objects: keyed by ID when its values look like profiles, otherwise a single profile.
-    const values = Object.values(root) as Record<string, unknown>[];
-    const looksKeyed = values.every(v => Object.keys(v).length >= 4) && Object.keys(root).every(k => !/^(shipping|billing|payment|card)/i.test(k));
+    const entries = Object.entries(root) as [string, Record<string, unknown>][];
+    const values = entries.map(([, v]) => v);
+    const isSectionKey = (k: string) => /^(shipping|billing)(address)?$|^(payment(details)?|card(info)?|cc|contact)$/i.test(k);
+    const hasProfileStructure = (k: string, v: Record<string, unknown>) =>
+      (typeof v.id === 'string' && v.id === k) ||
+      Object.entries(v).some(([ck, cv]) => isRecord(cv) && isSectionKey(ck));
+    const looksKeyed =
+      values.every(v => Object.keys(v).length >= 4) &&
+      (entries.every(([k, v]) => hasProfileStructure(k, v)) || entries.every(([k]) => !isSectionKey(k)));
     records = looksKeyed ? values : [root];
     keyed = looksKeyed;
   } else records = [root];
   records = records.filter(isRecord);
   if (!records.length) throw new Error('No profiles were found in this JSON file.');
+  if (records.length > MAX_PROFILE_RECORDS) {
+    throw new Error(`This JSON file has too many profiles (${MAX_PROFILE_RECORDS.toLocaleString()} maximum).`);
+  }
   const rows = records.map(record => flattenRecord(record));
   const headers = [...new Set(rows.flatMap(row => Object.keys(row)))];
+  if (headers.length > MAX_PROFILE_HEADERS) {
+    throw new Error(`This JSON file has too many distinct fields (${MAX_PROFILE_HEADERS} maximum).`);
+  }
   return { format: 'json', headers, rows, keyed, sample: records[0] };
 }
 
@@ -231,20 +256,26 @@ export function rowToImportedProfile(row: Record<string, string>, mapping: Impor
   const billingName = get('billingName') || [billFirst, billLast].filter(Boolean).join(' ');
   if (!billFirst && !billLast && billingName) ({ first: billFirst, last: billLast } = splitName(billingName));
   // Only template-declared modifiers transform billing text. Missing separate billing stays missing.
-  const billingCountry = get('billingCountry');
+  const rawBillingCountry = get('billingCountry');
+  const mapsBillingCountry = Object.values(mapping.fields).some(expr => expr && expressionFields(expr).includes('billingCountry'));
   const shippingState = normalizeState(get('shippingState'), shippingCountry);
   const shippingPhone = get('shippingPhone') || get('billingPhone');
   const billingPairs = [
     [get('billingName'), full], [get('billingFirstName'), first], [get('billingLastName'), last],
     [get('billingPhone'), shippingPhone], [get('billingAddress1'), get('shippingAddress1')],
     [get('billingAddress2'), get('shippingAddress2')], [get('billingCity'), get('shippingCity')],
-    [get('billingState'), shippingState], [get('billingZip'), get('shippingZip')], [billingCountry, shippingCountry]
+    [get('billingState'), shippingState], [get('billingZip'), get('shippingZip')], [rawBillingCountry, shippingCountry]
   ];
   // Even a true source flag cannot discard conflicting supplied values (including their text formatting).
   const hasBilling = billingPairs.some(([billing]) => billing !== '');
   const completeBilling = !!billingName && ['billingPhone', 'billingAddress1', 'billingCity', 'billingState', 'billingZip', 'billingCountry'].every(field => !!values.get(field));
   const sameRequested = values.has('billingSameAsShipping') ? truthy(get('billingSameAsShipping'), true) : !hasBilling || completeBilling;
   const billingSame = sameRequested && !billingPairs.some(([billing, shipping]) => billing !== '' && billing !== shipping);
+  // Bot formats without a billing country column (e.g. Swft AIO / Swft iOS) default complete separate billing to the shipping country.
+  const hasCompleteSeparateBillingAddress = Boolean(get('billingAddress1') && get('billingCity') && get('billingState') && get('billingZip'));
+  const billingCountry = !billingSame && !rawBillingCountry && !mapsBillingCountry && hasCompleteSeparateBillingAddress
+    ? shippingCountry
+    : rawBillingCountry;
 
   const cardNumber = (get('cardNumber') || get('cardNumberLast4')).replace(/[\s-]/g, '');
   let month = get('expirationMonth'), year = get('expirationYear');

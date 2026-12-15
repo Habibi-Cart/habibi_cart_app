@@ -27,7 +27,12 @@ export function billingAddressValue(p: Profile, field: 'Address1' | 'Address2' |
 }
 
 export function captureCoreIdentity(p: Profile): CoreIdentity {
-  if (p.coreIdentity) return structuredClone(p.coreIdentity);
+  if (p.coreIdentity) {
+    const cloned = structuredClone(p.coreIdentity);
+    if (cloned.payment.encryptedCardNumber === '$profile') cloned.payment.encryptedCardNumber = p.encryptedCardNumber;
+    if (cloned.payment.encryptedCardCvv === '$profile') cloned.payment.encryptedCardCvv = p.encryptedCardCvv;
+    return cloned;
+  }
   const billingName = clean(p.billingName || [p.billingFirstName, p.billingLastName].filter(Boolean).join(' ') || p.nameOnCard || [p.shippingFirstName, p.shippingLastName].filter(Boolean).join(' ') || p.shippingName);
   const [first = '', ...rest] = billingName.split(' ');
   const firstName = p.billingFirstName || (nameKey(billingName) === nameKey(p.shippingName) ? p.shippingFirstName : first);
@@ -126,7 +131,7 @@ export function billingIdentityIssues(p: Profile): ValidationIssue[] {
     if (core.catchAllDomain && core.email.split('@')[1]?.toLowerCase() !== core.catchAllDomain.toLowerCase()) add('email', 'Primary email must use the configured catch-all domain.');
     // The shipping phone may be jigged; the billing phone check above keeps the payer's real number.
     if (p.generationTier !== 'fallback_overflow' && p.email !== core.email) add('email', 'Base Jig profiles must retain the primary email.');
-    if (paymentFields.some(key => p[key] !== core.payment[key])) add('cardId', 'Payment tokens or cardholder differ from the primary payment identity.');
+    if (paymentFields.some(key => core.payment[key] !== '$profile' && p[key] !== core.payment[key])) add('cardId', 'Payment tokens or cardholder differ from the primary payment identity.');
   }
   for (const field of ['Address1', 'City', 'State', 'Zip', 'Country'] as const) {
     const value = billingAddressValue(p, field);

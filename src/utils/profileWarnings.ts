@@ -5,7 +5,8 @@ import type {Profile,ValidationIssue} from '../types';
 export function warningFingerprint(p:Profile,issue:ValidationIssue):string {
  const fields=issue.field==='verification'?['unverifiedFields','email','shippingPhone','shippingAddress1','shippingAddress2','shippingCity','shippingState','shippingZip']:
  issue.field==='repeated'?['shippingName','shippingFirstName','shippingLastName','email','groupId']:
- issue.field==='cardId'?['cardId','cardNumberLast4']: [issue.field];
+ issue.field==='cardId'?['cardId','cardNumberLast4']:
+ issue.field==='expirationYear'?['expirationMonth','expirationYear','cardId']: [issue.field];
  return bytesToHex(sha256(utf8ToBytes(JSON.stringify([issue.message,...fields.map(k=>p[k as keyof Profile])]))));
 }
 export const warningIgnored=(p:Profile,i:ValidationIssue)=>i.severity==='warning'&&!!p.ignoredWarnings?.includes(i.message)&&(!p.ignoredWarningContext?.[i.message]||p.ignoredWarningContext[i.message]===warningFingerprint(p,i));

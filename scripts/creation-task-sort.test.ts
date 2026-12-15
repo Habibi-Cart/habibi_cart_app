@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BLOCKED_RISK_QUEUE_PAUSE_MS,
+  BLOCKED_RISK_STRICT_RETRY_FLOOR_MS,
+  INFRASTRUCTURE_RETRY_COOLDOWN_MS,
+  RETRY_BACKOFF_MS,
   applyBulkStatusWithCompletionOrder,
   applyTaskUpdateWithCompletionOrder,
   condenseFailureMessage,
@@ -9,6 +13,7 @@ import {
   isTerminalTaskFailure,
   maxInfrastructureRefunds,
   normalizeCreationTaskSortMode,
+  normalizeSessionIsolation,
   normalizeSignupFailureCode,
   pickNextRotatedProxy,
   retryCooldownForFailure,
@@ -53,34 +58,72 @@ test('existing-account and closed-browser failure codes stop the retry loop', ()
   assert.equal(isTerminalFailureCode(null), false);
 });
 
-test('a fraud-gateway denial is retried three times on rotated IPs, like any other failure', () => {
+test('a fraud-gateway denial is retried with 10s then 15s cooldown on rotated IPs', () => {
   assert.equal(normalizeSignupFailureCode('AUTH_DENIED'), 'auth_denied');
   assert.equal(normalizeSignupFailureCode(' auth_denied '), 'auth_denied');
   assert.equal(isTerminalFailureCode('auth_denied'), false);
   assert.equal(shouldRotateProxyForFailure('auth_denied'), true);
-  assert.equal(retryCooldownForFailure('auth_denied', 1), 60000);
-  assert.equal(retryCooldownForFailure('auth_denied', 2), 90000);
-  assert.equal(retryCooldownForFailure('auth_denied', 9), 90000);
+  assert.equal(retryCooldownForFailure('auth_denied', 1), 10000);
+  assert.equal(retryCooldownForFailure('auth_denied', 2), 15000);
+  assert.equal(retryCooldownForFailure('auth_denied', 9), 15000);
 });
 
-test('captcha retries wait longer than generic failures and grow with the attempt number', () => {
+test('all retryable failures wait 10s before attempt 2 and 15s before attempt 3', () => {
+  assert.deepEqual([...RETRY_BACKOFF_MS], [10000, 15000, 15000]);
+  assert.equal(INFRASTRUCTURE_RETRY_COOLDOWN_MS, 2000);
+  assert.equal(BLOCKED_RISK_QUEUE_PAUSE_MS, 15 * 60_000);
+
   assert.equal(normalizeSignupFailureCode(' CAPTCHA '), 'captcha');
   assert.equal(normalizeSignupFailureCode(''), 'unknown');
-  assert.equal(retryCooldownForFailure('captcha', 1), 15000);
-  assert.equal(retryCooldownForFailure('captcha', 2), 30000);
-  assert.equal(retryCooldownForFailure('captcha', 9), 45000);
-  assert.equal(retryCooldownForFailure('otp', 1), 8000);
-  assert.equal(retryCooldownForFailure('timeout', 1), 6000);
+  // `blocked_risk` is deliberately absent: under strict isolation it has its own floor below.
+  for (const code of ['captcha', 'otp', 'sms', 'timeout', 'proxy', 'auth_denied', 'unknown', undefined] as const) {
+    assert.equal(retryCooldownForFailure(code, 1, 3000), 10000, `${String(code)} attempt 1 -> 2 should wait 10s`);
+    assert.equal(retryCooldownForFailure(code, 2, 3000), 15000, `${String(code)} attempt 2 -> 3 should wait 15s`);
+    assert.equal(retryCooldownForFailure(code, 3, 3000), 15000, `${String(code)} attempt 3 should cap at 15s`);
+  }
 });
 
-test('rate limits and soft blocks back off in minutes instead of retrying every 3 seconds', () => {
-  // A 429/soft block is the endpoint asking us to slow down; 3s/6s kept the limiter hot.
-  assert.equal(retryCooldownForFailure('proxy', 1, 3000), 45000);
-  assert.equal(retryCooldownForFailure('proxy', 2, 3000), 90000);
-  assert.equal(retryCooldownForFailure('proxy', 3, 3000), 90000);
-  assert.equal(retryCooldownForFailure('proxy', 9, 3000), 90000);
-  assert.equal(retryCooldownForFailure(undefined, 1, 3000), 30000);
-  assert.equal(retryCooldownForFailure(undefined, 2, 3000), 60000);
+test('a risk block under strict isolation rotates the exit and waits 90s before retrying', () => {
+  assert.equal(normalizeSignupFailureCode('BLOCKED_RISK'), 'blocked_risk');
+  assert.equal(normalizeSignupFailureCode(' blocked_risk '), 'blocked_risk');
+  assert.equal(isTerminalFailureCode('blocked_risk'), false);
+  assert.equal(BLOCKED_RISK_STRICT_RETRY_FLOOR_MS, 90_000);
+
+  // Strict is the worker default, so an unspecified isolation is strict.
+  assert.equal(normalizeSessionIsolation(undefined), 'strict');
+  assert.equal(normalizeSessionIsolation('STRICT'), 'strict');
+  assert.equal(normalizeSessionIsolation('persistent'), 'persistent');
+  assert.equal(normalizeSessionIsolation('profile'), 'persistent');
+  assert.equal(normalizeSessionIsolation('legacy'), 'persistent');
+
+  // No warm profile survives the attempt, so the retry is a new device on a new exit.
+  assert.equal(shouldRotateProxyForFailure('blocked_risk'), true);
+  assert.equal(shouldRotateProxyForFailure('blocked_risk', { isolation: 'strict' }), true);
+  assert.equal(retryCooldownForFailure('blocked_risk', 1), 90000);
+  assert.equal(retryCooldownForFailure('blocked_risk', 2), 90000);
+  assert.equal(retryCooldownForFailure('blocked_risk', 9, 3000, { isolation: 'strict' }), 90000);
+});
+
+test('a risk block with a warm profile keeps the exit and the short cooldown', () => {
+  // The legacy persistent profile IS the same machine coming back, so hopping exits behind it
+  // only feeds "many IPs, one behaviour" to the verdict.
+  assert.equal(shouldRotateProxyForFailure('blocked_risk', { isolation: 'persistent' }), false);
+  assert.equal(retryCooldownForFailure('blocked_risk', 1, 3000, { isolation: 'persistent' }), 10000);
+  assert.equal(retryCooldownForFailure('blocked_risk', 2, 3000, { isolation: 'persistent' }), 15000);
+});
+
+test('a non-US exit is a rotated infrastructure failure, not a Microsoft verdict', () => {
+  // `exit_region` is the worker's own precondition: the session clock (derived from the egress
+  // IP) was not a US clock and the worker refused before its first request. Nothing was sent,
+  // so the attempt is refunded as infrastructure - and the exit IS the defect, so it rotates
+  // under the warm-profile mode too, unlike `blocked_risk`.
+  assert.equal(normalizeSignupFailureCode(' EXIT_REGION '), 'exit_region');
+  assert.equal(isTerminalFailureCode('exit_region'), false);
+  assert.equal(shouldRotateProxyForFailure('exit_region'), true);
+  assert.equal(shouldRotateProxyForFailure('exit_region', { isolation: 'strict' }), true);
+  assert.equal(shouldRotateProxyForFailure('exit_region', { isolation: 'persistent' }), true);
+  // No 90s risk floor: Microsoft never saw the session, so there is nothing to cool down.
+  assert.equal(retryCooldownForFailure('exit_region', 1, 3000), 10000);
 });
 
 test('retry cooldowns get a bounded jitter so retries never form a fixed beat', () => {
@@ -263,8 +306,14 @@ test('a proxy that never opened a tunnel is infrastructure, not the address', ()
     true
   );
   assert.equal(isInfrastructureFailure('RuntimeError: Target proxy launch failed for http://10.16.17.19:80: timeout'), true);
+  assert.equal(isInfrastructureFailure('RuntimeError: Proxy initial site load failed (http://10.16.17.19:80): TimeoutError: Page.goto: Timeout 45000ms exceeded'), true);
   assert.equal(isInfrastructureFailure('Page.goto: NS_ERROR_PROXY_FORBIDDEN'), true);
+  assert.equal(isInfrastructureFailure('Page.goto: NS_ERROR_PROXY_CONNECTION_REFUSED'), true);
+  assert.equal(isInfrastructureFailure('Page.goto: NS_ERROR_PROXY_BAD_GATEWAY'), true);
+  assert.equal(isInfrastructureFailure('Page.goto: NS_ERROR_NET_TIMEOUT'), true);
   assert.equal(isInfrastructureFailure('net::ERR_TUNNEL_CONNECTION_FAILED'), true);
+  assert.equal(isInfrastructureFailure('net::ERR_CONNECTION_TIMED_OUT'), true);
+  assert.equal(isInfrastructureFailure('HTTP 407 Proxy Authentication Required'), true);
 });
 
 test('a retailer refusal stays the address\'s problem so it can still be burned', () => {

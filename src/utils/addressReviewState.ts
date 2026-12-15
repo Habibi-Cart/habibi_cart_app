@@ -26,8 +26,8 @@ function options(v:unknown): boolean {
   if(booleans.some(k=>v[k]!==undefined && typeof v[k]!=='boolean'))return false;
   const choice=(k:string,allowed:unknown[])=>v[k]===undefined || allowed.includes(v[k]);
   const list=(k:string,allowed?:string[])=>v[k]===undefined || (Array.isArray(v[k]) && (v[k] as unknown[]).every(x=>typeof x==='string' && (!allowed || allowed.includes(x))));
-  return choice('addressType',['house','apartment']) && choice('maxFloors',[1,2]) && choice('additionalMode',['off','fallback','mixed']) && choice('unitType',['floor','suite','apt','unit','mixed'])
-    && list('descriptorFamilies',['floor','suite','room','level','building']) && list('additionalTechniques',['prefix','joinedSpacing','spelling','digits','punctuation']) && list('zipPlus4Extensions');
+  return choice('addressType',['house','apartment']) && choice('maxFloors',[1,2,3]) && choice('additionalMode',['off','fallback','mixed']) && choice('unitType',['floor','suite','apt','unit','mixed'])
+    && list('descriptorFamilies',['floor','position','suite','room','level','building']) && list('additionalTechniques',['prefix','joinedSpacing','spelling','digits','punctuation']) && list('zipPlus4Extensions');
 }
 export function validAddressReview(value:unknown): value is NonNullable<Profile['addressReview']> {
   if(!object(value) || !keys(value,['version','state','approved','provenance','billingAddress','billingSameAsShipping']) || value.version!==1 || !['pending','confirmed','cancelled'].includes(String(value.state)) || !validAddressSnapshot(value.approved) || !validAddressSnapshot(value.billingAddress) || Object.hasOwn(value.billingAddress,'sourceAddressId') || typeof value.billingSameAsShipping!=='boolean' || !object(value.provenance) || !keys(value.provenance,ADDRESS_PROVENANCE_FIELDS))return false;

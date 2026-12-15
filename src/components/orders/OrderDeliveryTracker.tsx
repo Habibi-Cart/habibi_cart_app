@@ -96,13 +96,13 @@ export function OrderDeliveryTracker({ orders, loaded, selection, onSelect, onAw
   return <div className="ord-tracker" aria-label="Delivery Tracker">
     <section className="ord-calendar" aria-label="Delivery calendar">
       <header className="ord-calendar-header">
-        <div aria-live="polite"><h2>{monthName.format(month)}</h2><p>{(data.expectedByMonth.get(monthKey) ?? 0).toLocaleString()} expected this month</p></div>
+        <div aria-live="polite"><h2>{monthName.format(month)}</h2><p>{(data.expectedByMonth.get(monthKey) ?? 0).toLocaleString()} expected in {monthShort.format(month)}</p></div>
         <div className="ord-month-navigation">
           <button type="button" className="ord-icon-button" aria-label="Previous month" onClick={() => changeMonth(-1)}><ChevronLeft size={18}/></button>
           <button type="button" className="ord-icon-button" aria-label="Next month" onClick={() => changeMonth(1)}><ChevronRight size={18}/></button>
         </div>
       </header>
-      <div className="ord-calendar-summary">{legend.map(stage=>{const {Icon,label}=status[stage];return <div key={stage} data-stage={stage}><strong><Icon size={17}/>{monthCounts[stage].toLocaleString()}</strong><span>{label}</span></div>})}</div>
+      <div className="ord-calendar-summary" aria-label={`${monthName.format(month)} delivery counts`}>{legend.map(stage=>{const {Icon,label}=status[stage];return <div key={stage} data-stage={stage} title={`${label} packages dated in ${monthName.format(month)}`}><strong><Icon size={17}/>{monthCounts[stage].toLocaleString()}</strong><span>{label} ({monthShort.format(month)})</span></div>})}</div>
       <div className="ord-calendar-body">
         <div className="ord-calendar-week" aria-hidden="true">{['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map(name => <span key={name}>{name}</span>)}</div>
         <div className="ord-month-grid" ref={grid} onKeyDown={navigateDays}>
@@ -131,15 +131,15 @@ export function OrderDeliveryTracker({ orders, loaded, selection, onSelect, onAw
           const { label, Icon } = status[stage];
           if (stage === 'delivered') {
             return <button type="button" key={stage} data-stage={stage} onClick={onDelivered} disabled={!loaded}
-              aria-label={'View all ' + data.deliveredOrders.toLocaleString() + ' delivered orders'} title="View all delivered orders">
-              <Icon size={16} aria-hidden="true"/>{label}<strong>{data.deliveredOrders.toLocaleString()}</strong><ChevronRight size={13} aria-hidden="true"/>
+              aria-label={'View all ' + data.deliveredOrders.toLocaleString() + ' delivered orders (all time)'} title="View all delivered orders across all dates">
+              <Icon size={16} aria-hidden="true"/>{label} (all time)<strong>{data.deliveredOrders.toLocaleString()}</strong><ChevronRight size={13} aria-hidden="true"/>
             </button>;
           }
           return <span key={stage} data-stage={stage}><Icon size={16} aria-hidden="true"/>{label}</span>;
         })}</div>
         <div className="ord-calendar-shortcuts">
-          <button type="button" aria-pressed={!!undated} onClick={() => show({ day, undated: !undated })}>No delivery date <strong>{data.undated.length}</strong><ChevronRight size={14} aria-hidden="true"/></button>
-          <button type="button" onClick={onAwaiting} title="Tracking numbers with no shipment status">Awaiting shipment <strong>{data.awaiting}</strong><ChevronRight size={14} aria-hidden="true"/></button>
+          <button type="button" aria-pressed={!!undated} title="Moving parcels without an estimated delivery date across all months" onClick={() => show({ day, undated: !undated })}>No delivery date (all time) <strong>{data.undated.length}</strong><ChevronRight size={14} aria-hidden="true"/></button>
+          <button type="button" onClick={onAwaiting} title="Orders with tracking numbers not yet scanned by the carrier (all time)">Awaiting shipment (all time) <strong>{data.awaiting}</strong><ChevronRight size={14} aria-hidden="true"/></button>
         </div>
       </footer>
     </section>

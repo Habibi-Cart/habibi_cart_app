@@ -77,6 +77,73 @@ function textParts(part) {
   return part.type === 'text/plain' || part.type === 'text/html' ? [part] : [];
 }
 
+const PLAIN_STUB_RE = /(?:html\s+(?:viewer|client|browser|email|version|capable)|view\s+(?:this|in)\s+(?:your\s+)?(?:web\s*)?browser|enable\s+html|does\s+not\s+support\s+html|plain\s+text\s+version)/i;
+
+function normalizeCharset(raw) {
+  const cleaned = String(raw || '').trim().replace(/^["']|["']$/g, '').toLowerCase();
+  if (!cleaned) return '';
+  if (cleaned === 'latin1' || cleaned === 'latin-1' || cleaned === 'iso88591' || cleaned === 'iso-8859-1' || cleaned === 'iso_8859-1') return 'windows-1252';
+  if (cleaned === 'cp1252' || cleaned === 'win1252' || cleaned === 'windows1252') return 'windows-1252';
+  if (cleaned === 'us-ascii' || cleaned === 'ascii') return 'utf-8';
+  return cleaned;
+}
+
+function sniffHtmlCharset(buf) {
+  const head = buf.subarray(0, Math.min(buf.length, 2048)).toString('latin1');
+  const match = head.match(/<meta[^>]+charset\s*=\s*["']?\s*([a-z0-9._-]+)/i);
+  return match ? normalizeCharset(match[1]) : '';
+}
+
+function decodePartBuffer(buf, declaredCharset, isHtml = false) {
+  if (!buf?.length) return '';
+  const candidates = [];
+  const declared = normalizeCharset(declaredCharset);
+  if (declared) candidates.push(declared);
+  if (isHtml) {
+    const meta = sniffHtmlCharset(buf);
+    if (meta && !candidates.includes(meta)) candidates.push(meta);
+  }
+  for (const label of candidates) {
+    try {
+      return new TextDecoder(label, { fatal: false }).decode(buf);
+    } catch {
+      // Fall through to UTF-8 / windows-1252 fallback
+    }
+  }
+  const utf8 = buf.toString('utf8');
+  if (utf8.includes('\ufffd')) {
+    try {
+      return new TextDecoder('windows-1252', { fatal: false }).decode(buf);
+    } catch {
+      return utf8;
+    }
+  }
+  return utf8;
+}
+
+function isPlainStub(text) {
+  const compact = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!compact || compact.length < 24) return true;
+  if (compact.length < 200 && PLAIN_STUB_RE.test(compact)) return true;
+  return false;
+}
+
+async function downloadPartBuffer(client, uid, part, maxBytes = 64 * 1024) {
+  const { content } = await client.download(Number(uid), part.part || '1', {
+    uid: true, maxBytes, chunkSize: 16 * 1024
+  });
+  if (!content) return Buffer.alloc(0);
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of content) {
+    if (size >= maxBytes) break;
+    const remaining = maxBytes - size;
+    chunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
+    size += Math.min(chunk.length, remaining);
+  }
+  return Buffer.concat(chunks);
+}
+
 function readImap(account, messageId, Client) {
   return withInbox(account, async client => {
     const [validity, uid] = messageId.split(':');
@@ -84,16 +151,21 @@ function readImap(account, messageId, Client) {
     const message = await client.fetchOne(Number(uid), { bodyStructure: true }, { uid: true });
     if (!message) return null;
     const parts = textParts(message.bodyStructure);
-    const part = parts.find(item => item.type === 'text/plain') ?? parts[0];
-    if (!part) return '';
-    const { content } = await client.download(Number(uid), part.part || '1', {
-      uid: true, maxBytes: 64 * 1024, chunkSize: 16 * 1024
-    });
-    if (!content) return '';
-    const chunks = [];
-    for await (const chunk of content) chunks.push(chunk);
-    const text = Buffer.concat(chunks).toString('utf8');
-    return (part.type === 'text/html' ? toText(text) : text).trim().slice(0, 16_000);
+    const plainPart = parts.find(item => item.type === 'text/plain');
+    const htmlPart = parts.find(item => item.type === 'text/html');
+    const primary = plainPart ?? htmlPart ?? parts[0];
+    if (!primary) return '';
+    const primaryBuf = await downloadPartBuffer(client, uid, primary, 64 * 1024);
+    const primaryText = decodePartBuffer(primaryBuf, primary.parameters?.charset, primary.type === 'text/html');
+    if (primary.type === 'text/plain' && htmlPart && isPlainStub(primaryText)) {
+      const htmlBuf = await downloadPartBuffer(client, uid, htmlPart, 128 * 1024);
+      const htmlDecoded = decodePartBuffer(htmlBuf, htmlPart.parameters?.charset, true);
+      const htmlConverted = toText(htmlDecoded).trim();
+      if (htmlConverted.length > 0) {
+        return htmlConverted.slice(0, 16_000);
+      }
+    }
+    return (primary.type === 'text/html' ? toText(primaryText) : primaryText).trim().slice(0, 16_000);
   }, Client);
 }
 
@@ -116,8 +188,40 @@ function readImapProductSource(account, messageId, signal, Client) {
         if (size > 150_000) throw new Error('Product source exceeds lookup limit');
         chunks.push(chunk);
       }
-      return { body: Buffer.concat(chunks).toString('utf8') };
+      return { body: decodePartBuffer(Buffer.concat(chunks), part.parameters?.charset, true) };
     } finally { signal.removeEventListener('abort', abort); }
+  }, Client);
+}
+
+function setImapMessagesRead(account, messageIds, isRead, Client) {
+  return withImap(account, async client => {
+    await client.mailboxOpen('INBOX', { readOnly: false });
+    if (client.mailbox.readOnly) {
+      return { synced: false, updated: [], failed: [...messageIds], reason: 'read-only' };
+    }
+    const validity = String(client.mailbox.uidValidity);
+    const updated = [];
+    const failed = [];
+    const validPairs = [];
+    for (const id of messageIds) {
+      const [idValidity, uid] = String(id).split(':');
+      if (idValidity !== validity || !/^[1-9]\d{0,9}$/.test(uid ?? '')) {
+        failed.push(id);
+      } else {
+        validPairs.push({ id, uid });
+      }
+    }
+    if (validPairs.length) {
+      const uidRange = validPairs.map(item => item.uid).join(',');
+      try {
+        if (isRead) await client.messageFlagsAdd(uidRange, ['\\Seen'], { uid: true });
+        else await client.messageFlagsRemove(uidRange, ['\\Seen'], { uid: true });
+        for (const item of validPairs) updated.push(item.id);
+      } catch {
+        for (const item of validPairs) failed.push(item.id);
+      }
+    }
+    return { synced: true, updated, failed };
   }, Client);
 }
 
@@ -254,7 +358,7 @@ function scanImapOrders(account, { since, until, cursor, watermark, signal }, Cl
             chunks.push(slice);
             size += slice.length;
           }
-          body = Buffer.concat(chunks).toString('utf8');
+          body = decodePartBuffer(Buffer.concat(chunks), part.parameters?.charset, part.type === 'text/html');
         }
         const headers = String(row.headers ?? '').replace(/\r?\n[ \t]+/g, ' ').split(/\r?\n/).map(line => {
           const colon = line.indexOf(':'); return { name: line.slice(0, colon), value: line.slice(colon + 1).trim() };
@@ -271,4 +375,4 @@ function scanImapOrders(account, { since, until, cursor, watermark, signal }, Cl
   }, Client);
 }
 
-module.exports = { listImap, listImapPage, readImap, readImapProductSource, listBridgeImap, readBridgeImap, probeImapMessage, moveImapToTrash, scanImapOrders };
+module.exports = { listImap, listImapPage, readImap, readImapProductSource, listBridgeImap, readBridgeImap, probeImapMessage, moveImapToTrash, setImapMessagesRead, scanImapOrders, decodePartBuffer };

@@ -4,7 +4,7 @@ const { hosts } = require('./order-retailers.cjs');
 const normalize = value => String(value ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
 const productName = value => normalize(value).normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/trading card game/g, 'tcg').replace(/[^a-z0-9]+/g, ' ').trim();
 const productIdentity = (retailer, product) => createHash('sha256').update(JSON.stringify([normalize(retailer), product.sku ? 'sku:' + normalize(product.sku) : 'name:' + normalize(product.name)])).digest('hex');
-const imageHosts = ['scene7.com', 'targetimg1.com', 'walmartimages.com', 'pokemoncenter.com', 'pokemon.com', 'menards.com', 'menardc.com', 'bbystatic.com', 'costco.com', 'costco-static.com', 'samsclub.com', 'lowes.com', 'gamestop.com', 'nike.com', 'nordstrommedia.com'];
+const imageHosts = ['scene7.com', 'targetimg1.com', 'walmartimages.com', 'pokemoncenter.com', 'pokemon.com', 'menards.com', 'menardc.com', 'bbystatic.com', 'costco.com', 'costco-static.com', 'samsclub.com', 'lowes.com', 'gamestop.com', 'nike.com', 'nordstrommedia.com', 'tcgplayer.com'];
 const matchesHost = (hostname, list) => list.some(host => hostname === host || hostname.endsWith('.' + host));
 const catalogName = value => productName(value).replace(/\bcollection box$/, 'collection');
 const searchableProduct = product => typeof product.name === 'string' && product.name.length <= 250 &&
@@ -68,7 +68,7 @@ function validatePhoto(data) {
   return photoData(Buffer.from(data.slice(data.indexOf(',') + 1), 'base64'));
 }
 async function readBounded(response, limit) {
-  if (!response.ok || Number(response.headers.get('content-length')) > limit) throw new Error('The retailer could not provide this image. Upload a photo or try another product link.');
+  if (!response.ok || !response.body || Number(response.headers.get('content-length')) > limit) throw new Error('The retailer could not provide this image. Upload a photo or try another product link.');
   const chunks = []; let length = 0;
   for await (const chunk of response.body) {
     length += chunk.length;
@@ -81,7 +81,13 @@ async function retrieve(raw, image, fetch, signal) {
   let url = approvedUrl(raw, image);
   for (let redirect = 0; redirect < 4; redirect++) {
     const response = await fetch(url.href, { signal, redirect: 'manual', headers: { Accept: image ? 'image/avif,image/webp,image/png,image/jpeg' : 'text/html', 'User-Agent': 'HabibiCart/1.0' } });
-    if ([301,302,303,307,308].includes(response.status)) { await response.body?.cancel(); url = approvedUrl(new URL(response.headers.get('location'), url).href, image); continue; }
+    if ([301,302,303,307,308].includes(response.status)) {
+      await response.body?.cancel();
+      const location = response.headers.get('location')?.trim();
+      if (!location) throw new Error('The retailer returned an incomplete redirect. Upload a photo instead.');
+      url = approvedUrl(new URL(location, url).href, image);
+      continue;
+    }
     return { bytes: await readBounded(response, image ? 1_500_000 : 2_000_000), url: url.href };
   }
   throw new Error('The retailer redirected too many times. Upload a photo instead.');
@@ -177,14 +183,108 @@ function catalogImages(html, product) {
   // Several different catalog IDs with the same title need a manual choice.
   return candidates.size === 1 ? [...candidates.values()] : [];
 }
+const TCG_SERIES_PREFIXES = ['mega evolution', 'scarlet and violet', 'sword and shield', 'sun and moon'];
+const TCG_GUARD_TERMS = [
+  'case', 'half', 'pokemon center', 'target exclusive', 'walmart exclusive', 'sams club', 'costco', 'international version',
+  'elite trainer box', 'booster box', 'booster bundle', 'sleeved', 'booster pack',
+  'mini tin', 'display', 'ultra premium collection', 'binder collection', 'tech sticker', 'knock out', 'blister', 'build and battle',
+  '2 pack', '3 pack', '4 pack', 'set of 2'
+];
+function cleanTcgCatalogText(value) {
+  let s = String(value ?? '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/\(\s*exclusive\s*\)/g, ' ')
+    .replace(/\bbooster\s+display\s+box(?:\s*\(\s*36\s*packs?\s*\))?/g, 'booster box')
+    .replace(/\bbooster\s+bundle(?:\s*\(\s*6\s*packs?\s*\))?/g, 'booster bundle')
+    .replace(/\bultra[\s-]+premium\s+collection\s+(?:day\s+and\s+night\s+bundle|set\s*\[\s*day\s+and\s+night\s*\])/g, 'ultra premium collection day and night')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  s = s.replace(/^pokemon\s+(?:trading\s+card\s+game|tcg)\s+/, '').replace(/^pokemon\s+/, '');
+  for (const prefix of TCG_SERIES_PREFIXES) {
+    if (s.startsWith(prefix + ' ') && s.length > prefix.length + 6) {
+      s = s.slice(prefix.length + 1).trim();
+      break;
+    }
+  }
+  return s;
+}
+function hasTcgTerm(text, term) {
+  return new RegExp(`(?:^| )${term}(?: |$)`).test(text);
+}
+function matchTcgplayerHit(results, rawProductName) {
+  if (!Array.isArray(results)) return undefined;
+  const target = cleanTcgCatalogText(rawProductName);
+  if (!target) return undefined;
+  const targetTokens = target.split(' ').filter(Boolean);
+  const exactMatches = [];
+  const relaxedTinMatches = [];
+  for (const hit of results) {
+    const id = Math.round(Number(hit?.productId));
+    if (!Number.isSafeInteger(id) || id <= 0 || typeof hit?.productName !== 'string') continue;
+    const rawCand = cleanTcgCatalogText(hit.productName);
+    const rawSet = cleanTcgCatalogText(String(hit.setName ?? '').replace(/^[a-z]{2,5}\d{0,3}\s*:\s*/i, ''));
+    const cand = rawSet && !rawCand.includes(rawSet) ? `${rawSet} ${rawCand}` : rawCand;
+    let guardFailed = false;
+    for (const term of TCG_GUARD_TERMS) {
+      if (hasTcgTerm(target, term) !== hasTcgTerm(cand, term)) { guardFailed = true; break; }
+    }
+    if (guardFailed) continue;
+    const candTokens = cand.split(' ').filter(Boolean);
+    const targetSet = new Set(targetTokens);
+    const candSet = new Set(candTokens);
+    if (targetSet.size === candSet.size && [...targetSet].every(t => candSet.has(t))) {
+      exactMatches.push({ id, title: hit.productName });
+      continue;
+    }
+    if (hasTcgTerm(target, 'mini tin') && !candSet.has('day') && !candSet.has('night')) {
+      const targetNoEdition = new Set([...targetSet].filter(t => t !== 'day' && t !== 'night'));
+      if (targetNoEdition.size === candSet.size && [...targetNoEdition].every(t => candSet.has(t))) {
+        relaxedTinMatches.push({ id, title: hit.productName });
+      }
+    }
+  }
+  if (exactMatches.length === 1) return exactMatches[0];
+  if (exactMatches.length === 0 && relaxedTinMatches.length === 1) return relaxedTinMatches[0];
+  return undefined;
+}
+async function findTcgplayerCatalogPhoto({ product, fetch = globalThis.fetch, signal }) {
+  if (!searchableProduct(product) || !/\bpok[eé]mon\b/i.test(product.name)) return undefined;
+  const query = cleanTcgCatalogText(product.name).replace(/\b(?:day|night)\b/g, '').replace(/\s+/g, ' ').trim();
+  if (!query) return undefined;
+  const endpoint = 'https://mp-search-api.tcgplayer.com/v1/search/request?' + new URLSearchParams({ q: query, isList: 'false' });
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    redirect: 'error',
+    signal,
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'HabibiCart/1.0' },
+    body: JSON.stringify({ algorithm: 'sales_dismax', from: 0, size: 20, filters: { term: { productLineName: ['pokemon'], productTypeName: ['Sealed Products'] } } })
+  });
+  const bytes = await readBounded(response, 500_000);
+  const parsed = JSON.parse(bytes.toString('utf8'));
+  const results = parsed?.results?.[0]?.results;
+  const match = matchTcgplayerHit(results, product.name);
+  if (!match) return undefined;
+  const imageUrl = `https://tcgplayer-cdn.tcgplayer.com/product/${match.id}_in_400x400.jpg`;
+  const image = await retrieve(imageUrl, true, fetch, signal);
+  return { photo: photoData(image.bytes), source: image.url, title: match.title, exact: true, catalogName: catalogName(product.name) };
+}
 async function findCatalogProductPhoto({ product, fetch = globalThis.fetch, signal }) {
   if (!searchableProduct(product)) return undefined;
   const query = catalogName(product.name).replace(/\btcg\b/g, 'trading card game');
   const source = 'https://www.gamestop.com/search/?' + new URLSearchParams({ q: query });
-  const page = await retrieve(source, false, fetch, signal);
-  const [match] = catalogImages(page.bytes.toString('utf8'), product);
-  if (!match) return undefined;
-  const image = await retrieve(match.image, true, fetch, signal);
-  return { photo: photoData(image.bytes), source, title: match.title, exact: true, catalogName: catalogName(product.name) };
+  try {
+    const page = await retrieve(source, false, fetch, signal);
+    const [match] = catalogImages(page.bytes.toString('utf8'), product);
+    if (match) {
+      const image = await retrieve(match.image, true, fetch, signal);
+      return { photo: photoData(image.bytes), source, title: match.title, exact: true, catalogName: catalogName(product.name) };
+    }
+  } catch { signal?.throwIfAborted(); }
+  try {
+    return await findTcgplayerCatalogPhoto({ product, fetch, signal });
+  } catch { signal?.throwIfAborted(); return undefined; }
 }
-module.exports = { productIdentity, productPage, sourceProductLink, sourcePhotoProduct, productName, validatePhoto, approvedUrl, pageImage, findProductPhoto, catalogName, searchableProduct, catalogImages, findCatalogProductPhoto, cachedCatalogPhoto };
+module.exports = { productIdentity, productPage, sourceProductLink, sourcePhotoProduct, productName, validatePhoto, approvedUrl, pageImage, findProductPhoto, catalogName, searchableProduct, catalogImages, matchTcgplayerHit, findTcgplayerCatalogPhoto, findCatalogProductPhoto, cachedCatalogPhoto };

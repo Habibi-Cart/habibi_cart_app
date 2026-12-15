@@ -19,7 +19,7 @@ interface DraftFields {
 }
 
 export const SmsSettings: React.FC = () => {
-  const { showToast } = useProfileStore();
+  const showToast = useProfileStore(s => s.showToast);
   const [state, setState] = useState<SmsSettingsState>({ defaultProvider: null, providers: FALLBACK_PROVIDERS });
   const [loading, setLoading] = useState(true);
   const [drafts, setDrafts] = useState<Record<string, DraftFields>>({});
@@ -163,6 +163,7 @@ export const SmsSettings: React.FC = () => {
   };
 
   const defaultProviderInfo = state.providers.find(p => p.id === state.defaultProvider);
+  const gearSmsProvider = state.providers.find(p => p.id === 'gearsms');
 
   return (
     <div className="space-y-4">
@@ -198,11 +199,14 @@ export const SmsSettings: React.FC = () => {
             SMS API settings are available inside the Habibi Cart desktop app.
           </p>
         )}
-        {desktopSms && (
+        {desktopSms && gearSmsProvider?.configured && (
           <p className="mt-3 text-xs text-amber-700 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/60 rounded-lg px-3 py-2">
-            <strong>Note:</strong> GearSMS is the default provider and uses <strong>Tier 2</strong> numbers first.
-            Tier 2 may bill immediately when the number is allocated &mdash; if the verification is not completed,
-            the charge is usually non-refundable.
+            <strong>Note:</strong>{' '}
+            {defaultProviderInfo?.id === 'gearsms'
+              ? 'GearSMS is your current default provider and uses '
+              : 'When GearSMS is used, it requests '}
+            <strong>Tier 2</strong> numbers first. Tier 2 may bill immediately when the number is allocated &mdash; if
+            the verification is not completed, the charge is usually non-refundable.
           </p>
         )}
         {globalError && (
@@ -262,6 +266,11 @@ export const SmsSettings: React.FC = () => {
                           ? `Saved key: ${provider.maskedKey}${provider.lastBalance ? ` · Balance: ${provider.lastBalance}` : ''}`
                           : provider.docsHint}
                       </p>
+                      {provider.id === 'gearsms' && !provider.configured && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">
+                          Uses Tier 2 numbers first; allocated numbers may bill immediately and are usually non-refundable.
+                        </p>
+                      )}
                     </div>
                   </div>
 

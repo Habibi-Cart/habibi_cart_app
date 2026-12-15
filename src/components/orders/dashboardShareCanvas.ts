@@ -125,7 +125,7 @@ function successBar(ctx: CanvasRenderingContext2D, x: number, y: number, w: numb
     ctx.restore();
   }
 }
-function drawMetrics(ctx: CanvasRenderingContext2D, data: DashboardShareData, night: boolean) {
+function drawMetrics(ctx: CanvasRenderingContext2D, data: DashboardShareData, night: boolean, hideSpend = false) {
   const cardWidth = (contentWidth - 42) / 4, top = 330, cardHeight = 137;
   const colors = night ? [
     ['#182e2b', '#285448', '#83e5c3', '#56ddb3', '#0b9165'], ['#32202d', '#5a3044', '#ff9bb4', '#ff91a9', '#df3159'],
@@ -139,7 +139,9 @@ function drawMetrics(ctx: CanvasRenderingContext2D, data: DashboardShareData, ni
     { name: 'Successful checkouts', values: [count(data.successful)], icon: 'cart' },
     { name: 'Failed orders', values: [count(data.failed)], icon: 'cross' },
     { name: 'Success rate', values: [rate === undefined ? '—' : percentage.format(rate)], icon: 'check' },
-    { name: 'Total spent', values: data.spend.length ? data.spend.map(shareRoundedMoney) : ['—'], icon: 'coins' },
+    hideSpend
+      ? { name: 'Items ordered', values: [itemCount(data)], icon: 'box' }
+      : { name: 'Total spent', values: data.spend.length ? data.spend.map(shareRoundedMoney) : ['—'], icon: 'coins' },
   ];
   metrics.forEach((metric, i) => {
     const x = inset + i * (cardWidth + 14), [fill, border, valueColor, tone, iconFill] = colors[i];
@@ -163,7 +165,7 @@ function drawMetrics(ctx: CanvasRenderingContext2D, data: DashboardShareData, ni
       if (data.totalOrders) successBar(ctx, x + 18, footerY, barWidth, rate ?? 0);
       else panel(ctx, x + 18, footerY, barWidth, 8, night ? '#493460' : '#e5d8ff', undefined, 8);
       label(ctx, footer, x + cardWidth - 18 - footerWidth, footerY - 5, tone, 12, 500, footerWidth + 1);
-    } else label(ctx, itemCount(data) + ' Items', x + 18, footerY - 5, tone, 12, 500, cardWidth - 36);
+    } else label(ctx, hideSpend ? 'Spend hidden' : itemCount(data) + ' Items', x + 18, footerY - 5, tone, 12, 500, cardWidth - 36);
   });
 }
 function drawRetailer(ctx: CanvasRenderingContext2D, item: DashboardShareItem, image: HTMLImageElement | undefined, p: Palette, x: number, y: number, available: number, size = 15, logoSize = 28) {
@@ -240,7 +242,7 @@ function drawItems(ctx: CanvasRenderingContext2D, p: Palette, data: DashboardSha
 }
 
 /** A single sanitized PNG supplies the preview, file download and clipboard. */
-export async function createDashboardSharePng(data: DashboardShareData, theme: 'light' | 'dark', displayName?: string): Promise<Blob> {
+export async function createDashboardSharePng(data: DashboardShareData, theme: 'light' | 'dark', displayName?: string, options?: { hideSpend?: boolean }): Promise<Blob> {
   const dimensions = recapImageSize(data), canvas = document.createElement('canvas'); canvas.width = dimensions.width; canvas.height = dimensions.height;
   const ctx = canvas.getContext('2d'); if (!ctx) throw new Error('The dashboard share image could not be prepared.');
   const p = themes[theme], night = theme === 'dark', items = sharePageItems(data);
@@ -259,6 +261,6 @@ export async function createDashboardSharePng(data: DashboardShareData, theme: '
   const sourceWidth = Math.min(warehouse.naturalWidth, warehouse.naturalHeight / 2 * contentWidth / 213);
   ctx.drawImage(warehouse, (warehouse.naturalWidth - sourceWidth) / 2, (warehouse.naturalHeight - sourceHeight) / 2, sourceWidth, sourceHeight, inset, 99, contentWidth, 213);
   ctx.restore(); ctx.beginPath(); ctx.roundRect(inset, 99, contentWidth, 213, 20); ctx.strokeStyle = p.border; ctx.lineWidth = 1; ctx.stroke();
-  drawMetrics(ctx, data, night); drawItems(ctx, p, data, items.map((_item, index) => ({ photo: photos[index], retailer: retailers[index] })), night);
+  drawMetrics(ctx, data, night, options?.hideSpend === true); drawItems(ctx, p, data, items.map((_item, index) => ({ photo: photos[index], retailer: retailers[index] })), night);
   return new Promise((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Could not encode the dashboard share image.')), 'image/png'));
 }

@@ -111,8 +111,9 @@
 .nd-share-dialog[data-share-theme="dark"] .nd-share-settings :is(select, input:not([type="checkbox"])) { background: #ffffff08; border-color: #6d7286; box-shadow: 0 2px 4px #00000038; }
 .nd-share-settings input:not([type="date"], [type="checkbox"]), .nd-share-settings select { padding: 8px 18px; }
 .nd-share-settings select option { background: var(--nd-bg); color: var(--nd-text); }
-.nd-share-privacy { border-top: 1px solid var(--nd-border); padding-top: 22px; margin-top: 28px; }
-.nd-share-privacy > label:first-child { display: grid; grid-template-columns: 30px 1fr 58px; align-items: center; gap: 10px; font-weight: 700; font-size: clamp(15px, 1.24vw, 21px); }
+.nd-share-privacy { display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--nd-border); padding-top: 18px; margin-top: 22px; }
+.nd-share-privacy > label { display: grid; grid-template-columns: 30px 1fr 58px; align-items: center; gap: 10px; font-weight: 700; font-size: clamp(14px, 1.18vw, 20px); }
+.nd-share-privacy > p { margin-top: 2px; }
 .nd-share-privacy input[type="checkbox"] { position: relative; appearance: none; width: 58px; height: 32px; border: 1px solid var(--nd-border); border-radius: 18px; background: #d0c7df; cursor: pointer; }
 .nd-share-dialog[data-share-theme="dark"] .nd-share-privacy input[type="checkbox"] { background: #48516b; border-color: #525b76; }
 .nd-share-privacy input[type="checkbox"]::before { content: ''; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px #15032e30; }
@@ -140,27 +141,27 @@
   .nd-share-crown { height: 108px; top: 6px; right: 22px; }
   .nd-share-close { width: 40px; min-height: 38px; top: 10px; right: 12px; padding: 7px; }
   .nd-share-body { gap: 14px; padding: 0 16px 18px; grid-template-columns: minmax(0, 2.14fr) minmax(270px, 1fr); }
-  .nd-share-settings { padding: 54px 18px 18px; border-radius: 18px; }
-  .nd-share-theme-switch { right: 16px; top: 12px; border-radius: 12px; }
+  .nd-share-settings { padding: 48px 18px 14px; border-radius: 18px; }
+  .nd-share-theme-switch { right: 16px; top: 10px; border-radius: 12px; }
   .nd-share-theme-switch button { width: 48px; height: 30px; border-radius: 11px; }
   .nd-share-theme-switch button svg { width: 20px; height: 20px; }
-  .nd-share-filter-card h3 { margin-bottom: 8px; font-size: 17px; gap: 8px; }
-  .nd-share-filter-card h3 svg, .nd-share-privacy > label > svg { width: 22px; height: 22px; }
-  .nd-share-date-fields { margin-top: 10px; gap: 10px; }
-  .nd-share-settings :is(select, input:not([type="checkbox"])) { min-height: 37px; font-size: 15px; border-radius: 10px; }
-  .nd-share-settings input:not([type="date"], [type="checkbox"]), .nd-share-settings select { padding: 6px 10px; }
-  .nd-share-date-fields input { padding: 6px 4px 6px 33px; }
+  .nd-share-filter-card h3 { margin-bottom: 6px; font-size: 16px; gap: 8px; }
+  .nd-share-filter-card h3 svg, .nd-share-privacy > label > svg { width: 20px; height: 20px; }
+  .nd-share-date-fields { margin-top: 8px; margin-bottom: 6px; gap: 10px; }
+  .nd-share-settings :is(select, input:not([type="checkbox"])) { min-height: 35px; font-size: 14px; border-radius: 10px; }
+  .nd-share-settings input:not([type="date"], [type="checkbox"]), .nd-share-settings select { padding: 5px 10px; }
+  .nd-share-date-fields input { padding: 5px 4px 5px 33px; }
   .nd-share-date-fields label > svg { left: 9px; width: 18px; }
-  .nd-share-section-heading { margin-top: 18px; }
-  .nd-share-privacy { margin-top: 18px; padding-top: 18px; }
-  .nd-share-privacy > label:first-child { grid-template-columns: 24px 1fr 44px; gap: 7px; font-size: 15px; }
-  .nd-share-privacy input[type="checkbox"] { width: 44px; height: 26px; }
-  .nd-share-privacy input[type="checkbox"]::before { top: 3px; left: 3px; width: 18px; height: 18px; }
-  .nd-share-privacy input[type="checkbox"]:checked::before { transform: translateX(18px); }
-  .nd-share-settings p { font-size: 12px; margin-top: 8px; }
-  .nd-share-footer { padding-top: 16px; gap: 9px; }
-  .nd-share-footer .nd-share-button { min-height: 44px; font-size: 15px; gap: 7px; }
-  .nd-share-footer .nd-share-button svg { width: 20px; height: 20px; }
+  .nd-share-section-heading { margin-top: 12px; }
+  .nd-share-privacy { gap: 7px; margin-top: 12px; padding-top: 12px; }
+  .nd-share-privacy > label { grid-template-columns: 22px 1fr 44px; gap: 7px; font-size: 14px; }
+  .nd-share-privacy input[type="checkbox"] { width: 44px; height: 24px; }
+  .nd-share-privacy input[type="checkbox"]::before { top: 2px; left: 2px; width: 18px; height: 18px; }
+  .nd-share-privacy input[type="checkbox"]:checked::before { transform: translateX(20px); }
+  .nd-share-settings p { font-size: 11.5px; margin-top: 5px; }
+  .nd-share-footer { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding-top: 12px; gap: 8px; }
+  .nd-share-footer .nd-share-button { min-height: 40px; min-width: 0; padding: 6px 8px; font-size: 13px; gap: 5px; }
+  .nd-share-footer .nd-share-button svg { width: 17px; height: 17px; flex: none; }
 }
 @media (max-width: 1200px) {
   .nd-share-dialog { --nd-header-height: 128px; --nd-settings-rise: 64px; }

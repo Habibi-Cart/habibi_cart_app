@@ -310,3 +310,63 @@ test('ordersScanRaffles scans incrementally from lastScan and reuses IMAP waterm
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('parseRaffleMessage decodes HTML entities in subjects and product titles (e.g. Pok&#233;mon and You&#39;ve)', () => {
+  const parsed = parseRaffleMessage({
+    id: 'msg-entity-1',
+    accountId: 'acc-1',
+    accountEmail: 'user@outlook.com',
+    from: 'store-news@amazon.com',
+    to: ['buyer@icloud.com'],
+    receivedAt: '2026-12-10T15:00:00Z',
+    subject: 'You&#39;ve been invited to purchase Pok&#233;mon Trading Card Game &amp; ETB',
+    html: true,
+    body: '<p>Your invitation expires within 24 hours.</p><a href="https://www.amazon.com/dp/B0POKE123?a=1&amp;b=2">Buy Now</a>'
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.kind, 'invited');
+  assert.equal(parsed.subject, "You've been invited to purchase Pokémon Trading Card Game & ETB");
+  assert.equal(parsed.product, 'Pokémon Trading Card Game & ETB');
+  assert.equal(parsed.claimUrl, 'https://www.amazon.com/dp/B0POKE123?a=1&b=2');
+});
+
+test('unified lookback supports Today/7/14/30/90 days max and clamps legacy 365-day settings cleanly', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'habibi-raffle-lookback-'));
+  const storePath = path.join(dir, 'email-orders.enc');
+  let stored = {
+    version: 1, parserVersion: 10, raffleParserVersion: 2,
+    settings: { accountIds: ['acc-1'], days: 365, automatic: false },
+    checkpoints: {}, raffleCheckpoints: {}, orders: [],
+    raffles: [{
+      id: 'r-legacy', key: 'r-legacy', parserVersion: 2, retailer: 'Amazon', knownRetailer: true,
+      kind: 'invited', matchedPhrase: "You've been invited",
+      subject: 'You&#39;ve been invited to purchase Pok&#233;mon TCG',
+      product: 'Pok&#233;mon TCG', from: 'store-news@amazon.com', accountId: 'acc-1',
+      accountEmail: 'inbox1@gmail.com', messageId: 'm-leg', originalRecipient: 'buyer@icloud.com',
+      receivedAt: '2026-12-10T15:00:00Z', snippet: 'Your invitation expires within 24 hours.',
+      text: 'Your invitation expires within 24 hours.'
+    }]
+  };
+  const orders = createOrders({
+    path: storePath,
+    readEncrypted: async () => structuredClone(stored),
+    writeEncrypted: async (_f, val) => { stored = structuredClone(val); },
+    listAccounts: async () => [{ id: 'acc-1', email: 'inbox1@gmail.com', connected: true }],
+    scanPage: async () => ({ messages: [], nextCursor: null }),
+    now: () => Date.parse('2026-12-10T18:00:00Z')
+  });
+  try {
+    const view = await orders.ordersList();
+    assert.equal(view.settings.days, 90, 'Legacy 365-day setting clamps to 90 days max');
+    assert.equal(view.raffles[0].product, 'Pokémon TCG', 'Legacy mangled raffle title repairs on load');
+    await orders.ordersConfigure({ accountIds: ['acc-1'], days: 1, automatic: false });
+    await orders.ordersConfigure({ accountIds: ['acc-1'], days: 14, automatic: false });
+    await assert.rejects(
+      orders.ordersConfigure({ accountIds: ['acc-1'], days: 365, automatic: false }),
+      /scan period/i
+    );
+    orders.closeOrders();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

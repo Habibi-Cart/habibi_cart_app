@@ -7,7 +7,8 @@ import {
   SlidersHorizontal} from 'lucide-react';
 import type { AddressFormatOptions } from '../../utils/addressFormatter';
 import { formatComponentAddress } from '../../utils/componentAddressGeneration';
-import { generateAddressJigs, type AddressJigOptions, type AddressJig } from '../../utils/jigEngine';
+import { addressDraftFormats } from '../../utils/addressDraftFormats';
+import { addressVariationKey, orderAddressVariations, type AddressJigOptions, type AddressJig } from '../../utils/jigEngine';
 
 interface AddressToolsModalProps {
   jigSettings?: AddressJigOptions;
@@ -41,11 +42,25 @@ export const AddressToolsModal: React.FC<AddressToolsModalProps> = ({
 
   // Selected Jig candidate state
   const [selectedJigIndex, setSelectedJigIndex] = useState<number>(0);
+  const [includeHouseTags, setIncludeHouseTags] = useState<boolean>(() =>
+    allowSyntheticDescriptors ?? (jigSettings?.allowSyntheticDescriptors ?? (addressType !== 'apartment' && !originalAddress2.trim()))
+  );
+  const [includeLine1Prefix, setIncludeLine1Prefix] = useState<boolean>(() => jigSettings?.addRandomPrefix === true);
 
-  // Pre-generate rich jig options for this address
+  // Pre-generate rich jig options for this address using the unified draft format engine
   const jigOptions = useMemo(() => {
-    return generateAddressJigs(originalAddress1, originalAddress2, 16, { addressType, allowSyntheticDescriptors, ...jigSettings });
-  }, [originalAddress1, originalAddress2, addressType, allowSyntheticDescriptors, jigSettings]);
+    const mergedOptions: AddressJigOptions = {
+      addressType,
+      ...jigSettings,
+      allowSyntheticDescriptors: includeHouseTags,
+      addRandomPrefix: includeLine1Prefix
+    };
+    const advanced = includeHouseTags || includeLine1Prefix;
+    const origKey = addressVariationKey(originalAddress1, originalAddress2);
+    const all = addressDraftFormats({ address1: originalAddress1, address2: originalAddress2 }, mergedOptions, advanced).candidates
+      .filter(candidate => addressVariationKey(candidate.address1, candidate.address2) !== origKey);
+    return orderAddressVariations(all, mergedOptions, () => 0.5).slice(0, 24);
+  }, [originalAddress1, originalAddress2, addressType, jigSettings, includeHouseTags, includeLine1Prefix]);
 
   // Selected candidate or custom
   const currentJig = jigOptions[selectedJigIndex] || {
@@ -127,7 +142,25 @@ export const AddressToolsModal: React.FC<AddressToolsModalProps> = ({
                 <span className="text-xs text-zinc-500 dark:text-slate-400">Preserves the supplied address</span>
               </div>
 
-              <p className="text-[13px] text-zinc-600 dark:text-slate-300">Keeps your house number and real unit. Variations use street abbreviations, case, and existing unit placement. Delivery is not verified.</p>
+              <p className="text-[13px] text-zinc-600 dark:text-slate-300">Keeps your house number and real unit. Apartments vary Apt / Unit / # formats; houses can add natural residential secondary tags and optional 3-letter Line 1 prefixes. Delivery is not verified.</p>
+              <div className="flex flex-wrap gap-3 rounded-xl border border-zinc-200 dark:border-slate-800 bg-zinc-50/70 dark:bg-slate-800/50 px-3 py-2 text-xs">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeHouseTags}
+                    onChange={e => { setIncludeHouseTags(e.target.checked); setSelectedJigIndex(0); }}
+                  />
+                  <span>Residential house tags (Floor, Rear, Upper, Side…)</span>
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeLine1Prefix}
+                    onChange={e => { setIncludeLine1Prefix(e.target.checked); setSelectedJigIndex(0); }}
+                  />
+                  <span>3-letter Line 1 prefixes (e.g. BKP 123 Main St)</span>
+                </label>
+              </div>
               {/* Jigs List */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-60 overflow-y-auto pr-1">
                 {jigOptions.map((jig, idx) => {

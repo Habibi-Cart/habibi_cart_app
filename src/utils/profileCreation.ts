@@ -1,6 +1,7 @@
 import type { AddressJigOptions, CardReference, Group, Profile } from '../types';
 import { emailListErrors, generateQuickRandom, parseAccounts, parseQuickEmails, validateQuickEmails, type EmailAccount } from './quickGeneration';
-import { generateBulkProfiles } from './jigEngine';
+import { generateBulkProfiles, jigCatchAllEmail } from './jigEngine';
+import { cleanDomainName } from './batchProfileGenerator';
 import { generateNames} from '../data/nameVariations';
 import { assertGenerationQuantity, MAX_ADDRESS_JIG_PROFILES, MAX_GENERATION_QUANTITY } from './generationLimits';
 import { addressJigErrors, addressJigNames, planSavedAddressJigs, savedAddressInput, shareOut, type AddressJigPlan, type AddressJigSettings, type ShortageChoice } from './addressJigBatch';
@@ -22,8 +23,8 @@ export interface ProfileCreationConfiguration {
   quantity: number;
   /** 'group' numbers after the group name, 'email' copies each email, 'custom' numbers after the given text. */
   naming: ProfileNaming;
-  /** 'saved' takes the first unused emails from a Saved Library list; the wizard fills `text` with them. */
-  email: { mode: 'random' | 'paste' | 'saved'; text: string; listId?: string };
+  /** 'saved' takes the first unused emails from a Saved Library list; 'catchall' generates realistic handles on a custom domain. */
+  email: { mode: 'random' | 'catchall' | 'paste' | 'saved'; text: string; listId?: string; catchAllDomain?: string };
   // The wizard opts into literal Keep; existing API callers retain their legacy contract.
   names: CreationNameSettings;
   /** phoneMode 'jig' keeps the typed phone's area code and randomizes the rest for each profile. 'saved' jigs Saved Library addresses (addressJigs). */
@@ -61,13 +62,16 @@ export const isAddressJigBatch = (config: ProfileCreationConfiguration): boolean
 export function createAddressJigConfiguration(groupId: string, seed: number): ProfileCreationConfiguration {
   const base = createProfileConfiguration(groupId);
   return { ...base, method: 'custom', quantity: 0, shipping: { ...base.shipping, mode: 'saved' },
-    addressJigs: { addresses: [], perAddress: 3, allowAdvanced: false, names: 'same', phone: 'keep', seed }, shortage: { emails: 'wait', cards: 'wait' } };
+    addressJigs: { addresses: [], perAddress: 3, allowAdvanced: true, names: 'same', phone: 'keep', seed }, shortage: { emails: 'wait', cards: 'wait' } };
 }
 /** Explicit wizard choices; legacy callers retain their original Keep/generator contract. */
 export function withWizardNameControls(config: ProfileCreationConfiguration, componentMethods = false): ProfileCreationConfiguration {
   const components = emptyNameControls();
   if (!isAddressJigBatch(config)) components.firstName.mode = components.lastName.mode = 'generate';
-  if(componentMethods)for(const key of ['firstName','lastName'] as const)components[key].generationMethod=config.names.mode;
+  if (componentMethods) {
+    for (const key of ['firstName', 'lastName'] as const) components[key].generationMethod = config.names.mode;
+    components.firstName.sameInitial = true;
+  }
   return { ...config, names: { ...config.names, independent: true, components } };
 }
 
@@ -175,6 +179,12 @@ export function configurationErrors(config: ProfileCreationConfiguration, groups
   }
   if (checks(0) && !groups.some(g => g.id === config.groupId)) errors.push('Choose an existing destination group.');
   if (checks(0) && config.naming?.mode === 'custom' && !config.naming.text.trim()) errors.push('Enter the text to start each profile name with.');
+  if (checks(1) && config.email.mode === 'catchall') {
+    const cleanDomain = cleanDomainName(config.email.catchAllDomain || '');
+    if (!cleanDomain || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleanDomain)) {
+      errors.push('Enter a valid catch-all domain, such as yourdomain.com.');
+    }
+  }
   if (checks(1) && config.email.mode === 'paste') {
     if (jigBatch) { const emails = parseQuickEmails(config.email.text); errors.push(...(emails.length ? [] : ['Paste at least one email, one per line.']), ...emailListErrors(emails)); }
     else {
@@ -196,7 +206,7 @@ export function configurationErrors(config: ProfileCreationConfiguration, groups
   if (checks(2) && config.names.independent) {
     if(!jigBatch)errors.push(...nameControlErrors(config.names.components, config.quantity));
     if (!jigBatch) for (const key of ['firstName', 'lastName'] as const) { const control=effectiveNameControl(config.names,key); if(control.mode==='generate'&&nameMethod(config.names,control)==='smart'&&!isValidNameComponent(nameReference(config.names,key)))errors.push(`Enter a reference ${key === 'firstName' ? 'first' : 'last'} name for Smart generation.`); }
-    if (config.quantity > 0 && (jigBatch || config.quantity <= 50)) try { resolvedCreationNames(config, jigBatch ? planSavedAddressJigs(config.addressJigs!, existing).rows : undefined, () => 0.5, existing.filter(p => p.groupId === config.groupId).map(p => p.shippingName)); } catch (e) { errors.push((e as Error).message); }
+    if (config.quantity > 0 && (jigBatch || config.quantity <= 50)) try { const groupExisting = existing.filter(p => p.groupId === config.groupId); resolvedCreationNames(config, jigBatch ? planSavedAddressJigs(config.addressJigs!, groupExisting).rows : undefined, () => 0.5, groupExisting.map(p => p.shippingName)); } catch (e) { errors.push((e as Error).message); }
   } else if (checks(2) && generatedNames) {
     if (config.names.mode === 'smart' && (['firstName', 'lastName'] as const).some(key => (!config.names.components || config.names.components[key].mode === 'keep') && !isValidNameComponent(config.names[key]))) errors.push('Enter a reference name using letters for each kept component.');
     if (!jigBatch && config.quantity > 0 && config.quantity <= 50) try { generateNames(config.names, config.quantity, () => 0.5, existing.filter(p => p.groupId === config.groupId).map(p => p.shippingName)); } catch (e) { errors.push((e as Error).message); }
@@ -206,10 +216,10 @@ export function configurationErrors(config: ProfileCreationConfiguration, groups
   }
   if (checks(3) && config.shipping.mode === 'saved') {
     if (!config.addressJigs) errors.push('Choose the saved addresses to jig.');
-    else errors.push(...addressJigErrors(config.addressJigs, planSavedAddressJigs(config.addressJigs, existing)));
+    else errors.push(...addressJigErrors(config.addressJigs, planSavedAddressJigs(config.addressJigs, existing.filter(p => p.groupId === config.groupId))));
   }
   const selected = paymentCards(config, cards);
-  if (checks(4) && config.payment.mode === 'address' && !jigBatch) errors.push('Address-specific assignment requires selected Saved Library addresses. Choose Jig Saved Addresses.');
+  if (checks(4) && config.payment.mode === 'address' && !jigBatch) errors.push('Address-specific assignment requires selected Saved Library addresses. Choose Jig by Saved Addresses.');
   if (checks(4) && config.payment.mode === 'saved' && (!selected.length || selected.length !== config.payment.cardIds.length)) errors.push('Select at least one saved card or choose Assign Later.');
   if (checks(4) && config.payment.mode === 'add' && !selected.length) errors.push('Finish entering the new card or choose Assign Later before continuing.');
   if (checks(5) && config.payment.mode !== 'address') {
@@ -231,7 +241,7 @@ export function configurationErrors(config: ProfileCreationConfiguration, groups
 /** Things worth knowing that do not stop generation, such as emails already in the library. */
 export function configurationWarnings(config: ProfileCreationConfiguration, existing: readonly Profile[], step?: number): string[] {
   const warnings: string[] = [];
-  if ((step === undefined || step === 1) && config.email.mode !== 'random') {
+  if ((step === undefined || step === 1) && config.email.mode !== 'random' && config.email.mode !== 'catchall') {
     const used = new Set(existing.filter(p => p.groupId === config.groupId).map(p => p.email.trim().toLowerCase()));
     const repeated = validateQuickEmails(config.email.text).emails.filter(email => used.has(email.toLowerCase()));
     if (repeated.length) warnings.push(`${repeated.length === 1 ? `${repeated[0]} is` : `${repeated.length} of these emails are`} already used in this group. You can still continue.`);
@@ -261,7 +271,8 @@ export function prepareConfiguredProfiles(config: ProfileCreationConfiguration, 
   const errors = configurationErrors(config, groups, cards, existing);
   if (errors.length) throw new Error(errors.join(' '));
   const group = groups.find(g => g.id === config.groupId)!;
-  let jigPlan = isAddressJigBatch(config) ? planSavedAddressJigs(config.addressJigs!, existing) : undefined;
+  const groupExisting = existing.filter(p => p.groupId === config.groupId);
+  let jigPlan = isAddressJigBatch(config) ? planSavedAddressJigs(config.addressJigs!, groupExisting) : undefined;
   let rows = jigPlan?.rows;
   let quantity = rows ? rows.length : config.quantity;
   const groupNames = existing.filter(p => p.groupId === config.groupId).map(p => p.shippingName);
@@ -275,12 +286,27 @@ export function prepareConfiguredProfiles(config: ProfileCreationConfiguration, 
   }
   const labels = nextProfileNames(group, existing, quantity);
   // Supplied emails may carry an account password (email:password), which becomes the profile's password.
-  const accounts: EmailAccount[] = config.email.mode !== 'random' ? parseAccounts(config.email.text) : [];
+  const accounts: EmailAccount[] = config.email.mode === 'paste' || config.email.mode === 'saved' ? parseAccounts(config.email.text) : [];
   const usedEmails = new Set(existing.map(p => p.email.trim().toLowerCase()));
   const nonce = Math.floor(random() * 2 ** 32).toString(36);
+  const catchAllDomain = config.email.mode === 'catchall' ? cleanDomainName(config.email.catchAllDomain || '') : '';
   const batchAccounts = names.map((name, i): EmailAccount => {
     // Address jigs hand supplied emails out in spread order; when there are too few, they repeat or the rest wait.
-    if (config.email.mode !== 'random') return (rows ? shareOut(accounts, rows[i].spreadRank, config.shortage?.emails ?? 'wait') : accounts[i]) ?? { email: '' };
+    if (config.email.mode === 'paste' || config.email.mode === 'saved') {
+      return (rows ? shareOut(accounts, rows[i].spreadRank, config.shortage?.emails ?? 'wait') : accounts[i]) ?? { email: '' };
+    }
+    if (config.email.mode === 'catchall') {
+      let email = jigCatchAllEmail(catchAllDomain, name.firstName, name.lastName, undefined, random);
+      for (let attempt = 0; attempt < 16 && (!email || usedEmails.has(email.toLowerCase())); attempt++) {
+        email = jigCatchAllEmail(catchAllDomain, name.firstName, name.lastName, undefined, random);
+      }
+      if (!email || usedEmails.has(email.toLowerCase())) {
+        const base = (name.firstName || 'user').toLowerCase().replace(/[^a-z]/g, '') || 'user';
+        email = `${base}.${nonce}${i + 1}@${catchAllDomain}`;
+      }
+      usedEmails.add(email.toLowerCase());
+      return { email };
+    }
     const email = `${name.firstName.toLowerCase().replace(/[^a-z]/g, '')}.${nonce}.${labels[i].replace(/[^a-z0-9]/gi, '').slice(-40).toLowerCase()}@example.invalid`;
     // Pasted emails may repeat saved ones (the review warns); generated ones never do.
     if (usedEmails.has(email.toLowerCase())) throw new Error('A generated email conflicts with an existing profile. Generate again.');
@@ -330,7 +356,7 @@ export function prepareConfiguredProfiles(config: ProfileCreationConfiguration, 
       if(row&&config.names.independent){const identity=captureCoreIdentity(p);p={...p,coreIdentity:{...identity,firstName:payer.firstName,lastName:payer.lastName,billingName:p.billingName!.trim(),payment:{...identity.payment,nameOnCard:p.nameOnCard||p.billingName!.trim()}}};}
     }
     // Billing keeps the real number above; only the shipping contact number is jigged.
-    const jigPhone = (config.shipping.mode === 'custom' && config.shipping.phoneMode === 'jig') || (!!row && config.addressJigs!.phone === 'jig' && !phoneSynthetic);
+    const jigPhone = (config.shipping.mode === 'custom' && config.shipping.phoneMode === 'jig') || (!!row && config.addressJigs!.phone === 'jig');
     const originalPhone = jigPhone ? northAmericanPhoneDigits(p.shippingPhone) : undefined;
     if (originalPhone) {
       usedPhones.add(originalPhone);
@@ -377,8 +403,9 @@ export function completeConfiguredProfiles(prepared: PreparedProfileCreation, gr
     const reasons=completionReasons(p);
     return {...p,generationIndex:i,status:reasons.length?'incomplete':'complete',incompleteReasons:reasons};
   });
-  if (config.payment.mode === 'address') results = planAddressCardAssignments(results, config.addressJigs!.addresses, cards, existing).map(p => { const reasons = completionReasons(p); return { ...p, status: reasons.length ? 'incomplete' as const : 'complete' as const, incompleteReasons: reasons }; });
-  assertUniqueGeneratedAddresses(results,existing);
+  const scopedExisting = isAddressJigBatch(config) ? existing.filter(p => p.groupId === config.groupId) : existing;
+  if (config.payment.mode === 'address') results = planAddressCardAssignments(results, config.addressJigs!.addresses, cards, scopedExisting).map(p => { const reasons = completionReasons(p); return { ...p, status: reasons.length ? 'incomplete' as const : 'complete' as const, incompleteReasons: reasons }; });
+  assertUniqueGeneratedAddresses(results, scopedExisting);
   const failures=draftCommitErrors(results,existing,config.groupId,cards);
   if (failures.length) throw new Error(failures.join(' '));
   return results;
@@ -396,12 +423,12 @@ function withAddressJig(p: Profile, a: AddressJig, advancedConfirmed: boolean): 
 export function rejigDraftAddress(p: Profile, peers: readonly Profile[], random = () => 0.5): Profile {
   if (p.syntheticFields?.includes('address')) return regenerateSyntheticField(p, 'address', peers, random);
   if (!p.addressJigMode || !p.baseAddress) throw new Error('This address was not generated from a jig. Edit it directly.');
+  const others = peers.filter(x => x.id !== p.id);
   if(p.addressRepresentation&&p.addressRepresentation.key===shippingVariantKey(p)){
     const input={...p.baseAddress,city:p.shippingCity,state:p.shippingState,zip:p.shippingZip,country:p.shippingCountry,addressJigOptions:p.addressJigOptions};
-    const a=planAddressBatch(input,1,peers,p.addressAdvancedConfirmed===true,random,undefined,true).variants[0];
+    const a=planAddressBatch(input,1,[...others,p],p.addressAdvancedConfirmed===true,random,undefined,true).variants[0];
     if(a)return withAddressJig(p,a,p.addressAdvancedConfirmed===true);
   }
-  const others = peers.filter(x => x.id !== p.id);
   const input = { address1: p.shippingAddress1, address2: p.shippingAddress2 || '', city: p.shippingCity, state: p.shippingState, zip: p.shippingZip, country: p.shippingCountry, phone: p.shippingPhone, addressType: p.addressJigPropertyType ?? 'auto' as const };
   // The draft's own address is included so a different variant is always chosen.
   const advanced = p.addressJigMode === 'advanced' && !!p.addressAdvancedConfirmed;

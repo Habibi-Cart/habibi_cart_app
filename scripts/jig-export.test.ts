@@ -258,8 +258,9 @@ test('Gmail batches do not repeat after a few positions or stack tags; unknown p
   for (const alias of aliases)
     assert.equal(alias.split('@')[0].split('+')[0].replace(/\./g, ''), 'user');
   const tagged = jigEmail('user+orders@gmail.com', 30);
-  assert.match(tagged, /\+orders\.bah31@/);
-  assert.match(jigEmail(tagged, 40), /\+orders\.bah41@/);
+  assert.match(tagged, /\+orders\.[a-z]+31@/);
+  assert.doesNotMatch(tagged, /bah/i);
+  assert.match(jigEmail(tagged, 40), /\+orders\.[a-z]+41@/);
   assert.equal(jigEmail('first.last@company.com', 1), 'first.last@company.com');
   assert.equal(jigEmail('', 0), '');
 });

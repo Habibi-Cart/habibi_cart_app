@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, protocol, session, safeStorage, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, protocol, session, safeStorage, shell } = require('electron');
 const { readFile, writeFile } = require('node:fs/promises');
 const { existsSync } = require('node:fs');
 const path = require('node:path');
@@ -14,6 +14,99 @@ const { createTrackingPageReader } = require('./tracking-pages.cjs');
 const { createScrapedTrackingReader } = require('./tracking-scraper.cjs');
 const { createProductPhotoPreparer } = require('./product-photo-prepare.cjs');
 const { createSmsProviderService, SmsProviderError } = require('./sms-providers.cjs');
+const { createCreatorTestLogger, setGlobalTestLogger } = require('./creator-test-logger.cjs');
+const { validatePublicHttpsUrl } = require('./network-safety.cjs');
+const { createLibraryStorage } = require('./library-storage.cjs');
+
+const OUTLOOK_IPC_ACTIONS = Object.freeze([
+  'ordersList',
+  'ordersStatus',
+  'ordersConfigure',
+  'ordersDiscordConfigure',
+  'ordersOpenDiscord',
+  'ordersScan',
+  'ordersScanRaffles',
+  'ordersRafflesStatus',
+  'ordersCancelRaffles',
+  'ordersUpdateRaffle',
+  'ordersDeleteRaffle',
+  'ordersDismissSourceConflict',
+  'ordersCancel',
+  'ordersAssign',
+  'ordersBulkAssign',
+  'ordersEditDetails',
+  'ordersBulkEditAmount',
+  'ordersReview',
+  'ordersConfirm',
+  'ordersDelete',
+  'ordersOpenTracking',
+  'ordersRefreshTracking',
+  'ordersCancelTracking',
+  'ordersConfigureTracking',
+  'ordersFindProductPhoto',
+  'ordersSaveProductPhoto',
+  'bridgeStatus',
+  'startBridge',
+  'updateBridge',
+  'stopBridge',
+  'list',
+  'exportAccounts',
+  'listProxies',
+  'startSignupTask',
+  'stopSignupTask',
+  'signupTaskStatus',
+  'showSignupBrowser',
+  'submitSignupCode',
+  'clearIcloudCookies',
+  'getGroupProxyLines',
+  'loadCreatorSecrets',
+  'saveCreatorSecrets',
+  'copyProxies',
+  'exportProxies',
+  'getProxyForEdit',
+  'updateProxy',
+  'bulkUpdateProxies',
+  'createProxyGroup',
+  'renameProxyGroup',
+  'deleteProxyGroup',
+  'moveProxies',
+  'removeProxies',
+  'setProxyConnection',
+  'rotateProxies',
+  'importProxies',
+  'removeProxy',
+  'rotateProxy',
+  'connect',
+  'cancelConnect',
+  'respondToTestEmail',
+  'sendTestEmail',
+  'setMessagesRead',
+  'showLoginTask',
+  'resetLoginTask',
+  'saveLoginPassword',
+  'showSavedPassword',
+  'getSavedPassword',
+  'getSavedPasswords',
+  'openExternalUrl',
+  'loginTaskStatus',
+  'previewImport',
+  'importAccounts',
+  'setBackup',
+  'updateImap',
+  'linkBackupInbox',
+  'inbox',
+  'inboxPage',
+  'readMessage',
+  'readImapMessage',
+  'deleteMessage',
+  'enableMessageDeletion',
+  'cancelDeletionAuthorization',
+  'mailboxAuthorizationStatus',
+  'cancelMailboxAuthorization',
+  'refreshMessageMove',
+  'disconnect',
+  'disconnectMany'
+]);
 
 app.setName('Habibi Cart');
 if (process.platform === 'win32') app.setAppUserModelId('com.habibij1gs.desktop');
@@ -246,6 +339,20 @@ if (!app.requestSingleInstanceLock()) {
         return { error: 'Could not change the app size. Try again.' };
       }
     });
+    const defaultLogBaseDir = app.isPackaged
+      ? path.join(app.getPath('userData'), 'creator-test-logs')
+      : path.join(__dirname, '..', 'creator-test-logs');
+    const testLoggerUiEnabled = process.env.HABIBI_CREATOR_TEST_LOG === '1';
+    const creatorTestLogger = createCreatorTestLogger({ defaultBaseDir: defaultLogBaseDir });
+    setGlobalTestLogger(creatorTestLogger);
+    if (testLoggerUiEnabled) {
+      creatorTestLogger.start({
+        label: process.env.HABIBI_CREATOR_TEST_LOG_LABEL || 'Creator Live Test Session',
+        appVersion: app.getVersion(),
+        getActiveTaskCount: () => activeSignupGuard()
+      });
+    }
+
     const smsService = createSmsProviderService({
       storePath: path.join(app.getPath('userData'), 'sms-providers.json'),
       safeStorage
@@ -281,23 +388,49 @@ if (!app.requestSingleInstanceLock()) {
         catch { throw new OutlookError('Could not save the account export. Choose another location and try again.'); }
         return true;
       },
-      openLoginTask: options => {
-        const legacyAycdDir = path.join(app.getPath('desktop'), 'habibi_aycd-main');
-        const hasLegacyAycd = existsSync(path.join(legacyAycdDir, 'habibi', 'automation', 'pages.py'));
-        return openAycdLoginTask({
-          ...options,
-          runtimeDir: path.join(app.getPath('userData'), 'signup-runtime'),
-          aycdDirectory: hasLegacyAycd ? legacyAycdDir : null
+      saveProxyExport: async text => {
+        const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+          title: 'Export proxies',
+          defaultPath: path.join(app.getPath('downloads'), `habibi-proxies-${new Date().toISOString().slice(0, 10)}.txt`),
+          filters: [{ name: 'Proxy text file', extensions: ['txt'] }]
         });
+        if (canceled || !filePath) return false;
+        try { await writeFile(filePath, text, { encoding: 'utf8', mode: 0o600 }); }
+        catch { throw new OutlookError('Could not save the proxy export. Choose another location and try again.'); }
+        return true;
       },
-      openExternal: url => shell.openExternal(url),
+      copyToClipboard: text => {
+        clipboard.writeText(String(text ?? ''));
+      },
+      openLoginTask: options => openAycdLoginTask({
+        ...options,
+        runtimeDir: path.join(app.getPath('userData'), 'signup-runtime'),
+        aycdDirectory: null
+      }),
+      openExternal: url => shell.openExternal(validatePublicHttpsUrl(url, { label: 'External link' })),
       onSignupProgress: progress => {
+        if (creatorTestLogger.isActive()) {
+          creatorTestLogger.log({
+            source: 'outlook-backend',
+            event: 'worker.progress',
+            taskId: progress?.taskId,
+            slotIndex: typeof progress?.slotIndex === 'number' ? progress.slotIndex : undefined,
+            stage: progress?.stage,
+            data: {
+              status: progress?.status,
+              code: progress?.code,
+              message: progress?.message,
+              hasCredentials: Boolean(progress?.credentials),
+              createdEmail: progress?.createdEmail?.email || undefined
+            }
+          });
+        }
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('outlook:signupProgress', progress);
         }
       }
     });
-    const { resumeBridge, closeBridge, closeLoginTasks, resumeOrders, closeOrders, activeSignupTaskCount, stopAllSignupTasks, ...outlookActions } = outlook;
+    const { resumeBridge, closeBridge, closeLoginTasks, resumeOrders, closeOrders, activeSignupTaskCount, stopAllSignupTasks } = outlook;
     activeSignupGuard = activeSignupTaskCount;
     stopActiveSignupTasks = stopAllSignupTasks;
     // Serialized, atomic migration; errors remain visible through the Proxies screen.
@@ -307,16 +440,130 @@ if (!app.requestSingleInstanceLock()) {
     app.once('before-quit', closeLoginTasks);
     app.once('before-quit', closeOrders);
     app.once('before-quit', stopAllSignupTasks);
-    for (const [action, operation] of Object.entries(outlookActions)) {
+    app.once('before-quit', () => {
+      if (creatorTestLogger.isActive()) creatorTestLogger.stop('app_quit');
+    });
+
+    const auditedOutlookActions = new Set([
+      'startSignupTask',
+      'stopSignupTask',
+      'showSignupBrowser',
+      'submitSignupCode',
+      'getGroupProxyLines',
+      'connect',
+      'cancelConnect',
+      'importAccounts',
+      'saveCreatorSecrets',
+      'setProxyConnection',
+      'rotateProxies'
+    ]);
+    for (const action of OUTLOOK_IPC_ACTIONS) {
+      const operation = outlook[action];
+      if (typeof operation !== 'function') continue;
       ipcMain.handle(`outlook:${action}`, async (event, id) => {
         if (!trustedRequest(event)) throw new Error('Invalid Outlook request');
+        const shouldAudit = creatorTestLogger.isActive() && auditedOutlookActions.has(action);
+        const startedAt = shouldAudit ? Date.now() : 0;
+        if (shouldAudit && action === 'connect') {
+          creatorTestLogger.log({
+            source: 'mail-connect',
+            event: 'mail.connect_start',
+            data: { accountId: id?.id, chooseAccount: Boolean(id?.chooseAccount), showWindow: Boolean(id?.showWindow) }
+          });
+        }
         try {
-          return { value: await operation(id) };
+          const value = await operation(id);
+          if (shouldAudit) {
+            creatorTestLogger.log({
+              source: 'ipc',
+              event: `ipc.${action}`,
+              taskId: id?.task?.id || id?.taskId,
+              slotIndex: typeof value?.slotIndex === 'number' ? value.slotIndex : id?.task?.slotIndex,
+              retailer: id?.task?.retailer || id?.task?.provider,
+              email: id?.task?.email || value?.email,
+              durationMs: Date.now() - startedAt,
+              data: { ok: true, input: id, result: action === 'getGroupProxyLines' ? { count: Array.isArray(value) ? value.length : 0 } : value }
+            });
+            if (action === 'connect') {
+              creatorTestLogger.log({
+                source: 'mail-connect',
+                event: 'mail.connect_done',
+                email: value?.email,
+                durationMs: Date.now() - startedAt,
+                data: { accountId: value?.id || id?.id, connected: Boolean(value?.connected), provider: value?.provider }
+              });
+            }
+          }
+          return { value };
         } catch (error) {
-          return { error: error instanceof OutlookError || error instanceof OrdersError ? error.message : 'Could not complete the email account request. Try again shortly.' };
+          const message = error instanceof OutlookError || error instanceof OrdersError ? error.message : 'Could not complete the email account request. Try again shortly.';
+          if (shouldAudit) {
+            creatorTestLogger.log({
+              source: 'ipc',
+              event: `ipc.${action}`,
+              taskId: id?.task?.id || id?.taskId,
+              retailer: id?.task?.retailer || id?.task?.provider,
+              email: id?.task?.email,
+              durationMs: Date.now() - startedAt,
+              data: { ok: false, error: message, rawError: error?.message }
+            });
+            if (action === 'connect') {
+              creatorTestLogger.log({
+                source: 'mail-connect',
+                event: 'mail.connect_error',
+                durationMs: Date.now() - startedAt,
+                data: { accountId: id?.id, error: message }
+              });
+            }
+          }
+          return { error: message };
         }
       });
     }
+
+    ipcMain.handle('creatorTestLog:start', (event, input) => {
+      if (!trustedRequest(event)) throw new Error('Invalid test logger request');
+      if (!testLoggerUiEnabled) {
+        return { error: 'Test Logger is only enabled when launched with desktop:test-log.' };
+      }
+      return {
+        value: {
+          ...creatorTestLogger.start({
+            label: input?.label || 'Creator Live Test Session',
+            appVersion: app.getVersion(),
+            getActiveTaskCount: () => activeSignupGuard()
+          }),
+          uiEnabled: true
+        }
+      };
+    });
+    ipcMain.handle('creatorTestLog:stop', (event, input) => {
+      if (!trustedRequest(event)) throw new Error('Invalid test logger request');
+      return { value: { ...creatorTestLogger.stop(input?.reason || 'user'), uiEnabled: testLoggerUiEnabled } };
+    });
+    ipcMain.handle('creatorTestLog:status', event => {
+      if (!trustedRequest(event)) throw new Error('Invalid test logger request');
+      return { value: { ...creatorTestLogger.status(), uiEnabled: testLoggerUiEnabled } };
+    });
+    ipcMain.handle('creatorTestLog:addNote', (event, input) => {
+      if (!trustedRequest(event)) throw new Error('Invalid test logger request');
+      const entry = creatorTestLogger.addNote(input?.text);
+      return { value: { added: Boolean(entry), status: { ...creatorTestLogger.status(), uiEnabled: testLoggerUiEnabled } } };
+    });
+    ipcMain.handle('creatorTestLog:openFolder', async (event, input) => {
+      if (!trustedRequest(event)) throw new Error('Invalid test logger request');
+      const targetDir = input?.dir || creatorTestLogger.status().sessionDir || defaultLogBaseDir;
+      try {
+        await shell.openPath(targetDir);
+        return { value: { opened: true, path: targetDir } };
+      } catch (err) {
+        return { error: err?.message || 'Could not open test log folder.' };
+      }
+    });
+    ipcMain.on('creatorTestLog:event', (event, payload) => {
+      if (!trustedRequest(event) || !creatorTestLogger.isActive() || !payload || typeof payload !== 'object') return;
+      creatorTestLogger.log(payload);
+    });
     for (const [action, operation] of Object.entries({
       list: () => smsService.list(),
       saveProvider: input => smsService.saveProvider(input),
@@ -345,6 +592,57 @@ if (!app.requestSingleInstanceLock()) {
       try { return { value: matchCardNumbers(safeStorage, input) }; }
       catch { return { error: 'Could not compare saved card numbers.' }; }
     });
+    const libraryStorage = createLibraryStorage(path.join(app.getPath('userData'), 'profile-library.json'));
+    ipcMain.handle('library:read', async event => {
+      if (!trustedRequest(event)) throw new Error('Invalid library storage request');
+      try { return { value: await libraryStorage.read() }; }
+      catch { return { error: 'Could not read saved profile library from disk.' }; }
+    });
+    ipcMain.handle('library:write', async (event, value) => {
+      if (!trustedRequest(event)) throw new Error('Invalid library storage request');
+      try { return { value: await libraryStorage.write(value) }; }
+      catch (err) { return { error: err instanceof Error ? err.message : 'Could not save profile library to disk.' }; }
+    });
+    ipcMain.handle('library:remove', async event => {
+      if (!trustedRequest(event)) throw new Error('Invalid library storage request');
+      try { return { value: await libraryStorage.remove() }; }
+      catch { return { error: 'Could not remove saved profile library from disk.' }; }
+    });
+    ipcMain.handle('export:saveFile', async (event, input) => {
+      if (!trustedRequest(event)) throw new Error('Invalid export request');
+      if (!input || typeof input !== 'object') return { error: 'Invalid export payload.' };
+      const rawName = typeof input.defaultFilename === 'string' && input.defaultFilename.trim()
+        ? path.basename(input.defaultFilename.trim()).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+        : `HabibiCart_Export_${Date.now()}.csv`;
+      const ext = path.extname(rawName).replace(/^\./, '').toLowerCase();
+      const filterMap = {
+        csv: [{ name: 'CSV file', extensions: ['csv'] }],
+        json: [{ name: 'JSON file', extensions: ['json'] }],
+        txt: [{ name: 'Text file', extensions: ['txt'] }],
+        png: [{ name: 'PNG image', extensions: ['png'] }]
+      };
+      const filters = filterMap[ext] || (ext ? [{ name: `${ext.toUpperCase()} file`, extensions: [ext] }] : [{ name: 'All files', extensions: ['*'] }]);
+      const title = typeof input.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 80) : 'Save export file';
+      try {
+        const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+          title,
+          defaultPath: path.join(app.getPath('downloads'), rawName),
+          filters
+        });
+        if (canceled || !filePath) return { value: { canceled: true } };
+        const content = input.content;
+        if (typeof content === 'string') {
+          await writeFile(filePath, content, { encoding: 'utf8', mode: 0o600 });
+        } else if (content instanceof Uint8Array || Buffer.isBuffer(content)) {
+          await writeFile(filePath, Buffer.from(content), { mode: 0o600 });
+        } else {
+          return { error: 'Unsupported export file content.' };
+        }
+        return { value: { canceled: false, filePath, filename: path.basename(filePath) } };
+      } catch {
+        return { error: 'Could not save the export file to that folder. Choose another location and try again.' };
+      }
+    });
     ipcMain.handle('updates:check', async event => {
       if (!trustedRequest(event)) throw new Error('Invalid update request');
       if (!app.isPackaged) return { status: 'error', message: 'Updates are available in the installed desktop app.' };
@@ -361,6 +659,30 @@ if (!app.requestSingleInstanceLock()) {
       return shell.openExternal(DOWNLOAD_PAGE);
     });
     createWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+        if (!creatorTestLogger.isActive() || level < 2) return;
+        creatorTestLogger.log({
+          source: 'window',
+          event: level >= 3 ? 'window.console_error' : 'window.console_warn',
+          data: { level, message, line, sourceId }
+        });
+      });
+      mainWindow.webContents.on('render-process-gone', (_event, details) => {
+        creatorTestLogger.log({
+          source: 'window',
+          event: 'window.render_process_gone',
+          data: details
+        });
+      });
+      mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+        creatorTestLogger.log({
+          source: 'window',
+          event: 'window.did_fail_load',
+          data: { errorCode, errorDescription, validatedURL }
+        });
+      });
+    }
     resumeOrders();
     if (app.isPackaged && (onlineUpdates || process.platform === 'darwin')) {
       setTimeout(async () => {

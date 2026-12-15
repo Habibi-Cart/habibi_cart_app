@@ -81,9 +81,11 @@
 .proxy-table th { position: sticky; top: 0; z-index: 1; background: var(--proxy-raised); color: var(--proxy-muted); font-weight: 650; }
 .proxy-table .proxy-col-select { width: 34px; }
 .proxy-table .proxy-col-group { width: 20%; }
-.proxy-table .proxy-col-auth { width: 66px; }
+.proxy-table .proxy-col-auth { width: 96px; }
 .proxy-table .proxy-col-count { width: 69px; text-align: center; font-variant-numeric: tabular-nums; }
 .proxy-table .proxy-col-action { width: 47px; }
+.proxy-warning-text { color: var(--proxy-warning); font-weight: 600; }
+.proxy-warning-banner { border-color: color-mix(in srgb, var(--proxy-warning) 35%, var(--proxy-line)); background: color-mix(in srgb, var(--proxy-warning) 8%, var(--proxy-panel)); color: var(--proxy-warning); }
 .proxy-table input[type=checkbox] { width: 14px; height: 14px; vertical-align: middle; accent-color: #7639d8; }
 .proxy-table tbody tr:hover { background: var(--proxy-raised); }
 .proxy-table tr[data-selected=true] { background: var(--proxy-selected); }
@@ -91,6 +93,7 @@
 .proxy-server-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 2px; color: var(--proxy-muted); }
 .proxy-group-name { display: block; color: var(--proxy-muted); }
 .proxy-badge { display: inline-block; border-radius: 6px; padding: 1px 6px; background: var(--proxy-raised); color: var(--proxy-accent); font-size: 11px; font-weight: 650; white-space: nowrap; }
+.proxy-auth-badge { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-size: 10.5px; white-space: nowrap; }
 .proxy-running { background: color-mix(in srgb, var(--proxy-warning) 14%, var(--proxy-panel)); color: var(--proxy-warning); }
 .proxy-empty { display: grid; justify-items: center; gap: 6px; padding: 36px 12px; text-align: center; color: var(--proxy-muted); }
 .proxy-empty svg { color: var(--proxy-accent); }

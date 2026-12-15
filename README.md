@@ -86,3 +86,4 @@ node scripts/phase-3a1-regression.mjs desktop
 The current UI suites use local Vite and Chrome or the production renderer in Electron. They cover the Profiles views, notes, quick edits, warning review, and earlier address, billing, card, generation, ZIP, duplicate, persistence and large-group workflows. The refined Profiles suite accepts `HABIBI_TEST_EXE` with `--desktop` to exercise a packaged Windows executable in isolated temporary data. Generated `PHASE_*` evidence and logs are excluded from Git and may be deleted after review.
 
 The desktop workflow command runs the built renderer using the local Electron runtime, an isolated temporary library and a full application restart. It does not replace the installed application or use your live library. Generated builds, dependencies, logs, environment files and local database files remain excluded from Git. `.env.example` contains placeholders only.
+

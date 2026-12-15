@@ -1,6 +1,6 @@
-import { CheckCircle2, Clock, ExternalLink, Inbox, RefreshCw, Search, Sparkles, Square, Trash2, Trophy, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronDown, Clock, ExternalLink, Inbox, RefreshCw, Search, Settings, Sparkles, Trash2, Trophy, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import type { OrderProgress, RaffleKind, RaffleRecord } from '../../types/orders';
+import type { RaffleKind, RaffleRecord } from '../../types/orders';
 import { AccessibleDialog } from '../common/AccessibleDialog';
 
 const fullDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
@@ -24,13 +24,22 @@ const KIND_META: Record<RaffleKind, { label: string; badgeClass: string }> = {
 type FilterKind = '24h' | 'all' | RaffleKind | 'unclaimed';
 const WINDOW_24H_MS = 24 * 60 * 60 * 1000;
 
+const LOOKBACK_LABEL: Record<number, string> = {
+  1: 'Today',
+  7: 'Past 7 days',
+  14: 'Past 14 days',
+  30: 'Past 30 days',
+  90: 'Past 90 days'
+};
+
 export function RaffleTrackerModal({
   raffles,
   initialSelectedId,
   lastScan,
-  scanProgress,
-  onStartScan,
-  onCancelScan,
+  scanning = false,
+  scanDays = 30,
+  failedInboxes = [],
+  onOpenScanSettings,
   onToggleClaimed,
   onDismiss,
   onOpenInbox,
@@ -39,9 +48,10 @@ export function RaffleTrackerModal({
   raffles: RaffleRecord[];
   initialSelectedId?: string;
   lastScan?: string;
-  scanProgress?: OrderProgress | null;
-  onStartScan: (days: 7 | 30 | 90 | 365) => void;
-  onCancelScan: () => void;
+  scanning?: boolean;
+  scanDays?: number;
+  failedInboxes?: { accountId: string; message: string }[];
+  onOpenScanSettings?: () => void;
   onToggleClaimed: (id: string, claimed: boolean) => Promise<void>;
   onDismiss: (ids: string[]) => Promise<void>;
   onOpenInbox?: (raffle: RaffleRecord) => void;
@@ -49,12 +59,10 @@ export function RaffleTrackerModal({
 }) {
   const [filter, setFilter] = useState<FilterKind>(initialSelectedId ? 'all' : '24h');
   const [query, setQuery] = useState('');
-  const [scanDays, setScanDays] = useState<7 | 30 | 90 | 365>(30);
   const [selectedId, setSelectedId] = useState<string>(initialSelectedId || raffles[0]?.id || '');
   const [busyId, setBusyId] = useState('');
   const [actionError, setActionError] = useState('');
-
-  const cutoff24h = Date.now() - WINDOW_24H_MS;
+  const [cutoff24h] = useState(() => Date.now() - WINDOW_24H_MS);
   const counts = useMemo(() => {
     let recent = 0, won = 0, selected = 0, invited = 0, unclaimed = 0;
     for (const r of raffles) {
@@ -105,7 +113,7 @@ export function RaffleTrackerModal({
     return filtered.find(r => r.id === selectedId) ?? filtered[0] ?? null;
   }, [filtered, selectedId]);
 
-  const scanning = !!scanProgress?.running;
+  const lookbackText = LOOKBACK_LABEL[scanDays] ?? `Past ${Math.min(scanDays || 30, 90)} days`;
 
   async function handleClaimToggle(item: RaffleRecord) {
     setActionError('');
@@ -168,48 +176,33 @@ export function RaffleTrackerModal({
                 </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                Scans connected emails for wins, selections, and purchase invitations
-                {lastScan && Number.isFinite(Date.parse(lastScan)) ? ` · Last scan ${fullDate.format(new Date(lastScan))}` : ''}
+                Uses your Order &amp; Email scan setting ({lookbackText})
+                {lastScan && Number.isFinite(Date.parse(lastScan)) ? ` · Last scan ${fullDate.format(new Date(lastScan))}` : ' · Not scanned yet'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            <select
-              aria-label="Raffle scan lookback period"
-              className="h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs font-medium text-slate-700 dark:text-slate-200"
-              value={scanDays}
-              disabled={scanning}
-              onChange={e => setScanDays(Number(e.target.value) as 7 | 30 | 90 | 365)}
-            >
-              <option value={7}>Last 7 days</option>
-              <option value={30}>Last 30 days</option>
-              <option value={90}>Last 90 days</option>
-              <option value={365}>Last 365 days</option>
-            </select>
-
-            {scanning ? (
+            {scanning && (
+              <span className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-violet-50 dark:bg-violet-950/50 text-violet-700 dark:text-violet-300 text-xs font-medium">
+                <RefreshCw size={12} className="animate-spin" aria-hidden="true" />
+                Scanning…
+              </span>
+            )}
+            {onOpenScanSettings && (
               <button
                 type="button"
-                onClick={onCancelScan}
-                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-xs font-semibold hover:bg-rose-100 dark:hover:bg-rose-950/70 transition-colors"
+                onClick={onOpenScanSettings}
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors"
               >
-                <Square size={12} aria-hidden="true" />
-                Stop Scan
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => onStartScan(scanDays)}
-                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold transition-colors"
-              >
-                <RefreshCw size={13} aria-hidden="true" />
-                Scan Connected Emails
+                <Settings size={13} aria-hidden="true" />
+                Scan settings
               </button>
             )}
 
             <button
               type="button"
+              data-dialog-focus
               aria-label="Close Raffle Tracker"
               onClick={onClose}
               className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-slate-800 transition-colors"
@@ -219,22 +212,18 @@ export function RaffleTrackerModal({
           </div>
         </div>
 
-        {/* Live Scan Status / Errors */}
-        {(scanning || (scanProgress?.errors?.length ?? 0) > 0 || actionError) && (
-          <div className="px-5 py-2 border-b border-slate-200 dark:border-slate-800 bg-violet-50/70 dark:bg-violet-950/30 flex flex-wrap items-center justify-between gap-2 text-xs">
-            {scanning ? (
-              <span className="inline-flex items-center gap-2 text-violet-700 dark:text-violet-300 font-medium">
-                <RefreshCw size={13} className="animate-spin" aria-hidden="true" />
-                Scanning {scanProgress?.accountEmail || 'connected inboxes'}… ({scanProgress?.checked ?? 0} emails checked · {scanProgress?.matched ?? 0} matched)
-              </span>
-            ) : null}
+        {/* Live Scan Status / Failed Inboxes / Errors */}
+        {(failedInboxes.length > 0 || actionError) && (
+          <div className="px-5 py-2 border-b border-slate-200 dark:border-slate-800 bg-amber-50/80 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-2 text-xs">
             {actionError && <span role="alert" className="text-rose-600 dark:text-rose-400 font-medium">{actionError}</span>}
-            {!scanning && scanProgress?.errors?.length ? (
-              <span role="alert" className="text-amber-700 dark:text-amber-300">
-                {scanProgress.errors[0].message}
-                {scanProgress.errors.length > 1 ? ` (+${scanProgress.errors.length - 1} more)` : ''}
+            {failedInboxes.length > 0 && (
+              <span role="alert" className="inline-flex items-center gap-1.5 text-amber-800 dark:text-amber-200">
+                <AlertTriangle size={13} aria-hidden="true" />
+                {failedInboxes.length === 1
+                  ? `1 inbox failed during the last scan: ${failedInboxes[0].message}`
+                  : `${failedInboxes.length} inboxes failed during the last scan (${failedInboxes[0].message})`}
               </span>
-            ) : null}
+            )}
           </div>
         )}
 
@@ -292,7 +281,7 @@ export function RaffleTrackerModal({
                 </p>
                 <p className="text-xs max-w-xs">
                   {raffles.length === 0
-                    ? 'Click Scan Connected Emails above to check all connected inboxes for wins, selections, and purchase invitations.'
+                    ? 'Raffle wins, selections, and invites are picked up automatically whenever your connected inboxes scan under Orders & tracking.'
                     : 'Try switching tabs or clearing your search query.'}
                 </p>
               </div>
@@ -369,33 +358,26 @@ export function RaffleTrackerModal({
                     )}
                   </div>
 
-                  <h3 className="text-base font-semibold leading-snug text-slate-900 dark:text-white">
+                  <h3 className="text-lg font-semibold leading-snug text-slate-900 dark:text-white">
                     {active.product || active.subject}
                   </h3>
-                  {active.product && active.product !== active.subject && (
-                    <p className="text-xs text-slate-500 dark:text-slate-400">Subject: {active.subject}</p>
+                  {active.claimDeadline && (
+                    <div className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-200">
+                      <Clock size={13} aria-hidden="true" />
+                      <span>Claim window: {active.claimDeadline}</span>
+                    </div>
                   )}
                 </div>
 
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3 text-xs space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500 dark:text-slate-400">Matched signal</span>
-                    <span className="font-medium text-violet-700 dark:text-violet-300">&ldquo;{active.matchedPhrase}&rdquo;</span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500 dark:text-slate-400">Inbox / Recipient</span>
+                    <span className="text-slate-500 dark:text-slate-400">Account / Inbox</span>
                     <span className="font-mono text-[11px] truncate">{active.originalRecipient || active.accountEmail}</span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500 dark:text-slate-400">From</span>
-                    <span className="font-mono text-[11px] truncate">{active.from}</span>
+                    <span className="text-slate-500 dark:text-slate-400">Win signal</span>
+                    <span className="font-medium text-violet-700 dark:text-violet-300">&ldquo;{active.matchedPhrase}&rdquo;</span>
                   </div>
-                  {active.claimDeadline && (
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-500 dark:text-slate-400">Claim window</span>
-                      <span className="font-medium text-amber-700 dark:text-amber-300">{active.claimDeadline}</span>
-                    </div>
-                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -442,14 +424,25 @@ export function RaffleTrackerModal({
                   </button>
                 </div>
 
-                <div className="flex-1 min-h-[160px] flex flex-col">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1.5">
-                    Email Preview
-                  </span>
-                  <pre className="flex-1 whitespace-pre-wrap break-words rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 text-xs leading-relaxed text-slate-700 dark:text-slate-300 font-sans overflow-y-auto max-h-[280px]">
-                    {active.text || active.snippet || 'No message preview available.'}
-                  </pre>
-                </div>
+                <details className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 text-xs">
+                  <summary className="flex items-center justify-between gap-2 cursor-pointer px-3.5 py-2.5 font-medium text-slate-600 dark:text-slate-300 select-none">
+                    <span>Email details</span>
+                    <ChevronDown size={14} aria-hidden="true" />
+                  </summary>
+                  <div className="px-3.5 pb-3.5 space-y-2 border-t border-slate-200/80 dark:border-slate-800 pt-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">Subject</span>
+                      <span className="truncate font-medium text-slate-700 dark:text-slate-200">{active.subject}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">From</span>
+                      <span className="font-mono text-[11px] truncate text-slate-600 dark:text-slate-300">{active.from}</span>
+                    </div>
+                    <pre className="whitespace-pre-wrap break-words rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/70 p-3 text-xs leading-relaxed text-slate-700 dark:text-slate-300 font-sans overflow-y-auto max-h-[220px]">
+                      {active.text || active.snippet || 'No message preview available.'}
+                    </pre>
+                  </div>
+                </details>
               </>
             ) : (
               <div className="h-full flex items-center justify-center text-xs text-slate-400">

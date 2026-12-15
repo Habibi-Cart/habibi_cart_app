@@ -5,6 +5,8 @@ import type { FallbackMode, Profile } from '../types';
 import { addressVariationKey, type AddressJig } from './addressVariations';
 import { billingIdentityIssues, preserveCoreIdentity } from './profileIdentity';
 import { firstNameVariants, lastNameVariants, type NameJigMode } from '../data/nameVariations';
+import { cleanDomainName, generateHandle } from './batchProfileGenerator';
+import { seededRandom } from './generationInputs';
 export * from './addressVariations';
 export type { NameJigMode } from '../data/nameVariations';
 const clean = (value: string) => value.trim().replace(/\s+/g, ' ');
@@ -44,6 +46,21 @@ export function jigName(
   };
 }
 
+const GMAIL_TAG_WORDS = ['mail', 'shop', 'box', 'post', 'home', 'desk', 'hub', 'note', 'life', 'acct'] as const;
+const GENERATED_GMAIL_TAG_RE = new RegExp(`(?:^|\\.)(?:bah|${GMAIL_TAG_WORDS.join('|')})\\d+$`, 'i');
+
+/** Number of dot-insertion aliases available for a Gmail local part before a +tag is needed. */
+export function gmailDotCapacity(email: string): number {
+  const match = email.trim().match(/^([^\s@]+)@([^\s@]+\.[^\s@]+)$/);
+  if (!match) return 0;
+  const [, local, domain] = match;
+  if (!['gmail.com', 'googlemail.com'].includes(domain.toLowerCase())) return 0;
+  const base = local.split('+')[0].replace(/\./g, '');
+  if (!/^[a-z0-9]+$/i.test(base) || base.length < 2) return 0;
+  const gaps = Math.min(base.length - 1, 20);
+  return 2 ** gaps - 1;
+}
+
 /** Personal Gmail aliases retain their mailbox; other providers are left alone. */
 export function jigEmail(email: string, index = 0): string {
   const match = email.trim().match(/^([^\s@]+)@([^\s@]+\.[^\s@]+)$/);
@@ -54,22 +71,42 @@ export function jigEmail(email: string, index = 0): string {
   const [username, ...tags] = local.split('+');
   const base = username.replace(/\./g, '');
   if (!/^[a-z0-9]+$/i.test(base)) return email;
-  const tag = tags.join('+').replace(/(?:^|\.)bah\d+$/, '');
+  const tag = tags.join('+').replace(GENERATED_GMAIL_TAG_RE, '');
   const sequence = safeIndex(index);
   const gaps = Math.min(Math.max(base.length - 1, 0), 20);
   const patterns = 2 ** gaps - 1;
-  const mask = sequence + 1;
-  if (mask <= patterns) {
-    const dotted = [...base]
-      .map(
-        (letter, position) =>
-          letter + (position < gaps && mask & (2 ** position) ? '.' : '')
-      )
+  const makeDotted = (mask: number) =>
+    [...base]
+      .map((letter, position) => letter + (position < gaps && mask & (2 ** position) ? '.' : ''))
       .join('');
-    const candidate = `${dotted}${tag ? '+' + tag : ''}@${domain}`;
+  let mask = sequence + 1;
+  if (mask <= patterns) {
+    let candidate = `${makeDotted(mask)}${tag ? '+' + tag : ''}@${domain}`;
+    if (candidate === email && mask + 1 <= patterns) {
+      mask += 1;
+      candidate = `${makeDotted(mask)}${tag ? '+' + tag : ''}@${domain}`;
+    }
     if (candidate !== email) return candidate;
   }
-  return `${base}+${tag ? tag + '.' : ''}bah${sequence + 1}@${domain}`;
+  const tagWord = GMAIL_TAG_WORDS[sequence % GMAIL_TAG_WORDS.length];
+  return `${base}+${tag ? tag + '.' : ''}${tagWord}${sequence + 1}@${domain}`;
+}
+
+/** Generate a realistic, non-repeating catch-all email for a custom domain. */
+export function jigCatchAllEmail(
+  domain: string,
+  firstName = '',
+  lastName = '',
+  index?: number,
+  random: () => number = Math.random
+): string {
+  const cleanDomain = cleanDomainName(domain);
+  if (!cleanDomain || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleanDomain)) return '';
+  const rng = index !== undefined && Number.isFinite(index)
+    ? seededRandom((((safeIndex(index) + 1) * 2654435761) ^ cleanDomain.length * 40503) >>> 0)
+    : random;
+  const handle = generateHandle(firstName || 'alex', lastName || 'smith', rng);
+  return `${handle}@${cleanDomain}`;
 }
 
 /** Change presentation, never the actual phone number or extension. */

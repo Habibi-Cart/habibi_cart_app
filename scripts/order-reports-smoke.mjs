@@ -262,7 +262,7 @@ try {
   await share.getByLabel('Display name', { exact: true }).waitFor();
   await shareCaption.filter({ hasText: /3 total orders\. 1 successful checkouts\. 2 failed orders\. Success rate 33.3%\./i }).waitFor();
   await shareCaption.filter({ hasText: 'Shared anonymously.' }).waitFor();
-  assert.match(await shareCaption.textContent(), /Total spent \$949\b/i,
+  assert.match(await shareCaption.textContent(), /Total spent \$948\b/i,
     'The recap excludes the canceled Target checkout from spending, as Finance does');
   await shareRetailer.selectOption({ label: 'Target' });
   await shareCaption.filter({ hasText: /1 total orders\. 0 successful checkouts\. 1 failed orders\./i }).waitFor();
@@ -273,7 +273,7 @@ try {
   await shareRetailer.selectOption({ label: 'Menards' });
   await shareCaption.filter({ hasText: /2 total orders\. 1 successful checkouts\. 1 failed orders\. Success rate 50.0%\./i }).waitFor();
   const recap = await shareCaption.textContent();
-  assert.match(recap, /Total spent \$949\b/i, 'The recap rounds up retained spend for display');
+  assert.match(recap, /Total spent \$948\b/i, 'The recap rounds retained spend to the nearest whole dollar for display');
   assert.match(recap, /34 Items ordered\./i);
   for (const [name, quantity] of [
     ['Pokemon TCG: Mega Evolution-Delta Reign Booster Bundle', 25],

@@ -80,7 +80,7 @@ try {
  console.log('PASS: native card import compares full numbers, masks previews, skips exact repeats, and saves explicit review choices.');
  await p.getByRole('button',{name:'Add Card',exact:true}).click();await p.getByPlaceholder('e.g. Privacy #1 or Chase Sapphire').fill('Reference Only');await p.getByLabel('Card Number',{exact:true}).fill('9876');await p.getByRole('button',{name:/^(Add to Vault|Save Changes)$/}).click();await p.getByText('Reference Only',{exact:true}).waitFor();
  await p.getByRole('button',{name:'Add Card',exact:true}).click();await p.getByPlaceholder('e.g. Privacy #1 or Chase Sapphire').fill('Billed Card');
- await p.getByPlaceholder('Full name as printed on card').fill('Jane Payer');await p.getByLabel('Card Number',{exact:true}).fill('4111 1111 1111 1111');await p.getByLabel('CVV',{exact:true}).fill('123');
+ await p.getByPlaceholder('Full name as printed on card').fill('Jane Payer');await p.getByLabel('Card Number',{exact:true}).fill('4242 4242 4242 4242');await p.getByLabel('CVV',{exact:true}).fill('123');
  await p.getByLabel('Add billing information').check();
  await p.getByLabel('Billing Street address',{exact:true}).fill('500 Broadway');await p.getByLabel('Billing Apartment / unit',{exact:true}).fill('Ste 101');
  await p.getByLabel('Billing City',{exact:true}).fill('New York');await p.getByLabel('Billing State',{exact:true}).selectOption('NY');await p.getByLabel('Billing Postal code',{exact:true}).fill('10012');

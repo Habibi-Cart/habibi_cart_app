@@ -40,9 +40,15 @@ export function ImapBridgeSetup({ api, accounts, onClose }: { api: EmailApi; acc
       } catch { if (alive.current && current === version.current) setError('Could not read the bridge status.'); }
       finally { reading = false; }
     }
+    const onVisibility = () => { if (!document.hidden) void refresh(); };
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 3000);
-    return () => { alive.current = false; window.clearInterval(timer); };
+    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 3000);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      alive.current = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [api]);
 
   async function change(operation: () => ReturnType<EmailApi['bridgeStatus']>, message: string) {

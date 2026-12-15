@@ -9,10 +9,11 @@ export interface GenerationPreferences {
   lockOverrides: Partial<Record<DuplicateField, boolean>>;
   firstNameMode: GenerationFieldMode;
   lastNameMode: GenerationFieldMode;
-  /** Name-jig style: 'family' keeps the real first-name forms (Daniel->Dan);
-   * 'initial' swaps the first name to a different same-initial name (Dan->Darnold).
-   * The last name always swaps to a same-initial surname in both. */
-  nameJigStyle: 'family' | 'initial';
+  /** Name-jig style: 'smart' tries nicknames first then same-initial names;
+   * 'family' keeps only real first-name forms (Daniel->Dan);
+   * 'initial' swaps directly to a different same-initial name (Dan->David).
+   * The last name always swaps to a same-initial surname. */
+  nameJigStyle: 'smart' | 'family' | 'initial';
   firstNameGender: 'mixed' | 'masculine' | 'feminine' | 'neutral';
   firstNamePasteVal: string;
   lastNamePasteVal: string;
@@ -49,7 +50,7 @@ export function createGenerationPreferences(saved: Partial<GenerationPreferences
     lockOverrides: {},
     firstNameMode: 'same',
     lastNameMode: 'same',
-    nameJigStyle: 'family',
+    nameJigStyle: 'smart',
     firstNameGender: 'mixed',
     firstNamePasteVal: '',
     lastNamePasteVal: '',

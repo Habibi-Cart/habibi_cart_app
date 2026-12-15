@@ -1,4 +1,6 @@
-﻿function isValidCardNumber(value) {
+﻿const { isRealSafeStorageAvailable } = require('./network-safety.cjs');
+
+function isValidCardNumber(value) {
   if (typeof value !== 'string' || !/^\d{12,19}$/.test(value)) return false;
   let sum = 0, double = false;
   for (let i = value.length - 1; i >= 0; i--) {
@@ -11,13 +13,13 @@
 
 function encryptCardNumber(safeStorage, number) {
   if (!isValidCardNumber(number)) throw new Error('Enter a valid full card number.');
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('Encrypted card storage is unavailable.');
+  if (!isRealSafeStorageAvailable(safeStorage)) throw new Error('Encrypted card storage is unavailable.');
   return safeStorage.encryptString(number).toString('base64');
 }
 
 function decryptCardNumber(safeStorage, encrypted) {
   if (typeof encrypted !== 'string' || encrypted.length > 8192 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encrypted)) throw new Error('The saved card number is invalid.');
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('Encrypted card storage is unavailable.');
+  if (!isRealSafeStorageAvailable(safeStorage)) throw new Error('Encrypted card storage is unavailable.');
   const number = safeStorage.decryptString(Buffer.from(encrypted, 'base64'));
   if (!isValidCardNumber(number)) throw new Error('The saved card number is invalid.');
   return number;
@@ -41,13 +43,13 @@ const isValidCardCvv = value => typeof value === 'string' && /^\d{3,4}$/.test(va
 
 function encryptCardCvv(safeStorage, cvv) {
   if (!isValidCardCvv(cvv)) throw new Error('CVV must have 3 or 4 digits.');
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('Encrypted card storage is unavailable.');
+  if (!isRealSafeStorageAvailable(safeStorage)) throw new Error('Encrypted card storage is unavailable.');
   return safeStorage.encryptString(cvv).toString('base64');
 }
 
 function decryptCardCvv(safeStorage, encrypted) {
   if (typeof encrypted !== 'string' || encrypted.length > 8192 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encrypted)) throw new Error('The saved CVV is invalid.');
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('Encrypted card storage is unavailable.');
+  if (!isRealSafeStorageAvailable(safeStorage)) throw new Error('Encrypted card storage is unavailable.');
   const cvv = safeStorage.decryptString(Buffer.from(encrypted, 'base64'));
   if (!isValidCardCvv(cvv)) throw new Error('The saved CVV is invalid.');
   return cvv;

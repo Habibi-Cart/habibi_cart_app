@@ -16,6 +16,8 @@ import {
   ScanSearch, Mail, Info, ChevronRight, Settings, Smartphone
 } from 'lucide-react';
 import { parseLibraryBackup, type LibrarySnapshot } from '../../utils/libraryBackup';
+import { saveExportFile } from '../../utils/profileExport';
+import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 
 export const SettingsView: React.FC = () => {
@@ -34,7 +36,22 @@ export const SettingsView: React.FC = () => {
     history,
     resetToEmptyLibrary,
     showToast
-  } = useProfileStore();
+  } = useProfileStore(useShallow(s => ({
+    profiles: s.profiles,
+    groups: s.groups,
+    cards: s.cards,
+    templates: s.templates,
+    theme: s.theme,
+    setTheme: s.setTheme,
+    exportAllDataJson: s.exportAllDataJson,
+    importAllDataJson: s.importAllDataJson,
+    restoreRecovery: s.restoreRecovery,
+    recoverBeforeRestore: s.recoverBeforeRestore,
+    undo: s.undo,
+    history: s.history,
+    resetToEmptyLibrary: s.resetToEmptyLibrary,
+    showToast: s.showToast
+  })));
 
   const [category, setCategory] = useState<'appearance' | 'orders' | 'connections' | 'sms' | 'backup' | 'about'>(()=>{try{const target=sessionStorage.getItem('habibi-settings-category');sessionStorage.removeItem('habibi-settings-category');if(target==='orders')return 'orders';if(target==='sms')return 'sms';}catch{}return 'appearance';});
   const sections = [
@@ -49,21 +66,18 @@ export const SettingsView: React.FC = () => {
   const descriptions={appearance:'Choose your theme and app size.',orders:'Manage order sources and delivery updates.',connections:'Manage your existing inbox connections.',sms:'Connect SMS API providers, check balances, and set your default provider.',backup:'Keep a backup of your local library and understand what it contains.',about:'Application information and local storage.'};
   const [restoreSuccess, setRestoreSuccess] = useState<boolean | null>(null);
   const [pendingRestore, setPendingRestore] = useState<{ json: string; data: LibrarySnapshot } | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [restoreError, setRestoreError] = useState('');
   const restoreRead = useRef(0);
 
-  const handleBackupDownload = () => {
+  const handleBackupDownload = async () => {
     try {
       const json = exportAllDataJson();
-      const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `HabibiCart_Backup_${Date.now()}.json`;
-      link.click();
-      URL.revokeObjectURL(url);
+      const defaultName = `HabibiCart_Backup_${Date.now()}.json`;
+      const saved = await saveExportFile(json, defaultName, 'application/json', 'Save profile library backup');
+      if (saved.canceled) return;
       setRestoreError('');
-      showToast('Downloaded profile library backup (.JSON).');
+      showToast(`Saved profile library backup to ${saved.filename || defaultName}.`);
     } catch {
       setRestoreError('Unable to prepare the backup. Your saved library was not changed. Resolve the storage error above or retry.');
     }
@@ -95,19 +109,14 @@ export const SettingsView: React.FC = () => {
     e.currentTarget.value = '';
   };
 
-  const handleReset = () => {
-    if (
-      window.confirm(
-        'Warning: This will clear all profiles, card references, saved data, and custom templates. Groups will be reset to Personal.'
-      )
-    ) {
-      try {
-        resetToEmptyLibrary();
-        setRestoreError('');
-        showToast('Library reset to clean state.');
-      } catch {
-        setRestoreError('Unable to save the reset. Your existing library was preserved. Restore storage access or free space, then retry.');
-      }
+  const handleResetConfirm = () => {
+    try {
+      resetToEmptyLibrary();
+      setConfirmReset(false);
+      setRestoreError('');
+      showToast('Library reset to clean state.');
+    } catch {
+      setRestoreError('Unable to save the reset. Your existing library was preserved. Restore storage access or free space, then retry.');
     }
   };
 
@@ -191,11 +200,6 @@ export const SettingsView: React.FC = () => {
           </div>
         </div>
 
-        <p className="hc-settings-backup-note text-xs text-slate-600 dark:text-slate-400">
-          Email connections, proxies, order history, and appearance settings are outside this backup.
-          You may need to re-enter encrypted card details after restoring on another device or system account.
-        </p>
-
         {/* Library Inventory Metrics */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs pt-1">
           <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50">
@@ -216,29 +220,66 @@ export const SettingsView: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-          <button
-            type="button"
-            onClick={handleBackupDownload}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white shadow-xs transition-colors"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>Download backup (JSON)</span>
-          </button>
+        <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleBackupDownload}
+              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white shadow-xs transition-colors"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Download backup (JSON)</span>
+            </button>
 
-          <label className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700/60 text-slate-700 dark:text-slate-200 cursor-pointer shadow-2xs transition-colors">
-            <Upload className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-            <span>Restore backup (JSON)</span>
-            <input type="file" accept=".json" onChange={handleRestoreFile} className="hidden" />
-          </label>
+            <label className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700/60 text-slate-700 dark:text-slate-200 cursor-pointer shadow-2xs transition-colors">
+              <Upload className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              <span>Restore backup (JSON)</span>
+              <input type="file" accept=".json" onChange={handleRestoreFile} className="hidden" />
+            </label>
+          </div>
 
-
+          <div className="hc-settings-backup-note rounded-xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/25 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-300 space-y-1">
+            <p className="font-semibold text-amber-900 dark:text-amber-300">What is not in this backup</p>
+            <p>
+              Email connections, proxies, order history, and appearance settings are outside this backup.
+              Creator queues and SMS provider keys are also stored separately on this computer.
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              You may need to re-enter encrypted card details after restoring on another device or system account.
+            </p>
+          </div>
         </div>
 
         <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2">
           <h3 className="text-sm font-semibold">Reset library</h3>
           <p className="text-xs text-slate-500 dark:text-slate-400">Remove the local profile library. This is separate from ordinary backup and restore.</p>
-          <button type="button" onClick={handleReset} className="inline-flex items-center gap-1.5 px-3 py-2 text-xs border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg"><Trash2 size={14}/>Reset Library</button>
+          {!confirmReset ? (
+            <button type="button" onClick={() => setConfirmReset(true)} className="inline-flex items-center gap-1.5 px-3 py-2 text-xs border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg"><Trash2 size={14}/>Reset Library</button>
+          ) : (
+            <div role="alertdialog" aria-label="Confirm library reset" className="space-y-3 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/60 dark:bg-rose-950/35 p-4 text-xs text-slate-800 dark:text-slate-200">
+              <p className="font-semibold text-rose-900 dark:text-rose-300">Reset local profile library?</p>
+              <p className="text-slate-700 dark:text-slate-300">
+                This will clear {profiles.length} {profiles.length === 1 ? 'profile' : 'profiles'}, {cards.length} saved {cards.length === 1 ? 'card' : 'cards'}, saved lists, and custom bot templates, and reset groups back to Personal. Email connections, proxies, and order history will not be deleted.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleResetConfirm}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs"
+                >
+                  <Trash2 size={13} />
+                  <span>Confirm Reset</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmReset(false)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Pending Restore Review */}

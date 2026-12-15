@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, AtSign, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, Ellipsis, FolderInput, Inbox as InboxIcon, Link2, Mail, MailPlus, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, ShoppingBag, SlidersHorizontal, Square, Trash2, Upload, Users } from 'lucide-react';
+import { ArrowDown, ArrowUp, AtSign, ChevronDown, ChevronRight, Copy, Download, Ellipsis, Inbox as InboxIcon, Link2, Mail, MailPlus, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Send, ShoppingBag, SlidersHorizontal, Square, Trash2, Upload, Users, WandSparkles } from 'lucide-react';
 import type { EmailAccount, EmailMessage, EmailProvider, InboxCursor, LoginTaskProgress, MailboxAuthorization, MessageMoveResult } from '../../types/desktop';
 import { useProfileStore } from '../../store/useProfileStore';
 import { useContextMenu, type ContextMenuItem } from '../common/ContextMenu';
@@ -8,18 +8,32 @@ import { EmailAccountEditor, EmailDialog } from './EmailAccountEditor';
 import { EmailInbox } from './EmailInbox';
 import { EmailAccountExport } from './EmailAccountExport';
 import { EmailAccountDetails } from './EmailAccountDetails';
-import { EmailCreationQueue, readEmailCreationQueue, type Task as CreationTask } from './EmailCreationQueue';
+import {
+  EmailCreationQueue,
+  hydrateEmailCreationGroups,
+  readEmailCreationQueue,
+  saveEmailCreationQueue,
+  type Task as CreationTask
+} from './EmailCreationQueue';
 import { IcloudHideMyEmailQueue } from './IcloudHideMyEmailQueue';
 import { AccountCreationQueue } from './AccountCreationQueue';
+import { CreatorTestLoggerBar } from './CreatorTestLoggerBar';
+import { logCreatorEvent } from '../../utils/creatorTestLogger';
 import { EmailCreatorProviderIcon, resolvePreservedProxyFields } from './creationQueueShared';
-import { readIcloudHmeQueue } from '../../utils/icloudHmeStorage';
+import {
+  hydrateIcloudHmeGroups,
+  readIcloudHmeQueue,
+  saveIcloudHmeQueue
+} from '../../utils/icloudHmeStorage';
 import {
   RETAILERS,
+  hydrateAccountCreationGroups,
   readAccountCreationQueue,
   saveAccountCreationQueue,
   type AccountTask,
   type RetailerId
 } from '../../utils/accountCreationStorage';
+import { isDesktopCreatorSecretsEnabled, loadAllCreatorSecrets } from '../../utils/creatorSecrets';
 import { useProxyGroups, ConnectionOptions, ConnectionScope, connectionChoice } from './OutlookConnectionSelect';
 import './emails.css';
 import { resolveOrderInbox, type OrderEmailVisit } from '../../utils/order-email';
@@ -31,29 +45,19 @@ const primary = `${emailButton} border-transparent bg-violet-700 text-white hove
 const accountStatuses = emailAccountStatuses;
 const statusTone = { Connected: 'positive', 'Setup needed': 'warning', Pending: 'neutral', 'Needs attention': 'danger', 'Signing in': 'active', Queued: 'active', Refreshing: 'active' } as const;
 const inboxStatusLabel = (status: string) => status === 'Pending' ? 'Not connected' : status;
-const groupKey = 'habibi-email-groups';
-const directoryPageSize = 25;
-type Inbox = { loading?: boolean; messages?: EmailMessage[]; error?: string; nextCursor?: InboxCursor | null };
+const emptyGroups: EmailGroup[] = [];
+type Inbox = { loading?: boolean; messages?: EmailMessage[]; error?: string; nextCursor?: InboxCursor | null; refreshNonce?: number };
 type MessageAction = { messageId: string; requestId: string; pending: boolean; result?: MessageMoveResult };
 type RemovalEntry = { id: string; email: string; reason?: string };
-type Dialog = { kind: 'import' } | { kind: 'edit' | 'delete-group'; id: string } |
-  { kind: 'group' | 'move' | 'link' | 'proxy' | 'export'; ids: string[] } | { kind: 'remove'; entries: RemovalEntry[] };
+type Dialog = { kind: 'import' } | { kind: 'edit' | 'send-test'; id: string } |
+  { kind: 'link' | 'proxy' | 'export'; ids: string[] } | { kind: 'remove'; entries: RemovalEntry[] };
 type SignInQueue = {
   pending: { id?: string; index: number }[];
   current?: { id?: string; attemptId: string };
   action?: 'pause' | 'skip';
   skipped: number;
+  total: number;
 };
-
-function readGroups(): EmailGroup[] {
-  try {
-    const groups: unknown = JSON.parse(localStorage.getItem(groupKey) ?? '[]');
-    return Array.isArray(groups) ? groups.filter(group => typeof group?.id === 'string' &&
-      typeof group.name === 'string' && Array.isArray(group.accounts)) : [];
-  } catch {
-    return [];
-  }
-}
 
 export const EmailAccountsView = memo(function EmailAccountsView({ orderVisit, onOpenLinkedOrder }: { orderVisit?: OrderEmailVisit; onOpenLinkedOrder?: (id:string)=>void } = {}) {
   const api = window.desktopApp?.outlook;
@@ -93,6 +97,35 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     if (creator) setCreatorOpened(true);
   }, [creator]);
 
+  // Hydrate encrypted Creator credentials (passwords, phones, proxy logins) from safeStorage
+  // and migrate any legacy plaintext localStorage secrets automatically on mount.
+  useEffect(() => {
+    if (!isDesktopCreatorSecretsEnabled()) return;
+    let active = true;
+    void loadAllCreatorSecrets().then(secrets => {
+      if (!active) return;
+      setCreationQueue(prev => {
+        if (prev.error) return prev;
+        const result = hydrateEmailCreationGroups(prev.groups, secrets);
+        if (result.migratedLegacy) saveEmailCreationQueue(result.groups);
+        return result.changed ? { groups: result.groups, error: '' } : prev;
+      });
+      setAccountQueue(prev => {
+        if (prev.error) return prev;
+        const result = hydrateAccountCreationGroups(prev.groups, secrets);
+        if (result.migratedLegacy) saveAccountCreationQueue(result.groups);
+        return result.changed ? { groups: result.groups, error: '' } : prev;
+      });
+      setIcloudQueue(prev => {
+        if (prev.error) return prev;
+        const result = hydrateIcloudHmeGroups(prev.groups, secrets);
+        if (result.migratedLegacy) saveIcloudHmeQueue(result.groups);
+        return result.changed ? { groups: result.groups, error: '' } : prev;
+      });
+    });
+    return () => { active = false; };
+  }, []);
+
   function syncActiveTasksToDesktop() {
     const runningCount =
       emailActiveStateRef.current.runningCount +
@@ -117,7 +150,6 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
   const [selected, setSelected] = useEmailViewPreference('selectedId');
   const [inboxAccountId, setInboxAccountId] = useEmailViewPreference('inboxAccountId');
   const [inboxDomain, setInboxDomain] = useEmailViewPreference('inboxDomain');
-  const [inboxGroupId, setInboxGroupId] = useEmailViewPreference('inboxGroupId');
   const [directoryDomain, setDirectoryDomain] = useEmailViewPreference('directoryDomain');
   const [orderInboxMissing, setOrderInboxMissing] = useState(false);
   const [checked, setChecked] = useState<string[]>([]);
@@ -140,40 +172,30 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
   const [queuedIds, setQueuedIds] = useState<string[]>([]);
   const [stopping, setStopping] = useState(false);
   const [taskProgress, setTaskProgress] = useState<Record<string, LoginTaskProgress | undefined>>({});
-  const [testEmailPending, setTestEmailPending] = useState<Record<string, 'allow' | 'skip' | undefined>>({});
+  const [testEmailPending, setTestEmailPending] = useState<Record<string, 'allow' | 'skip' | 'resend' | undefined>>({});
   const [testEmailErrors, setTestEmailErrors] = useState<Record<string, string>>({});
   const [search, setSearch] = useEmailViewPreference('search');
   const [filter, setFilter] = useEmailViewPreference('statusFilter');
   const [providerFilter, setProviderFilter] = useEmailViewPreference('providerFilter');
   const [sortBy, setSortBy] = useEmailViewPreference('sortBy');
   const [direction, setDirection] = useEmailViewPreference('direction');
-  const [grouped, setGrouped] = useEmailViewPreference('grouped');
   const [collapsedProviders, setCollapsedProviders] = useEmailViewPreference('collapsedProviders');
   const refreshedAt = useEmailView(state => state.preferences.refreshedAt);
   const viewError = useEmailView(state => state.error);
-  const [groups, setGroups] = useState(readGroups);
-  const [groupId, setGroupId] = useEmailViewPreference('groupId');
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [dialogError, setDialogError] = useState('');
   const signInQueue = useRef<SignInQueue | null>(null);
   const context = useContextMenu();
 
-  const group = groups.find(item => item.id === groupId);
-  const groupByAccount = useMemo(() => {
-    const mapping = new Map<string, EmailGroup>();
-    for (const item of groups) for (const id of item.accounts) if (!mapping.has(id)) mapping.set(id, item);
-    return mapping;
-  }, [groups]);
-  const inboxScope = useMemo(() => scopeInboxes(accounts, groups, inboxDomain, inboxGroupId), [accounts, groups, inboxDomain, inboxGroupId]);
-  const groupToDelete = dialog?.kind === 'delete-group' ? groups.find(item => item.id === dialog.id) : undefined;
+  const inboxScope = useMemo(() => scopeInboxes(accounts, emptyGroups, inboxDomain, ''), [accounts, inboxDomain]);
   const getStatus = useCallback((item: EmailAccount) => emailAccountStatus(item, taskProgress[item.id]?.state === 'failed' || !!inboxes[item.id]?.error), [taskProgress, inboxes]);
   const accountDomain = inboxScope.domains.includes(directoryDomain) ? directoryDomain : '';
-  const visible = useMemo(() => sortEmailAccounts(accounts.filter(item => (!group || group.accounts.includes(item.id)) &&
+  const visible = useMemo(() => sortEmailAccounts(accounts.filter(item =>
     (!accountDomain || emailDomain(item.email) === accountDomain) &&
-    [item.email, groupByAccount.get(item.id)?.name ?? ''].some(value => value.toLowerCase().includes(search.trim().toLowerCase())) &&
+    item.email.toLowerCase().includes(search.trim().toLowerCase()) &&
     (providerFilter === 'all' || item.provider === providerFilter) &&
-    (filter === 'all' || getStatus(item) === filter)), { sortBy, direction, refreshedAt, grouped }, getStatus),
-  [accounts, group, accountDomain, groupByAccount, search, filter, providerFilter, sortBy, direction, refreshedAt, grouped, getStatus]);
+    (filter === 'all' || getStatus(item) === filter)), { sortBy, direction, refreshedAt, grouped: true }, getStatus),
+  [accounts, accountDomain, search, filter, providerFilter, sortBy, direction, refreshedAt, getStatus]);
   const directoryAccount = visible.find(item => item.id === selected) ?? visible[0];
   const inboxOptions = useMemo(() => sortEmailAccounts(inboxScope.accounts, { sortBy: 'email', direction: 'asc', refreshedAt: {} }, emailAccountStatus), [inboxScope.accounts]);
   const orderVisitPending = inboxesActive && orderVisit && handledOrderVisit !== orderVisit.requestId;
@@ -181,14 +203,14 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     inboxOptions.find(item => item.id === inboxAccountId) ?? inboxOptions.find(item => item.connected) ?? inboxOptions[0];
   const account = manager ? directoryAccount : inboxAccount;
   const editorAccount = dialog?.kind === 'edit' ? accounts.find(item => item.id === dialog.id) : undefined;
+  const sendTestAccount = dialog?.kind === 'send-test' ? accounts.find(item => item.id === dialog.id) : undefined;
   const inbox = account && inboxes[account.id];
   const selection = visible.filter(item => checked.includes(item.id));
   const refreshable = (selection.length ? selection : visible).filter(item => item.connected);
   const connected = accounts.filter(item => item.connected);
   const mailboxSummary=accounts.reduce((summary,item)=>{const status=getStatus(item);if(status==='Connected')summary.connected++;else if(status==='Needs attention'||status==='Setup needed')summary.attention++;else summary.pending++;return summary;},{connected:0,attention:0,pending:0});
-  const directoryOffset = grouped || !directoryAccount ? 0 : Math.floor(visible.indexOf(directoryAccount) / directoryPageSize) * directoryPageSize;
-  const directoryRows = grouped ? visible : visible.slice(directoryOffset, directoryOffset + directoryPageSize);
-  const accountSections: Array<EmailProvider | null> = grouped ? sortedEmailProviders(sortBy, direction) : [null];
+  const directoryRows = visible;
+  const accountSections: EmailProvider[] = sortedEmailProviders(sortBy, direction);
   const targets = selection.length ? selection : account ? [account] : [];
   const imapAccounts = accounts.filter(item => item.provider !== 'outlook');
   const backup = accounts.find(item => item.id === account?.backupAccountId);
@@ -203,7 +225,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
   const canLoadConnected = !busy || !!activeSignIn;
   const canEditAccounts = !busy && !activeSignIn;
   const canRunTask = Boolean(window.desktopApp?.outlook) && window.desktopApp?.platform !== 'web';
-  const listLayoutKey = JSON.stringify([search, filter, providerFilter, accountDomain, groupId, sortBy, direction, grouped, collapsedProviders]);
+  const listLayoutKey = JSON.stringify([search, filter, providerFilter, accountDomain, sortBy, direction, collapsedProviders]);
   const workspaceScroll = useEmailScroll(manager ? 'account-workspace' : 'workspace', emailsActive, !busy);
   const accountScroll = useEmailScroll('accounts', manager && !creating, !busy && accountsLoaded.current, listLayoutKey);
 
@@ -213,12 +235,11 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
   useEffect(() => {
     if (!inboxesActive || !accountsLoaded.current || busy || orderVisitPending) return;
     if (inboxScope.domain !== inboxDomain) setInboxDomain(inboxScope.domain);
-    if (inboxScope.groupId !== inboxGroupId) setInboxGroupId(inboxScope.groupId);
     if (inboxAccount && inboxAccount.id !== inboxAccountId) setInboxAccountId(inboxAccount.id);
-  }, [inboxesActive, busy, inboxScope, inboxDomain, inboxGroupId, inboxAccount, inboxAccountId, orderVisitPending, setInboxDomain, setInboxGroupId, setInboxAccountId]);
+  }, [inboxesActive, busy, inboxScope, inboxDomain, inboxAccount, inboxAccountId, orderVisitPending, setInboxDomain, setInboxAccountId]);
   useEffect(() => {
-    if (accountsLoaded.current) useEmailView.getState().reconcile(accounts.map(item => item.id), groups.map(item => item.id));
-  }, [accounts, groups, busy]);
+    if (accountsLoaded.current) useEmailView.getState().reconcile(accounts.map(item => item.id), []);
+  }, [accounts, busy]);
   useEffect(() => {
     if (!emailsActive) flushEmailViewPreferences();
     const save = () => flushEmailViewPreferences();
@@ -245,10 +266,17 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
       } catch { if (mounted) setError('Could not load email accounts.'); }
       finally { pending = false; if (mounted && initial) { setBusy(false); setStatus(''); } }
     }
+    const onVisibility = () => { if (!document.hidden) void refreshAccounts(); };
     void refreshAccounts();
-    const timer = window.setInterval(() => void refreshAccounts(), 5000);
+    const timer = window.setInterval(() => { if (!document.hidden) void refreshAccounts(); }, 5000);
     window.addEventListener('focus', refreshAccounts);
-    return () => { mounted = false; window.clearInterval(timer); window.removeEventListener('focus', refreshAccounts); };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refreshAccounts);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [api, emailsActive]);
 
   useEffect(() => {
@@ -259,11 +287,11 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     setDialog(null);
     if (target) {
       setOrderInboxMissing(false);
-      setInboxDomain(emailDomain(target.email)); setInboxGroupId(''); setInboxAccountId(target.id); setError('');
+      setInboxDomain(emailDomain(target.email)); setInboxAccountId(target.id); setError('');
       setStatus(match?.receiving && orderVisit.recipient ? 'Opened ' + target.email + ', the receiving inbox for ' + orderVisit.recipient + '.' : '');
     } else {
       setOrderInboxMissing(true); setStatus('');
-      setInboxDomain(''); setInboxGroupId(''); setInboxAccountId('');
+      setInboxDomain(''); setInboxAccountId('');
       setError(orderVisit.recipient ? 'No saved inbox was found for ' + orderVisit.recipient + '. Add the email in Accounts to open it here.' : 'The receiving inbox for this order is no longer saved.');
     }
   }, [accounts, busy, inboxesActive, orderVisit, handledOrderVisit]);
@@ -298,6 +326,16 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     if (!emailsActive || !api.mailboxAuthorizationStatus) return;
     let mounted = true;
     let polling = false;
+    let timer: number | undefined;
+    let delay = 5000;
+    const schedule = () => {
+      if (!mounted) return;
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (!document.hidden) void poll();
+        else schedule();
+      }, delay);
+    };
     async function poll() {
       if (polling) return;
       polling = true;
@@ -306,13 +344,19 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
         if (mounted && result.error === undefined) {
           setMailboxApproval(result.value);
           setCancelingApproval(current => result.value?.requestId === current ? current : '');
+          delay = result.value ? 750 : 5000;
         }
       } catch { /* Keep existing approval controls until the next status check. */ }
-      finally { polling = false; }
+      finally { polling = false; schedule(); }
     }
+    const onVisibility = () => { if (!document.hidden) void poll(); };
+    document.addEventListener('visibilitychange', onVisibility);
     void poll();
-    const timer = window.setInterval(poll, 750);
-    return () => { mounted = false; window.clearInterval(timer); };
+    return () => {
+      mounted = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [api, emailsActive]);
 
   function replace(updated: EmailAccount) {
@@ -370,7 +414,8 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
         if (result.error === undefined && action?.result?.action === 'edit-account') clearMessageRecovery(id);
         if (result.error === undefined) useEmailView.getState().markRefreshed(id);
         setInboxes(current => ({ ...current, [id]: result.error !== undefined
-          ? { ...current[id], loading: false, error: result.error } : { ...result.value } }));
+          ? { ...current[id], loading: false, error: result.error }
+          : { ...result.value, refreshNonce: (current[id]?.refreshNonce ?? 0) + 1 } }));
         if (!connected || result.error !== undefined) {
           const list = await api.list();
           const updated = list.value?.find(item => item.id === id);
@@ -421,7 +466,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
       const result = await api.inboxPage({ id, cursor });
       if (inboxVersions.current.get(id) !== version) return;
       if (result.error !== undefined) throw new Error(result.error);
-      setInboxes(current => ({ ...current, [id]: { messages: [...new Map([...(current[id]?.messages ?? []), ...result.value.messages].map(m => [m.id, m])).values()], nextCursor: result.value.nextCursor } }));
+      setInboxes(current => ({ ...current, [id]: { messages: [...new Map([...(current[id]?.messages ?? []), ...result.value.messages].map(m => [m.id, m])).values()], nextCursor: result.value.nextCursor, refreshNonce: current[id]?.refreshNonce } }));
     } catch (e) {
       if (inboxVersions.current.get(id) === version) setInboxes(current => ({ ...current, [id]: { ...current[id], loading: false, error: e instanceof Error ? e.message : 'Could not load older messages.' } }));
     } finally {
@@ -458,6 +503,20 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
       ? { ...item, connected: updated.connected, deletionAccess: updated.deletionAccess,
         outlookSetupComplete: updated.outlookSetupComplete, outlookSetupAccessReady: updated.outlookSetupAccessReady,
         testEmail: updated.testEmail } : item));
+  }
+
+  async function deleteMessages(origin: EmailAccount, targets: EmailMessage[]) {
+    let moved = 0;
+    for (const msg of targets) {
+      if (messageActionsRef.current[origin.id]?.result?.status === 'unknown') break;
+      await deleteMessage(origin, msg);
+      const last = messageActionsRef.current[origin.id]?.result?.status;
+      if (last === 'moved' || last === 'missing') moved++;
+      if (last === 'unknown' || last === 'unavailable' || last === 'declined') break;
+    }
+    if (moved > 1) {
+      showToast(`Moved ${moved} messages to ${origin.provider === 'outlook' ? 'Deleted Items' : 'Trash'}.`);
+    }
   }
 
   async function renewDeletionAccess(origin: EmailAccount) {
@@ -517,22 +576,24 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
       ]);
       const toAdd = ids.filter(id => id && !existingIds.has(id));
       if (!toAdd.length) return false;
-      const startIndex = (activeSignIn?.total ?? signInQueue.current.pending.length) + 1;
+      const startIndex = signInQueue.current.total + 1;
+      signInQueue.current.total += toAdd.length;
+      const updatedTotal = signInQueue.current.total;
       toAdd.forEach((id, offset) => {
         signInQueue.current!.pending.push({ id, index: startIndex + offset });
       });
       setQueuedIds(signInQueue.current.pending.flatMap(item => item.id ? [item.id] : []));
-      setActiveSignIn(current => current ? { ...current, total: current.total + toAdd.length } : current);
+      setActiveSignIn(current => current ? { ...current, total: updatedTotal } : current);
       return true;
     }
     if (ids[0]) setSelected(ids[0]);
-    const work: SignInQueue = { pending: ids.map((id, index) => ({ id, index: index + 1 })), skipped: 0 };
+    const work: SignInQueue = { pending: ids.map((id, index) => ({ id, index: index + 1 })), skipped: 0, total: ids.length };
     signInQueue.current = work;
     setError('');
     setStatus('');
     void (async () => {
       let completed = 0;
-      let failed = 0;
+      const failedIds = new Set<string>();
       let lastFailure = '';
       try {
         while (work.pending.length) {
@@ -546,7 +607,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
             accountId: id, attemptId, state: 'running',
             wait: automatic ? 'Starting the background Login Task…' : 'Follow any prompts in your browser.'
           } }));
-          setActiveSignIn({ id, attemptId, index, total: ids.length, automatic });
+          setActiveSignIn({ id, attemptId, index, total: work.total, automatic });
           setStopping(false);
           const result = await api.connect(id, chooseAccount, showWindow, attemptId).catch(() => ({
             value: undefined, error: 'Could not complete the email account request. Try again shortly.'
@@ -571,6 +632,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
           if (result.value) {
             replace(result.value);
             const connectedId = result.value.id;
+            failedIds.delete(connectedId);
             if (messageActionsRef.current[connectedId]?.result?.action === 'reconnect-account') clearMessageRecovery(connectedId);
             setInboxes(current => { const next = { ...current }; delete next[connectedId]; return next; });
             setSelected(current => current || connectedId);
@@ -579,10 +641,14 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
             work.skipped++;
           } else if (action !== 'pause') {
             if (id) {
-              failed++;
+              failedIds.add(id);
               lastFailure = failureMessage;
             } else {
-              setError(failureMessage);
+              if (useProfileStore.getState().activeTab === 'email-account-manager') {
+                showToast(failureMessage);
+              } else {
+                setError(failureMessage);
+              }
               return;
             }
           }
@@ -592,12 +658,25 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
             return;
           }
         }
+        const failed = failedIds.size;
         setStatus(`${completed} Outlook ${completed === 1 ? 'mailbox' : 'mailboxes'} connected.${work.skipped ? ` ${work.skipped} skipped.` : ''}${failed ? ` ${failed} could not connect.` : ''}`);
         if (failed > 0 && lastFailure) {
-          setError(failed === 1 ? lastFailure : `${failed} accounts could not connect. Last error: ${lastFailure}`);
+          const failureSummary = failed === 1 ? lastFailure : `${failed} accounts could not connect. Last error: ${lastFailure}`;
+          if (useProfileStore.getState().activeTab === 'email-account-manager') {
+            showToast(failureSummary);
+          } else {
+            setError(failureSummary);
+          }
+        } else {
+          setError('');
         }
       } catch {
-        setError('Could not complete the email account request.');
+        const fallback = 'Could not complete the email account request.';
+        if (useProfileStore.getState().activeTab === 'email-account-manager') {
+          showToast(fallback);
+        } else {
+          setError(fallback);
+        }
       } finally {
         signInQueue.current = null;
         setActiveSignIn(null);
@@ -660,6 +739,33 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     }
   }
 
+  async function sendTestAgain(item: EmailAccount) {
+    if (!api.sendTestEmail || testEmailPending[item.id]) return;
+    setTestEmailPending(current => ({ ...current, [item.id]: 'resend' }));
+    setTestEmailErrors(current => ({ ...current, [item.id]: '' }));
+    setDialogError('');
+    try {
+      const result = await api.sendTestEmail({ id: item.id });
+      if (result.error !== undefined) {
+        setTestEmailErrors(current => ({ ...current, [item.id]: result.error! }));
+        setDialogError(result.error);
+      } else if (result.value) {
+        const outcome = result.value;
+        setAccounts(current => current.map(row => row.id === item.id ? { ...row, testEmail: outcome } : row));
+        setDialog(null);
+        showToast(outcome.state === 'accepted'
+          ? `Test email submitted to ${outcome.recipient || item.backupEmail}.`
+          : outcome.message || 'Test email request finished.');
+      }
+    } catch {
+      const msg = 'Could not send the test email. Try again.';
+      setTestEmailErrors(current => ({ ...current, [item.id]: msg }));
+      setDialogError(msg);
+    } finally {
+      setTestEmailPending(current => ({ ...current, [item.id]: undefined }));
+    }
+  }
+
   const canShowBrowser = !!activeSignIn?.automatic && !stopping &&
     activeProgress?.state === 'running' && activeProgress.browserActive !== false;
 
@@ -698,17 +804,6 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
   function openDialog(next: Dialog) {
     setDialogError('');
     setDialog(next);
-  }
-
-  function saveGroups(next: EmailGroup[]) {
-    try {
-      localStorage.setItem(groupKey, JSON.stringify(next));
-      setGroups(next);
-      return true;
-    } catch {
-      setDialogError('Could not save account groups on this computer.');
-      return false;
-    }
   }
 
   function removalBlock(id: string) {
@@ -751,9 +846,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
       setAccounts(current => current.filter(item => !removalIds.has(item.id)).map(item => unlinkedIds.has(item.id)
         ? { ...item, backupAccountId: undefined } : item));
       setChecked(current => current.filter(id => !removalIds.has(id)));
-      const saved = saveGroups(groups.map(item => ({ ...item, accounts: item.accounts.filter(id => !removalIds.has(id)) })));
       setStatus(`Removed ${ids.length} ${ids.length === 1 ? 'account' : 'accounts'} from Habibi Cart.`);
-      if (!saved) setError('Could not update the saved account groups after removal.');
       setDialog(null);
     });
   }
@@ -851,8 +944,10 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     }
     if (item) result.push({ label: 'Edit Account', icon: Pencil, disabled: !canEditAccounts || inboxes[item.id]?.loading,
       onSelect: () => openDialog({ kind: 'edit', id: item.id }) });
-    if (items.length && groups.length) result.push({ label: 'Assign to group', icon: FolderInput, disabled: busy,
-      onSelect: () => openDialog({ kind: 'move', ids: items.map(entry => entry.id) }) });
+    if (item && item.provider === 'outlook' && item.connected && api.sendTestEmail) {
+      result.push({ label: 'Send test again', icon: Send, disabled: !canEditAccounts || !!testEmailPending[item.id],
+        onSelect: () => openDialog({ kind: 'send-test', id: item.id }) });
+    }
     if (outlookIds.length) {
       result.push({ label: items.length === 1 ? 'Choose Backup Inbox' : `Choose Backup Inbox (${outlookIds.length} Outlook)`, icon: Mail, disabled: !canEditAccounts,
         onSelect: () => openDialog({ kind: 'link', ids: outlookIds }) });
@@ -879,23 +974,15 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     setChecked([]);
   }
 
-  function assignGroup(items: EmailGroup[], ids: string[], destination: string) {
-    return saveGroups(items.map(item => ({
-      ...item, accounts: [...item.accounts.filter(id => !ids.includes(id)), ...(item.id === destination ? ids : [])]
-    })));
-  }
-
   function openInbox(item: EmailAccount) {
     setOrderInboxMissing(false);
     setInboxDomain(emailDomain(item.email));
-    setInboxGroupId(groupByAccount.get(item.id)?.id ?? '');
     setInboxAccountId(item.id);
     setError('');
     useProfileStore.getState().setActiveTab('email-accounts');
   }
 
   function clearAccountFilters() {
-    setGroupId('');
     setSearch('');
     setFilter('all');
     setProviderFilter('all');
@@ -913,9 +1000,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
   async function connectCreationTasks(tasksToConnect: CreationTask[]) {
     if (!api || !tasksToConnect.length) return;
     if (busy) {
-      const msg = 'Email accounts are still loading. Try again in a moment.';
-      setError(msg);
-      showToast(msg);
+      showToast('Email accounts are still loading. Try again in a moment.');
       return;
     }
     setError('');
@@ -1054,6 +1139,14 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
 
     if (idsToConnect.length > 0) {
       const started = connectQueue(idsToConnect);
+      logCreatorEvent('mail.connect_batch', {
+        requestedCount: tasksToConnect.length,
+        queuedCount: idsToConnect.length,
+        alreadyConnectedCount,
+        importErrorCount: importErrors.length,
+        started,
+        emails: emailsToConnect
+      });
       if (started) {
         const msg = idsToConnect.length === 1
           ? `Added ${emailsToConnect[0]} to Connected Emails and started connecting…`
@@ -1062,20 +1155,17 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
         showToast(msg);
       } else {
         const msg = 'Could not start connecting right now. Another email operation is already in progress.';
-        setError(msg);
         showToast(msg);
       }
     } else if (importErrors.length > 0) {
-      const msg = importErrors[0];
-      setError(msg);
-      showToast(msg);
+      showToast(importErrors[0]);
     } else if (alreadyConnectedCount > 0 && tasksToConnect.length === 1) {
       const target = latestAccounts.find(acc => acc.email.trim().toLowerCase() === tasksToConnect[0].email.trim().toLowerCase());
       if (target) openInbox(target);
     }
 
     if (idsToConnect.length > 0 && importErrors.length > 0) {
-      setError(importErrors[0]);
+      showToast(importErrors[0]);
     }
   }
 
@@ -1188,8 +1278,6 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     const items = menuItems(targets);
     if (items.length) items.push({ divider: true });
     items.push(
-      { label: 'New Group', icon: Plus, disabled: busy, onSelect: () => openDialog({ kind: 'group', ids: selection.map(item => item.id) }) },
-      ...(group ? [{ label: 'Delete group', icon: Trash2, danger: true, disabled: busy, onSelect: () => openDialog({ kind: 'delete-group', id: group.id }) }] : []),
       { label: 'Connect Outlook manually', disabled: !canEditAccounts, onSelect: () => connectQueue([undefined], true) }
     );
     context.open(event, items);
@@ -1262,6 +1350,13 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     if (saveAccountCreationQueue(nextGroups)) {
       setAccountQueue({ groups: nextGroups, error: '' });
       setFocusAccountGroupId(targetGroupId);
+      logCreatorEvent('queue.assign_to_account', {
+        retailer,
+        groupName: targetGroup.name,
+        count: emailTasks.length,
+        runNow,
+        emails: emailTasks.map(t => t.email)
+      }, { retailer });
       showToast(
         `Assigned ${emailTasks.length} ${emailTasks.length === 1 ? 'account' : 'accounts'} to ${retailerLabel} group "${targetGroup.name}".`
       );
@@ -1276,7 +1371,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
     <section {...workspaceScroll} className={`email-workspace${creator ? ' email-creator-workspace' : ''}`} aria-label={creator ? 'Creator workspace' : 'Emails workspace'}>
       <header className="email-header">
         <div className="email-page-title">
-          <span className="email-page-icon">{manager ? <Users size={21} aria-hidden="true"/> : <InboxIcon size={21} aria-hidden="true"/>}</span>
+          <span className="email-page-icon">{creator ? <WandSparkles size={21} aria-hidden="true"/> : manager ? <Users size={21} aria-hidden="true"/> : <InboxIcon size={21} aria-hidden="true"/>}</span>
           <div>
             <h1>{creator ? 'Creator' : 'Emails'}</h1>
             {!creator && <p className="email-summary">
@@ -1286,6 +1381,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
           </div>
         </div>
         <div className="email-actions" aria-label="Email tools">
+          <CreatorTestLoggerBar showIdleButton={creator} />
           {!manager && <button type="button" className="email-control" disabled={!canLoadConnected || !connected.length || refreshing}
             onClick={() => void refreshInboxes(connected)}><RefreshCw size={15} aria-hidden="true"/>
             {refreshing ? 'Refreshing ' + inboxBatch?.done + '/' + inboxBatch?.total : 'Refresh all'}
@@ -1358,8 +1454,8 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
         </div>
       )}
       {!creator && status && <p role="status" className="email-notice">{status}</p>}
-      {error && <p role="alert" className="email-notice email-error">{error}</p>}
-      {viewError && <p role="alert" className="email-notice email-error">{viewError}</p>}
+      {!creator && error && <p role="alert" className="email-notice email-error">{error}</p>}
+      {!creator && viewError && <p role="alert" className="email-notice email-error">{viewError}</p>}
       {mailboxApproval && <section aria-label="Microsoft approval" className="email-info-card email-approval" data-tone="warning">
         <h3 className="font-semibold">{mailboxApproval.kind === 'setup' ? 'Finishing Outlook setup' : mailboxApproval.kind === 'deletion' ? 'Enabling deletion' : 'Test-email permission'}</h3>
         <p className="break-all">{mailboxApproval.email}</p>
@@ -1517,34 +1613,21 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
                 </div>
                 {showFilters && <div id="email-account-filters" className="email-advanced-filters">
                   <div className="email-filters">
-                    <select className="email-field" aria-label="Filter account group" value={group?.id ?? ''}
-                      onChange={event => { setGroupId(event.target.value); setChecked([]); }}>
-                      <option value="">All groups</option>
-                      {groups.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-                    </select>
                     <select className="email-field" aria-label="Filter account provider" value={providerFilter}
                       onChange={event => { setProviderFilter(event.target.value as typeof providerFilter); setChecked([]); }}>
                       <option value="all">All providers</option>
                       {(Object.keys(providerNames) as EmailProvider[]).map(provider => <option key={provider} value={provider}>{providerNames[provider]}</option>)}
                     </select>
-                    {creator?<select className="email-field" aria-label="Filter account status" value={filter}
-                      onChange={event => { setFilter(event.target.value as typeof filter); setChecked([]); }}>
-                      <option value="all">All statuses</option>
-                      {accountStatuses.map(value => <option key={value}>{value}</option>)}
-                    </select>:<select className="email-field email-domain-filter" aria-label="Filter account domain" value={accountDomain}
-                    onChange={event => { setDirectoryDomain(event.target.value); setChecked([]); }}>
-                    <option value="">All domains</option>
-                    {inboxScope.domains.map(value => <option key={value} value={value}>@{value}</option>)}
-                  </select>}
+                    <select className="email-field email-domain-filter" aria-label="Filter account domain" value={accountDomain}
+                      onChange={event => { setDirectoryDomain(event.target.value); setChecked([]); }}>
+                      <option value="">All domains</option>
+                      {inboxScope.domains.map(value => <option key={value} value={value}>@{value}</option>)}
+                    </select>
                   </div>
                   <div className="email-sort-controls">
-                    {creator&&<label className="email-sort-field"><span>Sort</span><select className="email-field" aria-label="Sort accounts by" value={sortBy}
-                      onChange={event => { const value = event.target.value as EmailSort; setSortBy(value); setDirection(value === 'refreshed' ? 'desc' : 'asc'); }}>
-                      <option value="email">Name / email</option><option value="provider">Provider</option><option value="status">Connection status</option><option value="refreshed">Last refreshed</option>
-                    </select></label>}
                     <button type="button" className="email-control email-icon-control" aria-label={direction === 'asc' ? 'Sort descending' : 'Sort ascending'}
                       onClick={() => setDirection(direction === 'asc' ? 'desc' : 'asc')}>{direction === 'asc' ? <ArrowUp size={15} aria-hidden="true"/> : <ArrowDown size={15} aria-hidden="true"/>}</button>
-                    <label className="email-group-toggle"><input type="checkbox" checked={grouped} onChange={event => setGrouped(event.target.checked)}/>Group by provider</label>
+                    <span className="email-muted text-xs">Organized automatically by provider</span>
                   </div>
                 </div>}
                 {(selection.length > 0 || toolbarActions.length > 0) && <div className="email-bulk-actions">
@@ -1561,30 +1644,30 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
                 {!visible.length && !busy && <div className="email-empty">
                   <Users size={24} aria-hidden="true"/>
                   <p>{accounts.length ? 'No accounts match this view.' : 'Import accounts or connect an Outlook mailbox to get started.'}</p>
-                  {(search || filter !== 'all' || providerFilter !== 'all' || groupId || accountDomain) && <button type="button" className="email-control" onClick={clearAccountFilters}>Clear filters</button>}
+                  {(search || filter !== 'all' || providerFilter !== 'all' || accountDomain) && <button type="button" className="email-control" onClick={clearAccountFilters}>Clear filters</button>}
                 </div>}
                 {!!visible.length && <table className="email-table email-directory-table" aria-label="Saved email accounts">
-                  <colgroup><col className="email-check-column"/><col/><col className="email-group-column"/><col className="email-status-column"/><col className="email-sync-column"/></colgroup>
+                  <colgroup><col className="email-check-column"/><col/><col className="email-status-column"/><col className="email-sync-column"/></colgroup>
                   <thead><tr>
                     <th scope="col"><input type="checkbox" aria-label="Select all accounts in this view" disabled={busy}
                       checked={selection.length === visible.length}
                       ref={element => { if (element) element.indeterminate = selection.length > 0 && selection.length < visible.length; }}
                       onChange={event => setChecked(event.target.checked ? visible.map(item => item.id) : [])}/></th>
-                    <th scope="col" aria-sort={sortBy === 'email' && !grouped ? direction === 'asc' ? 'ascending' : 'descending' : undefined}>
+                    <th scope="col">
                       <button type="button" className="email-table-sort" onClick={() => {
                         if (sortBy === 'email') setDirection(direction === 'asc' ? 'desc' : 'asc');
                         else { setSortBy('email'); setDirection('asc'); }
                       }}>Email {sortBy === 'email' && (direction === 'asc' ? <ArrowUp size={12} aria-hidden="true"/> : <ArrowDown size={12} aria-hidden="true"/>)}</button>
                     </th>
-                    <th className="email-group-cell" scope="col">Group</th><th scope="col">Status</th><th scope="col" className="email-sync-cell">Last synced</th>
+                    <th scope="col">Status</th><th scope="col" className="email-sync-cell">Last synced</th>
                   </tr></thead>
                   {accountSections.map(provider => {
-                    const rows = provider ? directoryRows.filter(item => item.provider === provider) : directoryRows;
+                    const rows = directoryRows.filter(item => item.provider === provider);
                     if (!rows.length) return null;
-                    const collapsed = !!provider && !!collapsedProviders[provider];
+                    const collapsed = !!collapsedProviders[provider];
                     const checkedRows = rows.filter(item => checked.includes(item.id)).length;
-                    return <tbody key={provider ?? 'all'}>
-                      {provider && <tr><th colSpan={5} scope="rowgroup">
+                    return <tbody key={provider}>
+                      <tr><th colSpan={4} scope="rowgroup">
                         <div className="email-provider-heading">
                           <input type="checkbox" aria-label={'Select all ' + providerNames[provider] + ' accounts in this view'}
                             disabled={busy} checked={checkedRows === rows.length}
@@ -1601,11 +1684,10 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
                             {collapsed ? <ChevronRight size={14} aria-hidden="true"/> : <ChevronDown size={14} aria-hidden="true"/>}
                           </button>
                         </div>
-                      </th></tr>}
+                      </th></tr>
                       {!collapsed && rows.map(item => {
                         const label = activeSignIn?.id === item.id ? 'Signing in' : queuedIds.includes(item.id) ? 'Queued' : inboxes[item.id]?.loading ? 'Refreshing' : getStatus(item);
                         const displayLabel = creator ? label : inboxStatusLabel(label);
-                        const accountGroup = groupByAccount.get(item.id)?.name;
                         return (
                           <tr key={item.id} className="email-account-row" data-account-id={item.id} data-current={directoryAccount?.id === item.id} data-checked={checked.includes(item.id)}
                             onContextMenu={event => {
@@ -1623,10 +1705,8 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
                               <span className="email-avatar" aria-hidden="true">{item.email.slice(0, 2).toUpperCase()}</span>
                               <span className="email-account-label">
                                 <span className="email-account-address" title={item.email}>{item.email}</span>
-                                {accountGroup && <span className="email-account-meta email-mobile-group">{accountGroup}</span>}
                               </span>
                             </button></td>
-                            <td className="email-group-cell" title={accountGroup}>{accountGroup || '—'}</td>
                             <td><span className="email-badge" data-tone={statusTone[label]}>{displayLabel}</span></td><td className="email-sync-cell">{refreshedAt[item.id]?new Date(refreshedAt[item.id]).toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}):"Never synced"}</td>
                           </tr>
                         );
@@ -1636,14 +1716,7 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
                 </table>}
               </div>
               {!!visible.length && <div className="email-directory-footer">
-                <span aria-live="polite">{grouped ? visible.length.toLocaleString() + (visible.length === 1 ? ' account' : ' accounts') :
-                  (directoryOffset + 1).toLocaleString() + '–' + (directoryOffset + directoryRows.length).toLocaleString() + ' of ' + visible.length.toLocaleString()}</span>
-                {!grouped && visible.length > directoryPageSize && <div className="email-actions">
-                  <button type="button" className="email-control email-icon-control" aria-label="Previous page" disabled={directoryOffset === 0}
-                    onClick={() => { if (accountScroll.ref.current) accountScroll.ref.current.scrollTop = 0; setSelected(visible[directoryOffset - directoryPageSize].id); }}><ChevronLeft size={15} aria-hidden="true"/></button>
-                  <button type="button" className="email-control email-icon-control" aria-label="Next page" disabled={directoryOffset + directoryRows.length >= visible.length}
-                    onClick={() => { if (accountScroll.ref.current) accountScroll.ref.current.scrollTop = 0; setSelected(visible[directoryOffset + directoryPageSize].id); }}><ChevronRight size={15} aria-hidden="true"/></button>
-                </div>}
+                <span aria-live="polite">{visible.length.toLocaleString()} {visible.length === 1 ? 'account' : 'accounts'}</span>
               </div>}
             </section>
             <section className="email-panel" aria-label="Email details">
@@ -1652,11 +1725,13 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
                   disabled={!canLoadConnected || inbox?.loading} onClick={() => void loadInbox(account.id, true)}><RefreshCw size={15} aria-hidden="true"/></button>}
               </div>
               {account ? <EmailAccountDetails key={account.id} api={api} account={account}
-                group={groupByAccount.get(account.id)?.name} backupInbox={backup?.email} status={getStatus(account)} lastSynced={refreshedAt[account.id]}
+                backupInbox={backup?.email} status={getStatus(account)} lastSynced={refreshedAt[account.id]}
                 browserConnection={account.proxyConnection?.mode === 'group'
                   ? proxies?.groups.find(item => item.id === account.proxyConnection?.groupId)?.name ?? 'Unavailable proxy group' : undefined}
                 canEdit={canEditAccounts && !inbox?.loading} onOpen={() => openInbox(account)}
-                onEdit={() => openDialog({ kind: 'edit', id: account.id })}>
+                onEdit={() => openDialog({ kind: 'edit', id: account.id })}
+                onSendTest={api.sendTestEmail ? () => openDialog({ kind: 'send-test', id: account.id }) : undefined}
+                sendTestBusy={testPending === 'resend'}>
                 {accountNotices}
                 {setup}
                 {account.connected && inbox?.error && <p className="email-error" role="alert">{inbox.error}</p>}
@@ -1673,20 +1748,11 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
               <select className="email-field" aria-label="Domain" value={inboxScope.domain} onChange={event => {
                 const domain = event.target.value;
                 setInboxDomain(domain);
-                setInboxGroupId(scopeInboxes(accounts, groups, domain, inboxGroupId).groupId);
                 setOrderInboxMissing(false);
                 setError('');
               }}>
                 <option value="">All domains</option>
                 {inboxScope.domains.map(domain => <option key={domain} value={domain}>@{domain}</option>)}
-              </select>
-            </label>
-            <label className="email-form-field"><span>Group</span>
-              <select className="email-field" aria-label="Group" value={inboxScope.groupId} onChange={event => {
-                setInboxGroupId(event.target.value); setOrderInboxMissing(false); setError('');
-              }}>
-                <option value="">All groups</option>
-                {inboxScope.groups.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
               </select>
             </label>
             <label className="email-form-field email-inbox-search"><span>Find inbox</span><input className="email-field" type="search" aria-label="Search inboxes" placeholder="Search email…" value={inboxSearch} onChange={event=>setInboxSearch(event.target.value)}/></label>
@@ -1725,12 +1791,13 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
               </div>
             )}
             {inbox?.messages && <EmailInbox key={account.id} api={api} active={inboxesActive} account={account} messages={inbox.messages}
+              refreshNonce={inbox.refreshNonce ?? 0}
               hasMore={!!inbox.nextCursor} loadingOlder={!!inbox.loading} onLoadOlder={() => void loadOlder(account.id)}
               deleteBusy={!!messageAction?.pending || !!inbox.loading || messageAction?.result?.status === 'unknown' ||
                 !!deletionPending[account.id] || account.deletionAccess === 'reconnect' ||
                 (account.provider === 'outlook' && account.deletionAccess !== 'ready' && !!mailboxApproval)}
               blockedMessageId={messageAction?.result?.status === 'unknown' ? messageAction.messageId : undefined}
-              onDelete={deleteMessage} onOpenLinkedOrder={onOpenLinkedOrder}/>}
+              onDelete={deleteMessage} onDeleteMany={deleteMessages} onOpenLinkedOrder={onOpenLinkedOrder}/>}
           </>}
           {account && !account.connected && <div className="email-panel email-empty">
             <InboxIcon size={24} aria-hidden="true"/><p>Finish connecting {account.email} to read its messages.</p>
@@ -1746,19 +1813,10 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
         onClose={closeDialog} onExport={setStatus} />}
       {dialog?.kind === 'import' && (
         <EmailDialog title="Add account" onClose={closeDialog}>
-          <EmailAccountImport api={api} accounts={accounts} groups={groups} disabled={busy} onImport={(updated, added, groupChoice) => {
+          <EmailAccountImport api={api} accounts={accounts} disabled={busy} onImport={(updated, added) => {
             const previousIds = new Set(accounts.map(item => item.id));
             const addedAccounts = updated.filter(item => !previousIds.has(item.id));
             setAccounts(updated);
-            if (addedAccounts.length && (groupChoice.id || groupChoice.name)) {
-              let nextGroups = groups;
-              let destination = groupChoice.id ?? '';
-              if (groupChoice.name) {
-                destination = crypto.randomUUID();
-                nextGroups = [...groups, { id: destination, name: groupChoice.name, accounts: [] }];
-              }
-              if (assignGroup(nextGroups, addedAccounts.map(item => item.id), destination)) setGroupId(destination);
-            }
             if (addedAccounts[0]) setSelected(addedAccounts[0].id);
             else setSelected(current => current || updated[0]?.id || '');
             closeDialog();
@@ -1798,53 +1856,47 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
           {status && <p role="status" className="mt-3 text-sm">{status}</p>}
         </EmailDialog>
       )}
-      {dialog?.kind === 'group' && (
-        <EmailDialog title="New account group" onClose={closeDialog}>
-          <form className="space-y-3" onSubmit={event => {
-            event.preventDefault();
-            const name = String(new FormData(event.currentTarget).get('name')).trim();
-            if (!name || name.toLowerCase() === 'all accounts' || groups.some(item => item.name.toLowerCase() === name.toLowerCase())) {
-              setDialogError('Enter a unique group name.');
-              return;
-            }
-            const id = crypto.randomUUID();
-            if (assignGroup([...groups, { id, name, accounts: [] }], dialog.ids, id)) {
-              setGroupId(id);
-              setSearch('');
-              setFilter('all');
-              setProviderFilter('all');
-              setChecked([]);
-              closeDialog();
-            }
-          }}>
-            <label className="flex flex-col gap-1 text-sm">Group name<input className={emailField} name="name" required maxLength={60} autoFocus /></label>
-            {!!dialog.ids.length && <p className="text-sm">{dialog.ids.length} selected accounts will be added to this group.</p>}
+      {sendTestAccount && (
+        <EmailDialog title="Send test email" onClose={closeDialog}>
+          <div className="space-y-3 text-sm">
+            {sendTestAccount.backupEmail ? (
+              <>
+                <p>Review the destination before sending a test email via Microsoft Graph:</p>
+                <dl className="space-y-2 rounded-lg border border-slate-200 dark:border-slate-800 p-3 bg-slate-50/70 dark:bg-slate-900/50">
+                  <div><dt className="text-xs font-semibold text-slate-500 dark:text-slate-400">From mailbox</dt><dd className="break-all font-medium">{sendTestAccount.email}</dd></div>
+                  <div><dt className="text-xs font-semibold text-slate-500 dark:text-slate-400">Destination (To)</dt><dd className="break-all font-semibold text-violet-700 dark:text-violet-300">{sendTestAccount.backupEmail}</dd></div>
+                  <div><dt className="text-xs font-semibold text-slate-500 dark:text-slate-400">Subject</dt><dd>Habibi Cart test email</dd></div>
+                  <div><dt className="text-xs font-semibold text-slate-500 dark:text-slate-400">Message</dt><dd>This is a test message from Habibi Cart.</dd></div>
+                </dl>
+              </>
+            ) : (
+              <p role="alert" className="text-amber-700 dark:text-amber-300">
+                No backup destination email is saved on <strong>{sendTestAccount.email}</strong> yet. Add a backup email under Edit account first.
+              </p>
+            )}
             {dialogError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{dialogError}</p>}
-            <button className={primary}>Create group</button>
-          </form>
-        </EmailDialog>
-      )}
-      {dialog?.kind === 'move' && (
-        <EmailDialog title="Assign to group" onClose={closeDialog}>
-          <form className="space-y-3" onSubmit={event => {
-            event.preventDefault();
-            const destination = String(new FormData(event.currentTarget).get('group'));
-            if (assignGroup(groups, dialog.ids, destination)) {
-              setStatus(destination ? 'Group updated.' : 'Removed from custom groups.');
-              setChecked([]);
-              closeDialog();
-            }
-          }}>
-            <p className="text-sm">Assign {dialog.ids.length} {dialog.ids.length === 1 ? 'account' : 'accounts'} to a custom group.</p>
-            <label className="flex flex-col gap-1 text-sm">Group
-              <select aria-label="Group" className={emailField} name="group" defaultValue={groupId}>
-                <option value="">No custom group</option>
-                {groups.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-              </select>
-            </label>
-            {dialogError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{dialogError}</p>}
-            <button className={primary}>Save group</button>
-          </form>
+            <div className="flex justify-end gap-2">
+              <button type="button" className={emailButton} onClick={closeDialog} autoFocus>Cancel</button>
+              {sendTestAccount.backupEmail ? (
+                <button
+                  type="button"
+                  className={primary}
+                  disabled={testEmailPending[sendTestAccount.id] === 'resend'}
+                  onClick={() => void sendTestAgain(sendTestAccount)}
+                >
+                  {testEmailPending[sendTestAccount.id] === 'resend' ? 'Sending…' : 'Send test email'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={primary}
+                  onClick={() => openDialog({ kind: 'edit', id: sendTestAccount.id })}
+                >
+                  Edit account
+                </button>
+              )}
+            </div>
+          </div>
         </EmailDialog>
       )}
       {dialog?.kind === 'remove' && (
@@ -1887,24 +1939,6 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
                 Remove {removalIds.size} {removalIds.size === 1 ? 'account' : 'accounts'}
               </button>
             </div>
-          </div>
-        </EmailDialog>
-      )}
-      {groupToDelete && (
-        <EmailDialog title="Delete account group" onClose={closeDialog}>
-          <p className="break-words text-sm">Delete “{groupToDelete.name}”? Its email accounts will still be available in All accounts.</p>
-          {dialogError && <p role="alert" className="mt-3 text-sm text-red-700 dark:text-red-300">{dialogError}</p>}
-          <div className="mt-4 flex justify-end gap-2">
-            <button type="button" className={emailButton} autoFocus onClick={closeDialog}>Cancel</button>
-            <button type="button" className={`${emailButton} border-transparent bg-red-700 text-white hover:bg-red-800`} onClick={() => {
-              if (!saveGroups(groups.filter(item => item.id !== groupToDelete.id))) return;
-              if (groupId === groupToDelete.id) {
-                setGroupId('');
-                setChecked([]);
-              }
-              setStatus('Account group deleted.');
-              closeDialog();
-            }}>Delete group</button>
           </div>
         </EmailDialog>
       )}

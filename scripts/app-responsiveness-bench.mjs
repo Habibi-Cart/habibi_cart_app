@@ -20,18 +20,19 @@ try{
   for(let run=0;run<5;run++){
    await page.evaluate(async({rows,group,card})=>{const {useProfileStore:s}=await import('/src/store/useProfileStore.ts');globalThis.perfStore=s;s.setState({profiles:rows,groups:[group],cards:[card],activeTab:'groups',filterGroupId:group.id,viewMode:'table',incompleteView:false,searchQuery:'',globalProfileSearch:'',selectedProfileIds:[],singleModalOpen:false,editingProfileId:null,bulkModalOpen:false,bulkEditModalOpen:false,preview:null,dupesGroupId:null,toastMessage:null,history:[]});},{rows:benchmarkProfiles(count),group:benchmarkGroup,card:benchmarkCard});await paint();
    const actions=[];
-   actions.push(await measure('openDetailed',()=>page.evaluate(()=>perfStore.getState().setActiveTab('profiles'))));
+   actions.push(await measure('openProfiles',()=>page.evaluate(()=>perfStore.getState().setActiveTab('profiles'))));
    actions.push(await measure('selectOne',()=>page.evaluate(()=>perfStore.getState().toggleSelectProfile('bench-0'))));
    actions.push(await measure('search',()=>page.evaluate(()=>perfStore.getState().setSearchQuery('Benchmark 00099'))));
-   assert.equal(await page.locator('tbody tr').count(),1);
+   assert.equal(await page.locator('[data-profile-card]').count(),1);
    await page.evaluate(()=>perfStore.getState().setSearchQuery(''));await paint();
-   actions.push(await measure('openCompact',()=>page.evaluate(()=>perfStore.getState().setViewMode('card'))));
+   const details=page.getByRole('region',{name:'Selected profile details',exact:true});await details.waitFor();
+   actions.push(await measure('openEditor',()=>details.getByRole('button',{name:'Edit',exact:true}).click()));
    const editor=page.getByRole('region',{name:'Selected profile editor',exact:true});await editor.waitFor();
    actions.push(await measure('editName',()=>editor.getByLabel('Profile Name',{exact:true}).fill('Fictional edited name')));
    await editor.getByLabel('Profile Name',{exact:true}).fill('Benchmark 00000');
-   // Discard only this synthetic unsaved draft when returning to Detailed.
+   // Discard synthetic draft when returning to read-only details.
    page.once('dialog',d=>d.accept());
-   await page.getByRole('button',{name:'Detailed',exact:true}).click();await paint();
+   await editor.getByRole('button',{name:'Cancel',exact:true}).click();await paint();
    if(run)samples.push(actions);
   }
   const names=samples[0].map(a=>a.name);const summary={count,medians:Object.fromEntries(names.map((name,i)=>[name,{scriptMs:median(samples.map(s=>s[i].scriptMs)),taskMs:median(samples.map(s=>s[i].taskMs)),elapsedMs:median(samples.map(s=>s[i].elapsedMs))}])),samples};results.push(summary);console.log(JSON.stringify({count,medians:summary.medians}));

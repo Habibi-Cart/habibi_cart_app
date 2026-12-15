@@ -27,6 +27,39 @@ export function addressCardCoverage(assignment: SavedAddress['cardAssignment'], 
   return { selected: selected.length, assigned: assigned.length, waiting: Math.max(0, count - assigned.length), distinctCards: new Set(assigned).size, alreadyUsed: assignment?.allowReuse ? 0 : selected.filter(id => reserved.has(id)).length };
 }
 
+/** Detailed breakdown of selected, eligible, and per-profile card assignment order for UI clarity. */
+export function addressCardPlanDetails(
+  assignment: SavedAddress['cardAssignment'],
+  sourceAddressId: string,
+  count: number,
+  cards: readonly CardReference[],
+  library: readonly Profile[] = [],
+  targetIds: readonly string[] = []
+) {
+  const coverage = addressCardCoverage(assignment, sourceAddressId, count, cards, library, targetIds);
+  const selectedIds = savedAddressCardIds(assignment);
+  const excluded = new Set(targetIds);
+  const reserved = new Set(library.filter(p => p.sourceAddressId === sourceAddressId && !excluded.has(p.id) && p.cardId).map(p => p.cardId!));
+  const available = assignment?.allowReuse ? selectedIds : selectedIds.filter(id => !reserved.has(id));
+  const cardById = new Map(cards.map(c => [c.id, c]));
+  const eligible = available.filter(id => cardById.has(id)).length;
+  const seenInAddress = new Set<string>();
+  const slots: Array<{ slot: number; cardId?: string; card?: CardReference; reused: boolean; missing: boolean }> = [];
+  for (let i = 0; i < count; i++) {
+    const id = available.length ? available[assignment?.allowReuse ? i % available.length : i] : undefined;
+    const card = id ? cardById.get(id) : undefined;
+    const reused = !!card && seenInAddress.has(card.id);
+    if (card) seenInAddress.add(card.id);
+    slots.push({ slot: i + 1, cardId: id, card, reused, missing: !!id && !card });
+  }
+  return {
+    ...coverage,
+    eligible,
+    reusedSlots: slots.filter(s => s.reused).length,
+    slots
+  };
+}
+
 /** Explicit address-card binding loads only the card's own billing, with no shipping fallback. */
 export function bindAddressCard(p: Profile, card: CardReference): Profile {
   const bound = bindPaymentCard(p, card);
@@ -82,10 +115,10 @@ export function planAddressCardAssignments(targets: readonly Profile[], addresse
   });
 }
 
-/** Recheck newly applied non-reusable assignments against the whole prospective library at commit. */
+/** Recheck newly applied non-reusable assignments against the destination group at commit. */
 export function addressCardReuseIssues(p: Profile, peers: readonly Profile[], before?: Profile): string[] {
   const a = p.addressCardAssignment;
   if (!a || a.allowReuse || !p.cardId || a.reason || (before?.status !== 'incomplete' && before?.cardId === p.cardId && JSON.stringify(before.addressCardAssignment) === JSON.stringify(a))) return [];
-  return peers.some(other => other.id !== p.id && other.sourceAddressId === a.sourceAddressId && other.cardId === p.cardId)
-    ? ['Address-specific card reuse was not permitted and this address/card is already in use. Reapply with explicit reuse or choose a manual assignment.'] : [];
+  return peers.some(other => other.id !== p.id && (!p.groupId || !other.groupId || other.groupId === p.groupId) && other.sourceAddressId === a.sourceAddressId && other.cardId === p.cardId)
+    ? ['Address-specific card reuse was not permitted and this address/card is already in use in this group. Reapply with explicit reuse or choose a manual assignment.'] : [];
 }

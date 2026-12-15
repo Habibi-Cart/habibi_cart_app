@@ -1,11 +1,10 @@
-const { spawn } = require('node:child_process');
 const { mkdir, readFile, rm, writeFile } = require('node:fs/promises');
 const { existsSync } = require('node:fs');
 const { randomUUID } = require('node:crypto');
 const { gunzipSync } = require('node:zlib');
 const path = require('node:path');
 const os = require('node:os');
-const { ensureSignupPython } = require('./signup-task.cjs');
+const { ensureSignupPython, killProcessTree, spawnPipedWorker } = require('./signup-task.cjs');
 
 function sanitizeProfileKey(accountId) {
   const clean = String(accountId || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
@@ -41,7 +40,6 @@ function runIcloudHmeTask({ task, runtimeDir, profileBaseDir, signal, onStatus, 
     };
 
     const configId = randomUUID();
-    const configPath = path.join(os.tmpdir(), `habibi-icloud-config-${configId}.json`);
     const tempWorkerPath = path.join(os.tmpdir(), `habibi-icloud-worker-${configId}.py`);
     const showBrowserSignalPath = path.join(os.tmpdir(), `habibi-icloud-show-${configId}.flag`);
     const twoFaCodePath = path.join(os.tmpdir(), `habibi-icloud-2fa-${configId}.txt`);
@@ -84,6 +82,7 @@ function runIcloudHmeTask({ task, runtimeDir, profileBaseDir, signal, onStatus, 
 
     const config = {
       taskId: task.id,
+      slotIndex: Number.isInteger(task.slotIndex) ? Math.max(0, task.slotIndex) : 0,
       accountId: task.accountId || task.id,
       email: task.email,
       password: task.password,
@@ -105,21 +104,8 @@ function runIcloudHmeTask({ task, runtimeDir, profileBaseDir, signal, onStatus, 
       return;
     }
 
-    try {
-      await mkdir(profileDir, { recursive: true });
-      const workerSource = packedHelper
-        ? gunzipSync(Buffer.from(packedHelper, 'base64')).toString('utf8')
-        : await readFile(scriptPath, 'utf8');
-      await writeFile(tempWorkerPath, workerSource, { encoding: 'utf8', mode: 0o600 });
-      await writeFile(configPath, JSON.stringify(config), { encoding: 'utf8', mode: 0o600 });
-    } catch (writeErr) {
-      reject(new Error(`Could not prepare iCloud Hide My Email task files: ${writeErr.message}`));
-      return;
-    }
-
     const cleanUp = async () => {
       try {
-        await rm(configPath, { force: true });
         await rm(tempWorkerPath, { force: true });
         await rm(showBrowserSignalPath, { force: true });
         await rm(twoFaCodePath, { force: true });
@@ -128,13 +114,22 @@ function runIcloudHmeTask({ task, runtimeDir, profileBaseDir, signal, onStatus, 
       }
     };
 
+    try {
+      await mkdir(profileDir, { recursive: true });
+      const workerSource = packedHelper
+        ? gunzipSync(Buffer.from(packedHelper, 'base64')).toString('utf8')
+        : await readFile(scriptPath, 'utf8');
+      await writeFile(tempWorkerPath, workerSource, { encoding: 'utf8', mode: 0o600 });
+    } catch (writeErr) {
+      await cleanUp();
+      reject(new Error(`Could not prepare iCloud Hide My Email task files: ${writeErr.message}`));
+      return;
+    }
+
     let child;
     try {
       emitStatus('starting', 'Starting Apple Hide My Email worker...');
-      child = spawn(pythonExe, ['-u', tempWorkerPath, '--config', configPath], {
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe']
-      });
+      child = spawnPipedWorker(pythonExe, tempWorkerPath, config);
     } catch (spawnErr) {
       await cleanUp();
       reject(new Error(`Failed to launch Apple Hide My Email worker: ${spawnErr.message}`));
@@ -142,15 +137,7 @@ function runIcloudHmeTask({ task, runtimeDir, profileBaseDir, signal, onStatus, 
     }
 
     const abortHandler = () => {
-      try {
-        if (process.platform === 'win32' && child.pid) {
-          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-        } else {
-          child.kill('SIGTERM');
-        }
-      } catch {
-        // ignore
-      }
+      void killProcessTree(child);
     };
     if (signal) signal.addEventListener('abort', abortHandler, { once: true });
 
@@ -221,7 +208,7 @@ function runIcloudHmeTask({ task, runtimeDir, profileBaseDir, signal, onStatus, 
       if (stderrBuffer.trim()) emitStatus('stderr', stderrBuffer.trim());
       await cleanUp();
       if (signal?.aborted) {
-        resolve({ stopped: true, stage: 'stopped' });
+        reject(new Error('Task was stopped by user.'));
       } else if (code === 0) {
         resolve({ success: true, stage: lastStage });
       } else {

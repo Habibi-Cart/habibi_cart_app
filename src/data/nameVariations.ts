@@ -42,9 +42,41 @@ export const NAME_FAMILIES: Record<string, Family> = {
   jennifer: { gender: 'feminine', nicknames: ['Jen', 'Jenny'], spellings: ['Jenifer'] },
   margaret: { gender: 'feminine', nicknames: ['Maggie', 'Meg', 'Peggy'], spellings: ['Marguerite'] },
   sarah: { gender: 'feminine', nicknames: ['Sally'], spellings: ['Sara'] },
-  david: { gender: 'masculine', nicknames: ['Dave', 'Davy'], spellings: ['Dawid'] }
+  david: { gender: 'masculine', nicknames: ['Dave', 'Davy'], spellings: ['Dawid'] },
+  leonardo: { gender: 'masculine', nicknames: ['Leo', 'Leon', 'Lenny'], spellings: ['Leonard'] },
+  ali: { gender: 'masculine', nicknames: ['Al'], spellings: ['Aly'] },
+  jonathan: { gender: 'masculine', nicknames: ['Jon', 'Johnny', 'John', 'Nathan'], spellings: ['Johnathan', 'Johnathon'] }
 };
-const EXTRA_SURNAMES = ['Hughes', 'Howard', 'Harrison', 'Hamilton', 'Hayes', 'Henderson', 'Hoffman', 'Holland', 'Hopkins', 'Hawkins', 'Henry', 'Hudson', 'Hunt', 'Hunter', 'Hanson', 'Harper', 'Hart', 'Harvey', 'Holmes', 'Higgins', 'Stewart', 'Sullivan', 'Simmons', 'Sanders', 'Russell', 'Reed', 'Rogers', 'Richardson', 'Bennett', 'Brooks', 'Bell', 'Bailey', 'Cooper', 'Collins', 'Cook', 'Cox', 'Coleman', 'Dixon', 'Daniels', 'Duncan', 'Dean', 'Foster', 'Fisher', 'Ford', 'Graham', 'Griffin', 'Gibson', 'Murphy', 'Morgan', 'Morris', 'Murray', 'Peterson', 'Phillips', 'Powell', 'Parker', 'Watson', 'Wood', 'Ward', 'Warren'];
+const EXTRA_SURNAMES = [
+  'Hughes', 'Howard', 'Harrison', 'Hamilton', 'Hayes', 'Henderson', 'Hoffman', 'Holland', 'Hopkins', 'Hawkins', 'Henry', 'Hudson', 'Hunt', 'Hunter', 'Hanson', 'Harper', 'Hart', 'Harvey', 'Holmes', 'Higgins', 'Harold',
+  'Stewart', 'Sullivan', 'Simmons', 'Sanders', 'Russell', 'Reed', 'Rogers', 'Richardson', 'Bennett', 'Brooks', 'Bell', 'Bailey', 'Cooper', 'Collins', 'Cook', 'Cox', 'Coleman', 'Dixon', 'Daniels', 'Duncan', 'Dean', 'Foster', 'Fisher', 'Ford', 'Graham', 'Griffin', 'Gibson', 'Murphy', 'Morgan', 'Morris', 'Murray', 'Peterson', 'Phillips', 'Powell', 'Parker', 'Watson', 'Wood', 'Ward', 'Warren',
+  // Expanded A–Z surname coverage (at least 15 distinct surnames per letter A–Z)
+  'Alexander', 'Alvarez', 'Arnold', 'Armstrong', 'Austin', 'Andrews', 'Aguilar', 'Atkins', 'Allison', 'Abbott', 'Alvarado', 'Avery', 'Archer',
+  'Barnes', 'Bryant', 'Butler', 'Burns', 'Black', 'Boyd', 'Bradley', 'Barker', 'Bishop', 'Burton', 'Bowman',
+  'Cruz', 'Chavez', 'Crawford', 'Castillo', 'Carroll', 'Chapman', 'Cunningham', 'Curtis', 'Chambers',
+  'Diaz', 'Dunn', 'Day', 'Douglas', 'Dawson', 'Delgado', 'Davidson', 'Dominguez', 'Decker', 'Doyle', 'Dalton', 'Drake',
+  'Evans', 'Edwards', 'Ellis', 'Elliott', 'Estrada', 'Erickson', 'Espinoza', 'English', 'Emerson', 'Eaton', 'Ewing', 'Everett', 'Elias', 'Escobar', 'Elkins',
+  'Fernandez', 'Freeman', 'Ferguson', 'Fuller', 'Fox', 'Frazier', 'Fields', 'Fleming', 'Fowler', 'Franklin', 'Fletcher', 'Francis',
+  'Gomez', 'Gray', 'Gordon', 'Grant', 'Guzman', 'Gardner', 'Garza', 'George', 'Gilbert', 'Garrett', 'Guerrero',
+  'Ingram', 'Ibarra', 'Irwin', 'Irving', 'Ivey', 'Ireland', 'Isaac', 'Isbell', 'Inman', 'Iverson', 'Irons', 'Ives', 'Irizarry', 'Ishmael', 'Irby',
+  'James', 'Jenkins', 'Jordan', 'Jimenez', 'Johnston', 'Jacobs', 'Jensen', 'Jennings', 'Joseph', 'Jefferson', 'Juarez', 'Jarvis', 'Johns',
+  'Kelly', 'Kim', 'Kennedy', 'Knight', 'Kelley', 'Keller', 'Klein', 'Kramer', 'Kerr', 'Keith', 'Kemp', 'Kirk', 'Knox', 'Kaufman', 'Kent',
+  'Long', 'Lawrence', 'Lawson', 'Lynch', 'Lane', 'Larson', 'Little', 'Lucas', 'Lowe', 'Lambert', 'Leonard', 'Lloyd', 'Logan',
+  'Myers', 'Mendoza', 'Marshall', 'Mason', 'Matthews', 'McDonald', 'Medina', 'Meyer', 'Mills',
+  'Nichols', 'Newman', 'Neal', 'Norman', 'Norris', 'Norton', 'Nunez', 'Navarro', 'Nolan', 'Newton', 'Nash', 'Noble', 'Nixon', 'Nance',
+  'Ortiz', 'Olson', 'Oliver', 'Owens', 'Ortega', 'Ochoa', 'Osborne', 'Odom', 'Olsen', 'Orr', 'Orozco', 'Overton', 'Otis', 'Oakes', 'Odell',
+  'Price', 'Perry', 'Patterson', 'Porter', 'Palmer', 'Payne', 'Pierce', 'Patel', 'Pearson', 'Pena', 'Page',
+  'Quinn', 'Quintero', 'Quiroz', 'Quigley', 'Quick', 'Quinones', 'Quarles', 'Queen', 'Qualls', 'Quillen', 'Quesada', 'Quade', 'Quinlan', 'Quintana', 'Quisenberry',
+  'Ross', 'Reyes', 'Reynolds', 'Ruiz', 'Rose', 'Romero', 'Rice', 'Robertson', 'Ryan', 'Ray',
+  'Sanders', 'Stevens', 'Simpson', 'Stone', 'Shaw', 'Snyder', 'Spencer', 'Schmidt', 'Stephens', 'Stanley', 'Steele', 'Silva',
+  'Turner', 'Tucker', 'Terry', 'Tran', 'Todd', 'Tate', 'Townsend', 'Thornton', 'Trujillo', 'Tanner', 'Tyler', 'Travis',
+  'Underwood', 'Uribe', 'Upton', 'Urban', 'Ulloa', 'Usher', 'Ulrich', 'Umana', 'Unger', 'Urbina', 'Upchurch', 'Ussery', 'Uhl', 'Urrutia', 'Unruh',
+  'Vasquez', 'Vargas', 'Vaughn', 'Vega', 'Valdez', 'Vance', 'Valencia', 'Velasquez', 'Villarreal', 'Vincent', 'Valenzuela', 'Valentine', 'Vela', 'Vera', 'Vinson',
+  'Wallace', 'Woods', 'West', 'Webb', 'Wells', 'Weaver', 'Wagner', 'Washington', 'Wheeler', 'Walsh',
+  'Xu', 'Xiong', 'Xavier', 'Xie', 'Xia', 'Xiao', 'Xue', 'Ximenez', 'Xanders', 'Xenos', 'Xanthos', 'Xaver', 'Xander', 'Ximenes', 'Xolo',
+  'York', 'Yates', 'Yoder', 'Yu', 'Yang', 'Yanez', 'Ybarra', 'Yeager', 'Yoon', 'Yount', 'Yancey', 'Yearwood', 'Yelton', 'Yarbrough', 'Yee',
+  'Zimmerman', 'Zamora', 'Zavala', 'Zhang', 'Zuniga', 'Zhou', 'Ziegler', 'Zeller', 'Zhao', 'Zink', 'Zuckerman', 'Zellers', 'Zayas', 'Zepeda', 'Zollinger'
+];
 const distinct = (names: string[]) => [...new Map(names.map(n => [n.toLowerCase(), n])).values()];
 const proper = (v: string) => v.trim().replace(/\s+/g, ' ').replace(/(^|[\s'-])\p{L}/gu, c => c.toUpperCase());
 const nicknames = new Map<string, string[]>();
@@ -71,19 +103,33 @@ export function firstNameCandidates(config: NameConfiguration): string[] {
   const inferredGender = knownGender(first) ?? (parentGenders.size === 1 ? [...parentGenders][0] : undefined);
   const compatible = !inferredGender || config.gender === 'mixed' || inferredGender === config.gender;
   // One parent/sibling lookup is bounded and avoids merging unrelated families through ambiguous nicknames.
-  const related = parentNames.filter(parent => config.gender === 'mixed' || !knownGender(parent) || knownGender(parent) === config.gender);
+  const effectiveGender = config.gender === 'mixed' ? inferredGender : config.gender;
+  const related = parentNames.filter(parent => {
+    const pg = knownGender(parent);
+    return (!effectiveGender || !pg || pg === effectiveGender) && (config.gender === 'mixed' || !pg || pg === config.gender);
+  });
   const relatives = related.flatMap(parent => [proper(parent), ...(NAME_FAMILIES[parent]?.nicknames || []), ...(NAME_FAMILIES[parent]?.spellings || []), ...(nicknames.get(parent) || []).map(proper)]);
-  const preferred = compatible ? [...(family?.nicknames ?? []), ...(family?.spellings ?? []), ...relatives, ...(nicknames.get(key) || []).map(proper), first] : [];
-  return distinct([...preferred, ...(config.sameInitial ? pool.filter(n => n[0]?.toLowerCase() === first[0]?.toLowerCase()) : [])]).filter(Boolean);
+  const rawNicknames = (nicknames.get(key) || []).map(proper).filter(n => !effectiveGender || !knownGender(n) || knownGender(n) === effectiveGender);
+  const preferred = compatible ? [...(family?.nicknames ?? []), ...(family?.spellings ?? []), ...relatives, ...rawNicknames, first] : [];
+  const initialPool = config.gender !== 'mixed'
+    ? pool
+    : effectiveGender === 'masculine'
+      ? [...FIRST_NAMES_MASCULINE, ...FIRST_NAMES_NEUTRAL]
+      : effectiveGender === 'feminine'
+        ? [...FIRST_NAMES_FEMININE, ...FIRST_NAMES_NEUTRAL]
+        : pool;
+  return distinct([...preferred, ...(config.sameInitial ? initialPool.filter(n => n[0]?.toLowerCase() === first[0]?.toLowerCase()) : [])]).filter(Boolean);
 }
 export function surnameCandidates(config: NameConfiguration): string[] {
   const pool = distinct([...LAST_NAMES, ...EXTRA_SURNAMES]);
   return config.mode === 'random' ? pool : distinct([proper(config.lastName), ...pool.filter(n => n[0]?.toLowerCase() === config.lastName.trim()[0]?.toLowerCase())]).filter(Boolean);
 }
-/** Name jigging strategies. 'family' keeps the real person's own name forms
- * (Daniel -> Dan/Danny); 'initial' swaps to a different name sharing the initial
- * (Dan -> Darnold). Last names always use the same-initial swap in both modes. */
-export type NameJigMode = 'family' | 'initial';
+/** Name jigging strategies:
+ * - 'smart': nicknames/spellings first, then gender-matched same-first-letter names (Daniel -> Dan, Danny, David, Derek...)
+ * - 'family': keeps the real person's own name forms (Daniel -> Dan/Danny), falling back to same-initial only when none exist
+ * - 'initial': swaps directly to a different name sharing the first initial (Dan -> David, Derek)
+ * Last names always use the same-initial swap across the full A–Z surname pool. */
+export type NameJigMode = 'smart' | 'family' | 'initial';
 const ALL_FIRST_NAMES = distinct([...FIRST_NAMES_MASCULINE, ...FIRST_NAMES_FEMININE, ...FIRST_NAMES_NEUTRAL]);
 const ALL_SURNAMES = distinct([...LAST_NAMES, ...EXTRA_SURNAMES]);
 const sameInitial = (pool: string[], name: string) => {
@@ -91,14 +137,20 @@ const sameInitial = (pool: string[], name: string) => {
   return initial ? pool.filter(n => n[0]?.toLowerCase() === initial) : [];
 };
 
-/** Best-effort gender so initial swaps stay consistent (Dan -> Darnold, not Daphne). */
+/** Best-effort gender so initial swaps stay consistent (Dan -> David, Mary-Jane -> Michelle). */
 export function inferNameGender(name: string): Exclude<NameGender, 'mixed'> | undefined {
   const direct = knownGender(name);
   if (direct) return direct;
   const key = proper(name).toLowerCase();
   const parentNames = distinct([...(curatedParents.get(key) || []), ...(parents.get(key) || [])]);
   const genders = new Set(parentNames.map(knownGender).filter(Boolean));
-  return genders.size === 1 ? ([...genders][0] as Exclude<NameGender, 'mixed'>) : undefined;
+  if (genders.size === 1) return [...genders][0] as Exclude<NameGender, 'mixed'>;
+  // For hyphenated first names (e.g. "Mary-Jane"), check the leading component so gender stays consistent.
+  const firstPart = key.split(/[-\s]/)[0];
+  if (firstPart && firstPart !== key) {
+    return knownGender(firstPart);
+  }
+  return undefined;
 }
 
 const genderedFirstPool = (gender?: NameGender) =>
@@ -106,12 +158,15 @@ const genderedFirstPool = (gender?: NameGender) =>
   : gender === 'feminine' ? [...FIRST_NAMES_FEMININE, ...FIRST_NAMES_NEUTRAL]
   : ALL_FIRST_NAMES;
 
-/** Candidate first names for a jig, original first. 'family' falls back to an
- * initial swap when the name has no known nicknames/spellings. */
+/** Candidate first names for a jig, original first. */
 export function firstNameVariants(name: string, mode: NameJigMode): string[] {
   const first = proper(name);
   if (!first) return [];
   const gender = inferNameGender(first);
+  if (mode === 'smart') {
+    const family = distinct(firstNameCandidates({ mode: 'smart', gender: 'mixed', firstName: first, lastName: '', sameInitial: false }));
+    return distinct([...family, first, ...sameInitial(genderedFirstPool(gender), first)]);
+  }
   if (mode === 'family') {
     const family = distinct(firstNameCandidates({ mode: 'smart', gender: 'mixed', firstName: first, lastName: '', sameInitial: false }));
     if (family.some(n => n.toLowerCase() !== first.toLowerCase())) return family;
