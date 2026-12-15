@@ -58,22 +58,33 @@ if (dryRun) {
   if (repo.full_name !== releaseRepository || repo.private || !repo.default_branch) {
     throw new Error('The downloads repository must be public and have an initial README commit.');
   }
-  const response = await fetch(`https://api.github.com/repos/${releaseRepository}/releases/tags/${tag}`, {
-    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Habibi-Cart-Publisher' },
-    signal: AbortSignal.timeout(30000)
-  });
-  if (response.ok) throw new Error(`${tag} already exists. Use a new version number; published versions are never overwritten.`);
-  if (response.status !== 404) throw new Error(`Could not check the release (${response.status}). Try again later.`);
-  const latest = await fetch(`https://api.github.com/repos/${releaseRepository}/releases/latest`, {
-    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Habibi-Cart-Publisher' },
-    signal: AbortSignal.timeout(30000)
-  });
-  if (latest.ok) {
-    const previous = (await latest.json()).tag_name.replace(/^v/, '');
+  let tagExists = false;
+  try {
+    await github('api', `repos/${releaseRepository}/releases/tags/${tag}`);
+    tagExists = true;
+  } catch (error) {
+    const details = `${error?.stderr || ''}\n${error?.stdout || ''}\n${error?.message || ''}`;
+    if (!/\b404\b|Not Found/i.test(details)) {
+      throw new Error('Could not check the release via GitHub CLI. Try again later.');
+    }
+  }
+  if (tagExists) throw new Error(`${tag} already exists. Use a new version number; published versions are never overwritten.`);
+
+  let latestRelease = null;
+  try {
+    latestRelease = JSON.parse((await github('api', `repos/${releaseRepository}/releases/latest`)).stdout);
+  } catch (error) {
+    const details = `${error?.stderr || ''}\n${error?.stdout || ''}\n${error?.message || ''}`;
+    if (!/\b404\b|Not Found/i.test(details)) {
+      throw new Error('Could not check the latest release via GitHub CLI.');
+    }
+  }
+  if (latestRelease) {
+    const previous = String(latestRelease.tag_name || '').replace(/^v/, '');
     const a = version.split('.').map(Number), b = previous.split('.').map(Number);
     const difference = a.reduce((result, value, index) => result || Math.sign(value - b[index]), 0);
     if (!/^\d+\.\d+\.\d+$/.test(previous) || difference <= 0) throw new Error(`Choose a version newer than the current public release (${previous}).`);
-  } else if (latest.status !== 404) throw new Error(`Could not check the latest release (${latest.status}).`);
+  }
 
   const mac = windowsOnly ? null : await verifyMacRelease(path.join(root, 'release/mac'), version);
   const npm = process.env.npm_execpath;
