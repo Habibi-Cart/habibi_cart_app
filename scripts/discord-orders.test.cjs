@@ -588,3 +588,108 @@ test('Costco Discord embeds using Qty and Account fields parse product quantity,
   assert.equal(event.products[0].quantity, 1);
   assert.deepEqual(event.products[0].unitPrice, { cents: 12599, currency: 'USD' });
 });
+
+test('Costco email receipts and backup Discord checkouts with reordered parenthetical titles reconcile into one product per order and auto-repair saved duplicates on load', async () => {
+  const emailReceiptFor = (idx, orderNumber, recipient) => parseOrderMessage({
+    id: `costco-fig-mail-${idx}`,
+    accountId: 'a',
+    accountEmail: 'forward@example.test',
+    from: 'orderstatus@costco.com',
+    to: [recipient],
+    receivedAt: '2026-12-16T23:45:00Z',
+    subject: `Your Costco.com order ${orderNumber} is confirmed!`,
+    body: [
+      `Order Number: ${orderNumber}`,
+      'ORDER PLACED: 12/16/2026',
+      'Your Order',
+      'Pokemon TCG: 2-Pack Figure Collection - 30th Celebration',
+      'Item #2007498',
+      'Price $79.99',
+      'Quantity 1',
+      'Order Total: $85.29'
+    ].join('\n')
+  });
+  const discordWebhookFor = (idx, orderNumber, recipient, qty = '1') => parseDiscordMessages(notification({
+    id: (BigInt(beforeTime(now - 30_000)) + BigInt(idx)).toString(),
+    timestamp: '2026-12-16T23:52:33.695Z',
+    embeds: [{
+      title: '**Successful Checkout**',
+      fields: [
+        field('Site', 'Costco US'),
+        field('Product', 'Pokemon TCG: 30th Celebration Figure Collection, 2-pack (Mew & Mewtwo Bundle)'),
+        field('Qty', qty),
+        field('Price', '$79.99'),
+        field('Profile', `||COSTCO- Buyer ${idx}||`),
+        field('Account', `||${recipient}||`),
+        field('Order ID', `||${orderNumber}||`)
+      ]
+    }]
+  }), channel)[0];
+
+  // 8 confirmed email orders + 7 backup Discord checkouts (including Discord-first event ordering on #7)
+  const orders = Array.from({ length: 8 }, (_, idx) => {
+    const orderNumber = String(1344480100 + idx);
+    const recipient = `buyer-${idx}@example.test`;
+    const mailEvent = emailReceiptFor(idx, orderNumber, recipient);
+    if (idx === 7) return buildOrder([mailEvent]);
+    const discordEvent = discordWebhookFor(idx, orderNumber, recipient);
+    return buildOrder(idx === 6 ? [discordEvent, mailEvent] : [mailEvent, discordEvent]);
+  });
+
+  assert.equal(orders.length, 8);
+  for (let idx = 0; idx < 8; idx++) {
+    assert.equal(orders[idx].products.length, 1, `Order ${idx} must have 1 unified product, not +1 more`);
+    assert.equal(orders[idx].products[0].sku, '2007498');
+    assert.equal(orders[idx].products[0].quantity, 1);
+    assert.equal(orders[idx].products[0].name, 'Pokemon TCG: 2-Pack Figure Collection - 30th Celebration');
+    assert.equal(orders[idx].coverage, idx === 7 ? 'email_only' : 'matched');
+    assert.deepEqual(orders[idx].issues, []);
+  }
+
+  // Quantity conflict between Email and reordered-title Discord must still flag conflict
+  const qtyConflict = buildOrder([
+    emailReceiptFor(99, '1344499999', 'conflict@example.test'),
+    discordWebhookFor(99, '1344499999', 'conflict@example.test', '2')
+  ]);
+  assert.equal(qtyConflict.products.length, 1);
+  assert.equal(qtyConflict.coverage, 'conflict');
+  assert.ok(qtyConflict.issues.some(i => /different product quantities|Conflicting purchased product quantities/.test(i)));
+
+  // Already-saved orderDedupVersion 2 record with 2 duplicate products repairs automatically on load
+  const legacyMail = emailReceiptFor(1, '1344484550', 'saved-buyer@example.test');
+  const legacyDiscord = discordWebhookFor(1, '1344484550', 'saved-buyer@example.test');
+  const legacySavedOrder = {
+    ...buildOrder([legacyMail, legacyDiscord], {
+      assignment: { kind: 'manual', name: 'Saved Buyer' },
+      manualDetails: { revision: 'rev-1', notes: 'Keep note', packages: [] }
+    }),
+    products: [legacyMail.products[0], legacyDiscord.products[0]]
+  };
+  assert.equal(legacySavedOrder.products.length, 2);
+  const savedStore = {
+    version: 1,
+    parserVersion: PARSER_VERSION,
+    orderDedupVersion: 2,
+    settings: { accountIds: ['a'], days: 30, automatic: false },
+    checkpoints: { a: { lastScan: '2026-12-17T00:00:00Z' } },
+    orders: [legacySavedOrder]
+  };
+  const h = harness(mockDiscord({ messages: [] }), {
+    readEncrypted: async () => structuredClone(h.stored ?? savedStore),
+    scanPage: async () => assert.fail('On-load dedup repair must not trigger an inbox rescan')
+  });
+  try {
+    const view = await h.api.ordersList();
+    assert.equal(view.orders.length, 1);
+    assert.equal(view.orders[0].id, legacySavedOrder.id);
+    assert.equal(view.orders[0].products.length, 1);
+    assert.equal(view.orders[0].products[0].sku, '2007498');
+    assert.equal(view.orders[0].products[0].quantity, 1);
+    assert.equal(view.orders[0].sources.length, 2);
+    assert.equal(view.orders[0].assignment.name, 'Saved Buyer');
+    assert.equal(view.orders[0].manualDetails.notes, 'Keep note');
+    assert.equal(h.stored.orderDedupVersion, 3);
+  } finally {
+    h.api.closeOrders();
+  }
+});

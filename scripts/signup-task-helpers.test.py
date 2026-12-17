@@ -1054,6 +1054,10 @@ class StealthEnvironmentTest(unittest.TestCase):
         )
         self.assertEqual(signup.SIGNUP_VIEWPORT, {"width": 1920, "height": 1080})
 
+    def test_fresh_screen_pin_returns_a_known_option(self):
+        for _ in range(20):
+            self.assertIn(signup._fresh_screen_pin(), signup.SCREEN_PIN_OPTIONS)
+
     def test_launcher_receives_the_screen_pin(self):
         captured = {}
 
@@ -1075,7 +1079,7 @@ class StealthEnvironmentTest(unittest.TestCase):
             self.assertEqual(captured["seed"], 1234)
             self.assertEqual(captured["locale"], "en-US", "locale is the one source of language")
             self.assertIs(captured["preload_newtab"], False, "no about:newtab preload process")
-            self.assertIs(captured["show_cursor"], False)
+            self.assertNotIn("show_cursor", captured, "keep native cursor overlay enabled like Target")
             self.assertNotIn("viewport", captured, "the screen pin and a viewport must not both be set")
 
             captured.clear()
@@ -1142,15 +1146,18 @@ class StealthEnvironmentTest(unittest.TestCase):
         self.assertEqual(len(context.scripts), 1, "the fallback keeps a mask so a dev run completes")
         self.assertIn("get: () => false", context.scripts[0])
 
-    def test_strict_isolation_is_the_default_and_uses_a_fresh_context_per_attempt(self):
+    def test_strict_isolation_is_the_default_and_uses_a_fresh_machine_per_attempt(self):
         email = "Isolated@outlook.com"
         for cfg in ({}, {"sessionIsolation": "strict"}):
             first_dir, first_seed = signup.resolve_session_identity(cfg, email, 1)
             second_dir, second_seed = signup.resolve_session_identity(cfg, email, 2)
             self.assertIsNone(first_dir, "strict mode must not use an on-disk profile")
             self.assertIsNone(second_dir)
-            self.assertEqual(first_seed, second_seed, "a retry is still the same machine")
-            self.assertEqual(first_seed, signup._seed_for(email))
+            self.assertIsNotNone(first_seed)
+            self.assertIsNotNone(second_seed)
+            self.assertNotEqual(first_seed, second_seed, "every attempt is a brand-new machine")
+            self.assertTrue(0 < first_seed < 2**31, "seed must fit int31 (hw_seed)")
+            self.assertTrue(0 < second_seed < 2**31, "seed must fit int31 (hw_seed)")
 
     def test_persistent_isolation_still_delegates_to_the_warm_profile(self):
         import tempfile
@@ -1321,6 +1328,38 @@ class BirthdayOptionScanTest(unittest.TestCase):
         self.assertTrue(signup.birthday_selection_landed(FakeControl("June"), option))
         self.assertFalse(signup.birthday_selection_landed(FakeControl("Select month"), option))
         self.assertFalse(signup.birthday_selection_landed(FakeControl(None), option))
+        # Fluent UI month comboboxes expose value="12" while option data-value is empty.
+        self.assertTrue(
+            signup.birthday_selection_landed(
+                FakeControl("12"),
+                {"text": "December", "value": ""},
+                numeric_value=12,
+                aliases=("December", "dec"),
+            )
+        )
+        # Single-digit months/days must not match two-digit numbers ("1" != "12", "5" != "15").
+        self.assertFalse(
+            signup.birthday_selection_landed(
+                FakeControl("12"),
+                {"text": "January", "value": "1"},
+                numeric_value=1,
+                aliases=("January", "jan"),
+            )
+        )
+        self.assertFalse(
+            signup.birthday_selection_landed(
+                FakeControl("15"),
+                {"text": "5", "value": "5"},
+                numeric_value=5,
+            )
+        )
+        self.assertTrue(
+            signup.birthday_selection_landed(
+                FakeControl("05"),
+                {"text": "5", "value": ""},
+                numeric_value=5,
+            )
+        )
 
 
 class StealthGeoAndTimingTest(unittest.TestCase):
@@ -2348,6 +2387,28 @@ class TypingAndSettlingPacingTest(unittest.TestCase):
         self.assertEqual(events[3][0], "sleep")
         self.assertGreaterEqual(events[3][1], 1.1)
         self.assertLessEqual(events[3][1], 1.4)
+
+
+class BrowserTypeSelectionTest(unittest.TestCase):
+    def test_outlook_and_target_workers_support_camoucat_and_fpchromium(self):
+        self.assertEqual(signup.normalize_browser_type(None), "camoucat")
+        self.assertEqual(signup.normalize_browser_type("camoucat"), "camoucat")
+        self.assertEqual(signup.normalize_browser_type("fpchromium"), "fpchromium")
+        self.assertEqual(signup.normalize_browser_type("FPCHROMIUM"), "fpchromium")
+        self.assertEqual(signup.browser_type_display("camoucat"), "Camoucat (Firefox)")
+        self.assertEqual(signup.browser_type_display("fpchromium"), "Fingerprint-Chromium (Chrome)")
+        self.assertIn(signup.host_os_for_camoucat(), ("windows", "macos", "linux"))
+
+        target_spec = importlib.util.spec_from_file_location(
+            "target_signup_task_camoucat_test", ROOT / "desktop" / "target-signup-task.py"
+        )
+        target_mod = importlib.util.module_from_spec(target_spec)
+        target_spec.loader.exec_module(target_mod)
+        self.assertEqual(target_mod.normalize_browser_type(None), "camoucat")
+        self.assertEqual(target_mod.normalize_browser_type("fpchromium"), "fpchromium")
+        self.assertEqual(target_mod.browser_type_display("camoucat"), "Camoucat (Firefox)")
+        self.assertEqual(target_mod.browser_type_display("fpchromium"), "Fingerprint-Chromium (Chrome)")
+        self.assertIn(target_mod.host_os_for_camoucat(), ("windows", "macos", "linux"))
 
 
 if __name__ == "__main__":

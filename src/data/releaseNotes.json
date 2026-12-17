@@ -1,23 +1,23 @@
 {
-  "version": "2.9.60",
-  "label": "v2.9.60 (Beta)",
-  "intro": "This release upgrades the New Profile wizard, smart address/name jigging, native Save-As exports, Order & Dashboard accuracy with automatic Pokémon TCG product photos, and 2-slot concurrent Creator queues.",
+  "version": "2.9.61",
+  "label": "v2.9.61 (Beta)",
+  "intro": "This release upgrades Outlook & Target Creator to Camoucat and Fingerprint-Chromium with per-task browser selection, adds per-integration 2-slot Creator concurrency and 64-bit hidden-window parking, and sharpens Order & Dashboard item deduplication.",
   "highlights": [
     [
-      "New Profile Wizard, Smart Jigging & Save-As Export",
-      "Cleaner Random, Jig from Emails, and Jig by Saved Addresses workflows; out-of-the-box residential house variations with strict apartment unit preservation; Smart Name Variation combining nicknames and same-initial names across full A–Z pools; group-scoped card assignment ordering; and native Save As file exports."
+      "Camoucat & Fingerprint-Chromium Browser Engines (Outlook & Target)",
+      "Upgraded Outlook and Target signups to Camoucat (patched Firefox + fpgen fingerprint) by default across Windows and macOS, plus a per-task Browser Type selector for Fingerprint-Chromium (patched Chrome 148 + Patchright) with unique per-signup hardware seeds and proxy-matched US timezones."
     ],
     [
-      "Orders, Dashboard & Pokémon TCG Product Photos",
-      "Automatic Email + Discord duplicate reconciliation on load, quoted mobile-forwarded Costco order parsing, accent-insensitive Pokémon/Pokemon item merging on Orders and Dashboard, US Pokémon Center USD totals, Discord Qty & multi-item support, and automatic Pokémon TCG sealed-product photo lookup."
+      "Per-Integration 2-Slot Creator Concurrency & Hidden Window Parking",
+      "Each Creator integration (Outlook, Apple iCloud+ Hide My Email, and all 6 retailers) now runs up to 2 independent browser slots with a live integration status bar, distinct /24 subnet proxy enforcement, and 64-bit-safe hidden-window parking with instant Show Browser reveal."
     ],
     [
-      "Creator 2-Slot Concurrency, Queue Controls & Pacing",
-      "Independent 2-browser concurrency for Create Emails and Create Accounts, split Stop Queue vs. Stop Task controls, a 100-ingredient 4-archetype Outlook handle generator, human-like typewriter pacing, strict browser session isolation, and 10s → 15s → 15m block cooldowns."
+      "Orders & Dashboard Product Deduplication",
+      "Improved Email-first over Discord baseline reconciliation and token-matched retailer item merging so multi-source orders and variant titles combine cleanly without inflated partial counts on Orders or Dashboard."
     ],
     [
-      "Emails, Proxies, Raffle Tracker & Analyzer Polish",
-      "Shared up-to-90-day Orders & Raffle scan lookback with inbox status, bulk inbox Mark Read/Unread/Delete actions and domain filtering, proxy row menus with Copy/Export/bulk edit, monthly vs. all-time delivery counts, and small-sample Checkout Analyzer comparisons."
+      "Creator Status & Diagnostics Polish",
+      "Clearer Microsoft block status codes, automatic cross-platform browser runtime provisioning on first run, and improved queue retry and cooldown tracking."
     ]
   ]
 }

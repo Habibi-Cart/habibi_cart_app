@@ -1,4 +1,5 @@
 import type { TaskBirthdate } from './batchProfileGenerator';
+import type { CreatorBrowserType } from './creationTaskSort';
 import type { SmsProviderId } from '../types/desktop';
 import {
   applySecretRecordToItem,
@@ -52,9 +53,11 @@ export interface AccountTask {
   imapEmail?: string;
   sourceEmailTaskId?: string;
   warmupEnabled?: boolean;
+  browserType?: CreatorBrowserType;
   addedAt: number;
   completedAt?: number;
   status: AccountTaskStatus;
+  lastErrorCode?: string;
   lastStatusMessage?: string;
   lastLogs?: AccountTaskLogEntry[];
 }

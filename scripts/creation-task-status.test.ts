@@ -128,15 +128,13 @@ test('a Microsoft risk block is labelled as the retailer blocking the machine, n
     classifyHighLevelFailure('We detected some unusual activity and blocked the creation of this account', undefined, 'email'),
     'Failed · Blocked by Microsoft'
   );
-  // A warm-profile retry keeps the exit and says so instead of looking stuck...
   assert.equal(
-    formatRetryTaskStatus({ nextAttempt: 2, maxAttempts: 3, rotateProxy: false, failureCode: 'blocked_risk' }),
-    'Blocked by Microsoft · Cooling Down (2/3)'
+    formatTaskOutcomeStatus({ status: 'failed', reason: 'Account creation blocked at stage: after_name', code: 'blocked_risk', kind: 'email' }),
+    'Blocked by Microsoft (blocked_risk)'
   );
-  // ...while a strict-isolation retry is a new device on a new exit, and the row says that.
   assert.equal(
-    formatRetryTaskStatus({ nextAttempt: 2, maxAttempts: 3, rotateProxy: true, failureCode: 'blocked_risk' }),
-    'Blocked by Microsoft · Rotating Proxy (2/3)'
+    formatSavedTaskStatus('failed', 'Blocked by Microsoft (blocked_risk)', 'email'),
+    'Blocked by Microsoft (blocked_risk)'
   );
   assert.equal(
     formatRetryTaskStatus({ nextAttempt: 2, maxAttempts: 3, rotateProxy: true, failureCode: 'captcha' }),

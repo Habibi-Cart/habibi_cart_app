@@ -284,6 +284,7 @@ export function upcomingDeliveries(orders: OrderRecord[], now = new Date()) {
   deliveredToday.sort((a, b) => (b.order.deliveryReportedAt ?? b.order.updatedAt ?? '').localeCompare(a.order.deliveryReportedAt ?? a.order.updatedAt ?? ''));
   return { rows, estimates, deliveredToday, missing, past };
 }
+const PRODUCT_STOPWORDS = new Set(['a', 'an', 'and', 'for', 'of', 'the', 'with']);
 export function comparableProductName(value: string) {
   return value
     .normalize('NFKD')
@@ -292,6 +293,35 @@ export function comparableProductName(value: string) {
     .replace(/trading card game/g, 'tcg')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
+}
+function productTokens(value: string) {
+  return new Set(
+    comparableProductName(value)
+      .split(' ')
+      .filter(token => token && !PRODUCT_STOPWORDS.has(token))
+  );
+}
+function sameTokenSet(a: Set<string>, b: Set<string>) {
+  if (a.size !== b.size) return false;
+  for (const token of a) if (!b.has(token)) return false;
+  return true;
+}
+export function sameRetailerProduct(a: { name: string; sku?: string }, b: { name: string; sku?: string }) {
+  const skuA = (a.sku ?? '').trim().toLowerCase();
+  const skuB = (b.sku ?? '').trim().toLowerCase();
+  if (skuA && skuB) return skuA === skuB;
+  const compA = comparableProductName(a.name);
+  const compB = comparableProductName(b.name);
+  if (!compA || !compB) return false;
+  if (compA === compB) return true;
+  const fullA = productTokens(a.name);
+  const fullB = productTokens(b.name);
+  if (fullA.size >= 3 && sameTokenSet(fullA, fullB)) return true;
+  const baseA = productTokens(a.name.replace(/\([^)]*\)/g, ' '));
+  const baseB = productTokens(b.name.replace(/\([^)]*\)/g, ' '));
+  if (fullA.size >= 4 && sameTokenSet(fullA, baseB)) return true;
+  if (fullB.size >= 4 && sameTokenSet(fullB, baseA)) return true;
+  return false;
 }
 export function dashboardProducts(orders: OrderRecord[], range: ReportRange) {
   return dashboardProductsForActive(reportSummary(orders, range).activePlaced);
@@ -315,19 +345,37 @@ function dashboardProductsForActive(active: OrderRecord[]) {
     if (order.partial) row.partialOrders.add(order.id);
     row.orderIds.add(order.id); groups.set(key, row);
   }
-  const skuRows = [...groups.values()].filter(row => !!row.sku);
-  for (const [key, row] of [...groups.entries()]) {
-    if (row.sku) continue;
-    const matches = skuRows.filter(candidate => candidate.retailerKey === row.retailerKey && candidate.comparableName === row.comparableName);
-    if (matches.length !== 1) continue;
-    const target = matches[0];
-    if (/[^\x00-\x7f]/.test(row.name) && !/[^\x00-\x7f]/.test(target.name)) target.name = row.name;
+  const mergeRowInto = (target: ProductGroup, row: ProductGroup, key: string) => {
+    if (target.comparableName === row.comparableName && /[^\x00-\x7f]/.test(row.name) && !/[^\x00-\x7f]/.test(target.name)) {
+      target.name = row.name;
+    }
     target.photo ||= row.photo;
     target.quantity += row.quantity;
     target.unknownLines += row.unknownLines;
     for (const id of row.partialOrders) target.partialOrders.add(id);
     for (const id of row.orderIds) target.orderIds.add(id);
     groups.delete(key);
+  };
+  const skuRows = [...groups.values()].filter(row => !!row.sku);
+  for (const [key, row] of [...groups.entries()]) {
+    if (row.sku) continue;
+    const matches = skuRows.filter(candidate => candidate.retailerKey === row.retailerKey && sameRetailerProduct(candidate, row));
+    if (matches.length !== 1) continue;
+    mergeRowInto(matches[0], row, key);
+  }
+  for (const [key, row] of [...groups.entries()]) {
+    if (row.sku || !groups.has(key)) continue;
+    const matches = [...groups.values()].filter(candidate =>
+      candidate.key !== key && !candidate.sku && candidate.retailerKey === row.retailerKey && sameRetailerProduct(candidate, row)
+    );
+    if (matches.length !== 1) continue;
+    const target = matches[0];
+    // Prefer the shorter canonical base title when merging two SKU-less variants, or higher quantity on tie.
+    if (row.quantity > target.quantity || (row.quantity === target.quantity && row.name.length < target.name.length)) {
+      mergeRowInto(row, target, target.key);
+    } else {
+      mergeRowInto(target, row, key);
+    }
   }
   return { activeOrders: active.length, missingProducts: active.filter(o => !o.products.some(p => p.name.trim())).length,
     rows: [...groups.values()].map(({ retailerKey: _rk, comparableName: _cn, ...r }) => ({ ...r, partialOrders: r.partialOrders.size, orderIds: [...r.orderIds] }))

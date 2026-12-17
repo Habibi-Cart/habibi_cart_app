@@ -81,7 +81,7 @@ test('spawnPipedWorker pipes JSON config via stdin without creating temp config 
   }
 });
 
-test('2-slot concurrency allocates distinct slots, enforces distinct exit proxies, avoids serialize deadlock, and isolates per-slot stop', async () => {
+test('per-integration 2-slot concurrency isolates integrations with no global cap, enforces distinct proxies per integration, and isolates stop', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'habibi-concurrency-test-'));
   const storePath = join(directory, 'accounts.enc');
   const runners = new Map();
@@ -90,7 +90,6 @@ test('2-slot concurrency allocates distinct slots, enforces distinct exit proxie
   const service = createOutlook({
     storePath,
     safeStorage: createTestSafeStorage(),
-    maxConcurrentSignupTasks: 2,
     onSignupProgress: ev => progressEvents.push(ev),
     signupTaskRunner: ({ task, slotIndex, signal, onStatus }) => new Promise((resolve, reject) => {
       runners.set(task.id, { task, slotIndex, resolve, reject, aborted: false });
@@ -114,7 +113,7 @@ test('2-slot concurrency allocates distinct slots, enforces distinct exit proxie
     const allLines = await service.getGroupProxyLines(poolGroup.id);
     assert.equal(allLines.length, 2);
 
-    // Slot 1 starts with proxy #1 (also verifies no re-entrant serialize() deadlock!)
+    // Target Slot 1 starts with proxy #1
     const r1 = await service.startSignupTask({
       task: {
         id: 't1',
@@ -129,11 +128,11 @@ test('2-slot concurrency allocates distinct slots, enforces distinct exit proxie
     assert.equal(r1.slotIndex, 0);
     assert.equal(r1.proxy, allLines[0]);
 
-    // excludeActive filters out Slot 1's in-use exit proxy
-    const availableLines = await service.getGroupProxyLines({ groupId: poolGroup.id, excludeActive: true });
-    assert.deepEqual(availableLines, [allLines[1]]);
+    // excludeActive scoped to Target filters out Target Slot 1's in-use exit proxy and its /24 neighbor
+    const availableTargetLines = await service.getGroupProxyLines({ groupId: poolGroup.id, excludeActive: true, scope: 'target' });
+    assert.deepEqual(availableTargetLines, [], 'a same-/24 neighbor is also excluded so concurrent slots never share a subnet');
 
-    // Slot 2 requests the SAME proxy #1 but has poolGroup -> automatically rotates to unused proxy #2!
+    // Target Slot 2 requests the SAME proxy #1 -> rotates to unused proxy #2
     const r2 = await service.startSignupTask({
       task: {
         id: 't2',
@@ -146,55 +145,140 @@ test('2-slot concurrency allocates distinct slots, enforces distinct exit proxie
     });
     assert.equal(r2.started, true);
     assert.equal(r2.slotIndex, 1);
-    assert.equal(r2.proxy, allLines[1], 'Slot 2 must not share Slot 1 exit proxy');
-    assert.notEqual(runners.get('t1').task.proxy, runners.get('t2').task.proxy);
+    assert.equal(r2.proxy, allLines[1], 'Target Slot 2 must not share Target Slot 1 exit proxy');
 
-    // 3rd concurrent task is rejected while both slots are busy
+    // 3rd concurrent Target task is rejected because Target has 2 slots max
     await assert.rejects(
       () => service.startSignupTask({
         task: { id: 't3', retailer: 'target', email: 'slot3@example.com', password: 'Password3!' }
       }),
-      /All 2 browser slots are currently running/
+      /All 2 browser slots are currently running for target/
     );
 
-    // Stop Slot 1 ONLY: awaits exitPromise and leaves Slot 2 completely running
+    // Meanwhile Outlook and Topps can each run 2 concurrent tasks (even sharing the same 2-proxy pool!)
+    const o1 = await service.startSignupTask({
+      task: { id: 'o1', email: 'o1@outlook.com', password: 'Password1!', proxy: allLines[0], proxyGroupId: poolGroup.id }
+    });
+    const o2 = await service.startSignupTask({
+      task: { id: 'o2', email: 'o2@outlook.com', password: 'Password2!', proxy: allLines[0], proxyGroupId: poolGroup.id }
+    });
+    assert.equal(o1.started, true);
+    assert.equal(o1.slotIndex, 0);
+    assert.equal(o2.started, true);
+    assert.equal(o2.slotIndex, 1);
+    assert.notEqual(o1.proxy, o2.proxy, 'Outlook slots must use distinct proxies within Outlook');
+
+    await assert.rejects(
+      () => service.startSignupTask({
+        task: { id: 'o3', email: 'o3@outlook.com', password: 'Password3!' }
+      }),
+      /All 2 browser slots are currently running for outlook/
+    );
+
+    const tp1 = await service.startSignupTask({
+      task: { id: 'tp1', retailer: 'topps', email: 'tp1@example.com', password: 'Password1!' }
+    });
+    const tp2 = await service.startSignupTask({
+      task: { id: 'tp2', retailer: 'topps', email: 'tp2@example.com', password: 'Password2!' }
+    });
+    assert.equal(tp1.started, true);
+    assert.equal(tp2.started, true);
+
+    // 6 concurrent tasks running across Target (2), Outlook (2), and Topps (2)
+    assert.equal(service.activeSignupTaskCount(), 6);
+
+    // Stop Target Slot 1 ONLY: awaits exitPromise and leaves Target Slot 2 + Outlook + Topps untouched
     const stopRes = await service.stopSignupTask({ taskId: 't1' });
     assert.equal(stopRes.stopped, true);
     assert.equal(runners.get('t1').aborted, true);
     assert.equal(runners.get('t2').aborted, false);
+    assert.equal(runners.get('o1').aborted, false);
+    assert.equal(runners.get('o2').aborted, false);
+    assert.equal(runners.get('tp1').aborted, false);
+    assert.equal(runners.get('tp2').aborted, false);
     assert.deepEqual(service.signupTaskStatus({ taskId: 't1' }), { running: false });
     assert.equal(service.signupTaskStatus({ taskId: 't2' }).running, true);
-    assert.equal(service.signupTaskStatus({ taskId: 't2' }).slotIndex, 1);
 
-    // Pinned proxy collision without a proxyGroup fails cleanly instead of sharing Slot 2's exit IP
+    // Pinned proxy collision within Target without a proxyGroup fails cleanly
     await assert.rejects(
       () => service.startSignupTask({
-        task: { id: 't-collide', retailer: 'target', email: 'collide@example.com', password: 'Password4!', proxy: allLines[1] }
+        task: { id: 't-collide', retailer: 'target', email: 'collide@example.com', password: 'Password6!', proxy: allLines[1] }
       }),
       /currently in use by another running browser slot/
     );
 
-    // Slot 1 is now free and immediately accepts t3 with slotIndex 0 and unused proxy #1
-    const r3 = await service.startSignupTask({
+    // Finish the remaining tasks cleanly
+    for (const id of ['t2', 'o1', 'o2', 'tp1', 'tp2']) {
+      runners.get(id).resolve({ ok: true });
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(service.activeSignupTaskCount(), 0);
+
+    // With Target slots free, a task pinned to a formerly-in-use proxy starts on that exact proxy
+    const r6 = await service.startSignupTask({
       task: {
-        id: 't3',
+        id: 't-collide',
         retailer: 'target',
-        email: 'slot3@example.com',
-        password: 'Password3!',
-        proxyGroupId: poolGroup.id,
+        email: 'collide@example.com',
+        password: 'Password6!',
         proxy: allLines[1]
       }
     });
-    assert.equal(r3.started, true);
-    assert.equal(r3.slotIndex, 0);
-    assert.equal(r3.proxy, allLines[0]);
-
-    // Finish both remaining tasks cleanly
-    runners.get('t2').resolve({ ok: true });
-    runners.get('t3').resolve({ ok: true });
+    assert.equal(r6.started, true);
+    assert.equal(r6.slotIndex, 0);
+    assert.equal(r6.proxy, allLines[1]);
+    runners.get('t-collide').resolve({ ok: true });
     await new Promise(resolve => setTimeout(resolve, 25));
-    assert.equal(service.signupTaskStatus({ taskId: 't2' }).running, false);
-    assert.equal(service.signupTaskStatus({ taskId: 't3' }).running, false);
+    assert.equal(service.signupTaskStatus({ taskId: 't-collide' }).running, false);
+  } finally {
+    await service.stopAllSignupTasks();
+    service.closeOrders();
+    service.closeLoginTasks();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('two concurrent Outlook slots must not share the same /24 subnet', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'habibi-slash24-test-'));
+  const storePath = join(directory, 'accounts.enc');
+  const runners = new Map();
+
+  const service = createOutlook({
+    storePath,
+    safeStorage: createTestSafeStorage(),
+    signupTaskRunner: ({ task, slotIndex, signal }) => new Promise((resolve, reject) => {
+      runners.set(task.id, { task, slotIndex, resolve, reject });
+      signal.addEventListener('abort', () => reject(new Error('Task stopped by user')), { once: true });
+    })
+  });
+
+  const slash24Of = line => String(line || '').replace(/^[a-z0-9]+:\/\//i, '').split(':')[0].split('.').slice(0, 3).join('.');
+
+  try {
+    const { groups } = await service.createProxyGroup('Pool');
+    const poolGroup = groups.find(g => g.name === 'Pool');
+    // Two exits in one /24 and one exit in a different /24.
+    await service.importProxies({
+      groupId: poolGroup.id,
+      text: '9.237.62.28:34791:user1:pass1\n9.237.62.29:45278:user2:pass2\n9.237.60.10:3120:user3:pass3'
+    });
+    const lines = await service.getGroupProxyLines(poolGroup.id);
+    assert.equal(lines.length, 3);
+
+    const o1 = await service.startSignupTask({
+      task: { id: 'o1', email: 'o1@outlook.com', password: 'Password1!', proxy: lines[0], proxyGroupId: poolGroup.id }
+    });
+    assert.equal(o1.slotIndex, 0);
+
+    const o2 = await service.startSignupTask({
+      task: { id: 'o2', email: 'o2@outlook.com', password: 'Password2!', proxy: lines[0], proxyGroupId: poolGroup.id }
+    });
+    assert.equal(o2.slotIndex, 1);
+    assert.notEqual(o2.proxy, o1.proxy, 'slots must use distinct proxies');
+    assert.notEqual(slash24Of(o2.proxy), slash24Of(o1.proxy), 'concurrent Outlook slots must not share a /24');
+
+    for (const id of ['o1', 'o2']) runners.get(id).resolve({ ok: true });
+    await new Promise(resolve => setTimeout(resolve, 25));
   } finally {
     await service.stopAllSignupTasks();
     service.closeOrders();

@@ -133,8 +133,98 @@ def sanitize_diag_token(task_id: str | None = None) -> str:
     return cleaned or str(os.getpid())
 
 
+class _Win32WindowApi:
+    """64-bit-safe private Win32 bindings so SetWindowPos / SetWindowLongPtrW never truncate HWNDs."""
+
+    _instance = None
+
+    @classmethod
+    def get(cls):
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    def __init__(self):
+        long_ptr = ctypes.c_ssize_t
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        self.PROCESSENTRY32W = PROCESSENTRY32W
+        self.WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        k32 = ctypes.WinDLL("kernel32")
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        self.kernel32 = k32
+
+        u32 = ctypes.WinDLL("user32")
+        u32.EnumWindows.argtypes = [self.WNDENUMPROC, wintypes.LPARAM]
+        u32.EnumWindows.restype = wintypes.BOOL
+        u32.IsWindow.argtypes = [wintypes.HWND]
+        u32.IsWindow.restype = wintypes.BOOL
+        u32.IsWindowVisible.argtypes = [wintypes.HWND]
+        u32.IsWindowVisible.restype = wintypes.BOOL
+        u32.IsIconic.argtypes = [wintypes.HWND]
+        u32.IsIconic.restype = wintypes.BOOL
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u32.GetWindowRect.restype = wintypes.BOOL
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            get_long = u32.GetWindowLongPtrW
+            set_long = u32.SetWindowLongPtrW
+        else:
+            get_long = u32.GetWindowLongW
+            set_long = u32.SetWindowLongW
+        get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_long.restype = long_ptr
+        set_long.argtypes = [wintypes.HWND, ctypes.c_int, long_ptr]
+        set_long.restype = long_ptr
+        self.get_window_long = get_long
+        self.set_window_long = set_long
+        u32.SetLayeredWindowAttributes.argtypes = [
+            wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD
+        ]
+        u32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+        u32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u32.SetWindowPos.restype = wintypes.BOOL
+        u32.BringWindowToTop.argtypes = [wintypes.HWND]
+        u32.BringWindowToTop.restype = wintypes.BOOL
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+        u32.SystemParametersInfoW.argtypes = [
+            wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT
+        ]
+        u32.SystemParametersInfoW.restype = wintypes.BOOL
+        self.user32 = u32
+
+
 class BrowserWindowController:
-    """Parks headed Firefox off-screen on Windows / hidden on macOS while hidden, with instant Show Browser reveal."""
+    """Keeps hidden browsers invisible & click-through on the real monitor on Windows (hidden on macOS), with instant Show Browser reveal into the visible viewport."""
 
     def __init__(self, hide_initially: bool, show_signal_path: str | None = None, slot_index: int = 0):
         self.is_hidden = bool(hide_initially)
@@ -143,6 +233,8 @@ class BrowserWindowController:
         self._stop_event = threading.Event()
         self._thread = None
         self._managed_hwnds: set[int] = set()
+        self._alpha_zeroed: set[int] = set()
+        self._reveal_pending = False
         self._lock = threading.Lock()
         self._root_pid = os.getpid()
 
@@ -156,6 +248,14 @@ class BrowserWindowController:
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=1.5)
+
+    def _consume_show_signal(self):
+        if not self.show_signal_path:
+            return
+        try:
+            Path(self.show_signal_path).unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def _darwin_descendant_pids(self) -> list[int]:
         try:
@@ -206,12 +306,14 @@ class BrowserWindowController:
         with self._lock:
             was_hidden = self.is_hidden
             self.is_hidden = False
-            hwnds = set(self._managed_hwnds)
+            hwnds = list(self._managed_hwnds)
         if sys.platform == "win32":
-            for h in self._find_child_windows():
-                hwnds.add(h)
+            found = self._find_child_windows()
+            if found:
+                hwnds = list(dict.fromkeys([*hwnds, *found]))
             with self._lock:
                 self._managed_hwnds.update(hwnds)
+                self._reveal_pending = not bool(hwnds)
             for hwnd in hwnds:
                 self._show_hwnd(hwnd)
         elif sys.platform == "darwin":
@@ -219,35 +321,48 @@ class BrowserWindowController:
         if was_hidden or force:
             report_status("browser_shown", "Browser window opened on screen.")
 
-    def _descendant_pids(self) -> set[int]:
-        class PROCESSENTRY32W(ctypes.Structure):
-            _fields_ = [
-                ("dwSize", wintypes.DWORD),
-                ("cntUsage", wintypes.DWORD),
-                ("th32ProcessID", wintypes.DWORD),
-                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
-                ("th32ModuleID", wintypes.DWORD),
-                ("cntThreads", wintypes.DWORD),
-                ("th32ParentProcessID", wintypes.DWORD),
-                ("pcPriClassBase", ctypes.c_long),
-                ("dwFlags", wintypes.DWORD),
-                ("szExeFile", wintypes.WCHAR * 260),
-            ]
+    def hide(self):
+        with self._lock:
+            if self.is_hidden:
+                return
+            self.is_hidden = True
+            self._reveal_pending = False
+            hwnds = list(self._managed_hwnds)
+        if sys.platform == "win32":
+            if not hwnds:
+                hwnds = self._find_child_windows()
+            with self._lock:
+                self._managed_hwnds.update(hwnds)
+            for hwnd in hwnds:
+                self._hide_hwnd(hwnd)
+        elif sys.platform == "darwin":
+            self._darwin_set_visibility(False)
+        report_status("browser_hidden", "Browser window hidden.")
 
-        kernel32 = ctypes.windll.kernel32
-        snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
-        if snap == -1:
+    def _work_area(self) -> tuple[int, int, int, int]:
+        api = _Win32WindowApi.get()
+        rect = wintypes.RECT()
+        if api.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+            if rect.right > rect.left and rect.bottom > rect.top:
+                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        return (0, 0, 1600, 900)
+
+    def _descendant_pids(self) -> set[int]:
+        api = _Win32WindowApi.get()
+        snap = api.kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        invalid = ctypes.c_void_p(-1).value
+        if not snap or snap == invalid:
             return set()
         children_by_parent: dict[int, list[int]] = {}
         try:
-            entry = PROCESSENTRY32W()
-            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            entry = api.PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(api.PROCESSENTRY32W)
+            ok = api.kernel32.Process32FirstW(snap, ctypes.byref(entry))
             while ok:
-                children_by_parent.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
-                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+                children_by_parent.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+                ok = api.kernel32.Process32NextW(snap, ctypes.byref(entry))
         finally:
-            kernel32.CloseHandle(snap)
+            api.kernel32.CloseHandle(snap)
 
         result: set[int] = set()
         stack = [self._root_pid]
@@ -260,108 +375,159 @@ class BrowserWindowController:
         return result
 
     def _find_child_windows(self) -> list[int]:
-        user32 = ctypes.windll.user32
+        api = _Win32WindowApi.get()
+        u32 = api.user32
         pids = self._descendant_pids()
         if not pids:
             return []
         found: list[int] = []
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def enum_cb(hwnd, _lparam):
-            if not user32.IsWindowVisible(hwnd):
+            if not u32.IsWindowVisible(hwnd):
                 return True
             pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value not in pids:
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if int(pid.value) not in pids:
+                return True
+            if u32.IsIconic(hwnd):
+                found.append(int(hwnd))
                 return True
             rect = wintypes.RECT()
-            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            if u32.GetWindowRect(hwnd, ctypes.byref(rect)):
                 if (rect.right - rect.left) >= 200 and (rect.bottom - rect.top) >= 150:
-                    found.append(hwnd)
+                    found.append(int(hwnd))
             return True
 
-        user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
+        u32.EnumWindows(api.WNDENUMPROC(enum_cb), 0)
         return found
 
     def _hide_hwnd(self, hwnd: int):
-        user32 = ctypes.windll.user32
+        api = _Win32WindowApi.get()
+        u32 = api.user32
+        if not u32.IsWindow(hwnd):
+            return
         GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
         WS_EX_TOOLWINDOW = 0x00000080
         WS_EX_APPWINDOW = 0x00040000
+        WS_EX_NOACTIVATE = 0x08000000
+        LWA_ALPHA = 0x00000002
+        SW_SHOWNOACTIVATE = 4
         SWP_NOSIZE = 0x0001
-        SWP_NOZORDER = 0x0004
+        SWP_NOMOVE = 0x0002
         SWP_NOACTIVATE = 0x0010
         SWP_FRAMECHANGED = 0x0020
 
-        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        new_style = (ex_style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
-        if new_style != ex_style:
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        if u32.IsIconic(hwnd):
+            u32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+
+        ex_style = api.get_window_long(hwnd, GWL_EXSTYLE)
+        hidden_mask = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        new_style = (ex_style | hidden_mask) & ~WS_EX_APPWINDOW
+        style_changed = new_style != ex_style
+        if style_changed:
+            api.set_window_long(hwnd, GWL_EXSTYLE, new_style)
+        if style_changed or hwnd not in self._alpha_zeroed:
+            u32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
+            self._alpha_zeroed.add(hwnd)
+
+        work_left, work_top, work_right, work_bottom = self._work_area()
         rect = wintypes.RECT()
-        user32.GetWindowRect(hwnd, ctypes.byref(rect))
-        if rect.left > -10000 or rect.top > -10000:
-            user32.SetWindowPos(
-                hwnd, 0, -16000, -16000, 0, 0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        u32.GetWindowRect(hwnd, ctypes.byref(rect))
+        slot = self.slot_index % 4
+        target_x = work_left + 48 + slot * 36
+        target_y = work_top + 40 + slot * 28
+        out_of_work_area = (
+            rect.left < work_left - 50
+            or rect.top < work_top - 50
+            or rect.left > work_right - 120
+            or rect.top > work_bottom - 120
+        )
+        if out_of_work_area:
+            u32.SetWindowPos(
+                hwnd, wintypes.HWND(1), target_x, target_y, 0, 0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        elif style_changed:
+            u32.SetWindowPos(
+                hwnd, wintypes.HWND(1), 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             )
 
     def _show_hwnd(self, hwnd: int):
-        user32 = ctypes.windll.user32
-        user32.IsWindow.argtypes = [wintypes.HWND]
-        user32.IsWindow.restype = wintypes.BOOL
-        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-        user32.ShowWindow.restype = wintypes.BOOL
-        user32.SetWindowPos.argtypes = [
-            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
-        ]
-        user32.SetWindowPos.restype = wintypes.BOOL
-        user32.BringWindowToTop.argtypes = [wintypes.HWND]
-        user32.BringWindowToTop.restype = wintypes.BOOL
-        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-        user32.SetForegroundWindow.restype = wintypes.BOOL
-
-        if not user32.IsWindow(hwnd):
+        api = _Win32WindowApi.get()
+        u32 = api.user32
+        if not u32.IsWindow(hwnd):
             return
-
         GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
         WS_EX_TOOLWINDOW = 0x00000080
         WS_EX_APPWINDOW = 0x00040000
-        SW_HIDE = 0
-        SW_SHOWNORMAL = 1
+        WS_EX_NOACTIVATE = 0x08000000
+        LWA_ALPHA = 0x00000002
+        SW_SHOW = 5
         SW_RESTORE = 9
-        HWND_TOPMOST = wintypes.HWND(-1)
-        HWND_NOTOPMOST = wintypes.HWND(-2)
         SWP_NOSIZE = 0x0001
-        SWP_SHOWWINDOW = 0x0040
         SWP_FRAMECHANGED = 0x0020
+        SWP_SHOWWINDOW = 0x0040
 
-        x, y = reveal_position(self.slot_index)
-        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        new_style = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+        self._alpha_zeroed.discard(hwnd)
+        ex_style = api.get_window_long(hwnd, GWL_EXSTYLE)
+        if ex_style & WS_EX_LAYERED:
+            u32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
+        clear_mask = WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED
+        new_style = (ex_style & ~clear_mask) | WS_EX_APPWINDOW
         if new_style != ex_style:
-            user32.ShowWindow(hwnd, SW_HIDE)
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
-        user32.ShowWindow(hwnd, SW_SHOWNORMAL)
-        user32.ShowWindow(hwnd, SW_RESTORE)
-        user32.SetWindowPos(
-            hwnd, HWND_TOPMOST, x, y, 0, 0,
-            SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-        )
-        user32.SetWindowPos(
-            hwnd, HWND_NOTOPMOST, x, y, 0, 0,
-            SWP_NOSIZE | SWP_SHOWWINDOW,
-        )
-        user32.BringWindowToTop(hwnd)
-        user32.SetForegroundWindow(hwnd)
+            api.set_window_long(hwnd, GWL_EXSTYLE, new_style)
+
+        if u32.IsIconic(hwnd):
+            u32.ShowWindow(hwnd, SW_RESTORE)
+        else:
+            u32.ShowWindow(hwnd, SW_SHOW)
+
+        work_left, work_top, work_right, work_bottom = self._work_area()
+        rect = wintypes.RECT()
+        u32.GetWindowRect(hwnd, ctypes.byref(rect))
+        cur_w = max(200, rect.right - rect.left)
+        cur_h = max(150, rect.bottom - rect.top)
+
+        raw_x, raw_y = reveal_position(self.slot_index)
+        max_x = max(work_left + 16, work_right - cur_w - 16)
+        max_y = max(work_top + 16, work_bottom - cur_h - 16)
+        x = min(max(work_left + raw_x, work_left + 16), max_x)
+        y = min(max(work_top + raw_y, work_top + 16), max_y)
+
+        flags = SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED
+        u32.SetWindowPos(hwnd, wintypes.HWND(-1), x, y, 0, 0, flags)
+        u32.SetWindowPos(hwnd, wintypes.HWND(-2), x, y, 0, 0, flags)
+        u32.BringWindowToTop(hwnd)
+        u32.SetForegroundWindow(hwnd)
+
+    def _needs_reveal_repair(self, hwnd: int) -> bool:
+        api = _Win32WindowApi.get()
+        u32 = api.user32
+        if not u32.IsWindow(hwnd):
+            return False
+        if hwnd in self._alpha_zeroed:
+            return True
+        ex_style = api.get_window_long(hwnd, -20)
+        if ex_style & 0x00000020:
+            return True
+        if u32.IsIconic(hwnd):
+            return False
+        rect = wintypes.RECT()
+        if u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            if rect.left < -10000 or rect.top < -10000:
+                return True
+        return False
 
     def _watch_loop(self):
         while not self._stop_event.is_set():
             try:
                 if self.show_signal_path and Path(self.show_signal_path).exists():
-                    try:
-                        Path(self.show_signal_path).unlink(missing_ok=True)
-                    except Exception:
-                        pass
+                    self._consume_show_signal()
                     self.reveal(force=True)
                 if self.is_hidden:
                     if sys.platform == "win32":
@@ -375,6 +541,18 @@ class BrowserWindowController:
                                 self._hide_hwnd(hwnd)
                     elif sys.platform == "darwin":
                         self._darwin_set_visibility(False)
+                elif sys.platform == "win32":
+                    hwnds = self._find_child_windows()
+                    with self._lock:
+                        pending = self._reveal_pending and bool(hwnds)
+                        if pending:
+                            self._reveal_pending = False
+                        self._managed_hwnds.update(hwnds)
+                        still_visible = not self.is_hidden
+                    if still_visible:
+                        for hwnd in hwnds:
+                            if pending or self._needs_reveal_repair(hwnd):
+                                self._show_hwnd(hwnd)
             except Exception:
                 pass
             self._stop_event.wait(0.08 if self.is_hidden and sys.platform == "win32" else 0.35)

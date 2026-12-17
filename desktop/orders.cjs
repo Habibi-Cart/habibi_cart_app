@@ -8,11 +8,11 @@ const { createShip24Client, Ship24Error, validKey, clientId, accountId } = requi
 const { createFedExClient, FedExError, validCredentials, credentialsId } = require('./tracking-fedex.cjs');
 const { createUSPSClient, USPSError, validCredentials: validUSPSCredentials, validTracking: validUSPSTracking, credentialsId: uspsCredentialsId } = require('./tracking-usps.cjs');
 const { ScraperError } = require('./tracking-scraper.cjs');
-const { PARSER_VERSION, parseOrderMessage, buildOrder } = require('./order-parser.cjs');
+const { PARSER_VERSION, parseOrderMessage, buildOrder, sameRetailerProduct } = require('./order-parser.cjs');
 const { RAFFLE_PARSER_VERSION, parseRaffleMessage } = require('./raffle-parser.cjs');
 const { DISCORD_EVIDENCE_VERSION, parseDiscordMessages, repairSavedDiscordEvent, createDiscordReader, DiscordOrdersError, snowflake, beforeTime } = require('./order-discord.cjs');
 
-const ORDER_DEDUP_VERSION = 2;
+const ORDER_DEDUP_VERSION = 3;
 const ALLOWED_SCAN_DAYS = [1, 7, 14, 30, 90];
 const recipientsCompatible = (a, b) => !a || !b || a.toLowerCase() === b.toLowerCase();
 const empty = () => ({ version: 1, parserVersion: PARSER_VERSION, raffleParserVersion: RAFFLE_PARSER_VERSION, discordEvidenceVersion: DISCORD_EVIDENCE_VERSION, orderDedupVersion: ORDER_DEDUP_VERSION,
@@ -92,7 +92,7 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
         if (duplicate && previous.id !== order.id) replacedIds.set(previous.id, order.id);
         for (const product of previous.products) {
           const oldPhoto = value.productPhotos?.[productIdentity(previous.retailer, product)];
-          const match = order.products.find(p => productName(p.name) === productName(product.name) && (!p.sku || !product.sku || p.sku === product.sku));
+          const match = order.products.find(p => sameRetailerProduct(p, product));
           if (oldPhoto && match) value.productPhotos[productIdentity(order.retailer, match)] ??= oldPhoto;
         }
         rebuilt.set(order.key, order);
@@ -167,6 +167,33 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     }
     if (reconcileSavedOrders(value)) repaired = true;
     if (value.orderDedupVersion !== ORDER_DEDUP_VERSION) {
+      value.orders = value.orders.map(order => {
+        if (!Array.isArray(order.events) || order.events.length < 2) return order;
+        const rebuilt = { ...buildOrder(order.events, order), id: order.id };
+        if (order.reviewedVersion && order.reviewedVersion === order.fingerprint &&
+            rebuilt.issues.every(issue => (order.issues ?? []).includes(issue))) {
+          rebuilt.reviewedVersion = rebuilt.fingerprint;
+          rebuilt.needsReview = false;
+        }
+        for (const product of order.products ?? []) {
+          const oldPhoto = value.productPhotos?.[productIdentity(order.retailer, product)];
+          const match = rebuilt.products.find(p => sameRetailerProduct(p, product));
+          if (oldPhoto && match) value.productPhotos[productIdentity(rebuilt.retailer, match)] ??= oldPhoto;
+        }
+        if (rebuilt.manualDetails?.itemPrices?.length) {
+          const currentIds = new Set(rebuilt.products.map(p => productIdentity(rebuilt.retailer, p)));
+          const migratedPrices = rebuilt.manualDetails.itemPrices.map(entry => {
+            if (currentIds.has(entry.identity)) return entry;
+            const oldProd = (order.products ?? []).find(p => productIdentity(order.retailer, p) === entry.identity);
+            const newProd = oldProd && rebuilt.products.find(p => sameRetailerProduct(p, oldProd));
+            return newProd ? { ...entry, identity: productIdentity(rebuilt.retailer, newProd) } : entry;
+          });
+          const dedupPrices = new Map();
+          for (const entry of migratedPrices) if (!dedupPrices.has(entry.identity)) dedupPrices.set(entry.identity, entry);
+          rebuilt.manualDetails = { ...rebuilt.manualDetails, itemPrices: [...dedupPrices.values()] };
+        }
+        return rebuilt;
+      });
       value.orderDedupVersion = ORDER_DEDUP_VERSION;
       repaired = true;
     }
@@ -220,7 +247,7 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
         for (const src of bucket) {
           for (const product of src.products) {
             const oldPhoto = value.productPhotos?.[productIdentity(src.retailer, product)];
-            const match = rebuilt.products.find(p => productName(p.name) === productName(product.name) && (!p.sku || !product.sku || p.sku === product.sku));
+            const match = rebuilt.products.find(p => sameRetailerProduct(p, product));
             if (oldPhoto && match) value.productPhotos[productIdentity(rebuilt.retailer, match)] ??= oldPhoto;
           }
         }
@@ -276,13 +303,11 @@ function createOrders({ path, readEncrypted, writeEncrypted, listAccounts, scanP
     await writeEncrypted(path, value, () => signal?.throwIfAborted());
   }
   const fallbackRetailerPhoto = (value, retailer, product) => {
-    const targetName = productName(product.name);
-    if (!targetName || !value.productPhotos) return undefined;
+    if (!product?.name || !value.productPhotos) return undefined;
     for (const previous of value.orders) {
       if (previous.retailer !== retailer) continue;
       for (const item of previous.products) {
-        if (productName(item.name) !== targetName) continue;
-        if (item.sku && product.sku && item.sku !== product.sku) continue;
+        if (!sameRetailerProduct(item, product)) continue;
         const saved = value.productPhotos[productIdentity(previous.retailer, item)];
         if (saved?.data) return saved;
       }

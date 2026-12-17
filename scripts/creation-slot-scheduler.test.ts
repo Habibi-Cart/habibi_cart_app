@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   MAX_CREATION_SLOTS,
+  MAX_INTEGRATION_SLOTS,
   allocateFreeSlotIndex,
   buildSlotViewModels,
   collectActiveProxies,
+  countActionRequiredForScope,
   countActionRequiredSlots,
   countFreeSlots,
   countOccupiedSlots,
@@ -24,55 +26,85 @@ import {
 } from '../src/utils/creatorSecrets';
 import type { CreatorSecretRecord } from '../src/types/desktop';
 
-test('2-slot scheduler allocates distinct slots, tracks retries in-place, and reuses freed slots', () => {
+test('2-slot per-integration scheduler allocates independent slots per integration with no shared global cap', () => {
   const active: Record<string, ActiveSlotEntry> = {};
   const retrying: Record<string, RetryingSlotEntry> = {};
 
+  assert.equal(MAX_INTEGRATION_SLOTS, 2);
   assert.equal(MAX_CREATION_SLOTS, 2);
-  assert.equal(countFreeSlots(active, retrying), 2);
+  assert.equal(countFreeSlots(active, retrying, MAX_INTEGRATION_SLOTS, 'outlook'), 2);
 
-  const slotA = allocateFreeSlotIndex(active, retrying);
-  assert.equal(slotA, 0);
-  active.t1 = { taskId: 't1', slotIndex: slotA!, startedAt: 1000, proxy: '198.51.100.1:8000:u:p' };
+  // Fill Outlook's 2 slots
+  const outlookA = allocateFreeSlotIndex(active, retrying, undefined, MAX_INTEGRATION_SLOTS, 'outlook');
+  assert.equal(outlookA, 0);
+  active.o1 = { taskId: 'o1', slotIndex: outlookA!, startedAt: 1000, proxy: '198.51.100.1:8000:u:p', scope: 'outlook' };
 
-  const slotB = allocateFreeSlotIndex(active, retrying);
-  assert.equal(slotB, 1);
-  active.t2 = { taskId: 't2', slotIndex: slotB!, startedAt: 1001, proxy: '198.51.100.2:8000:u:p' };
+  const outlookB = allocateFreeSlotIndex(active, retrying, undefined, MAX_INTEGRATION_SLOTS, 'outlook');
+  assert.equal(outlookB, 1);
+  active.o2 = { taskId: 'o2', slotIndex: outlookB!, startedAt: 1001, proxy: '198.51.100.2:8000:u:p', scope: 'outlook' };
 
-  // Both slots full
-  assert.equal(countOccupiedSlots(active, retrying), 2);
-  assert.equal(countFreeSlots(active, retrying), 0);
-  assert.equal(allocateFreeSlotIndex(active, retrying), null);
+  // Outlook is now 2/2 full
+  assert.equal(countOccupiedSlots(active, retrying, 'outlook'), 2);
+  assert.equal(countFreeSlots(active, retrying, MAX_INTEGRATION_SLOTS, 'outlook'), 0);
+  assert.equal(allocateFreeSlotIndex(active, retrying, undefined, MAX_INTEGRATION_SLOTS, 'outlook'), null);
 
-  // Moving t1 into retry keeps slot 0 reserved so a 3rd task cannot steal it
-  delete active.t1;
-  retrying.t1 = { taskId: 't1', slotIndex: 0, attempt: 2, retryAt: 5000, proxy: '198.51.100.3:8000:u:p' };
-  assert.equal(countFreeSlots(active, retrying), 0);
-  assert.equal(slotIndexForTask('t1', active, retrying), 0);
-  assert.equal(slotIndexForTask('t2', active, retrying), 1);
+  // Target and Walmart remain completely independent with 2/2 free slots each
+  assert.equal(countFreeSlots(active, retrying, MAX_INTEGRATION_SLOTS, 'target'), 2);
+  const targetA = allocateFreeSlotIndex(active, retrying, undefined, MAX_INTEGRATION_SLOTS, 'target');
+  assert.equal(targetA, 0);
+  active.t1 = { taskId: 't1', slotIndex: targetA!, startedAt: 1002, scope: 'target' };
+  const targetB = allocateFreeSlotIndex(active, retrying, undefined, MAX_INTEGRATION_SLOTS, 'target');
+  assert.equal(targetB, 1);
+  active.t2 = { taskId: 't2', slotIndex: targetB!, startedAt: 1003, scope: 'target' };
+  assert.equal(allocateFreeSlotIndex(active, retrying, undefined, MAX_INTEGRATION_SLOTS, 'target'), null);
 
-  // Completing/stopping t1 frees slot 0 while slot 1 stays untouched
-  delete retrying.t1;
-  assert.equal(countFreeSlots(active, retrying), 1);
-  assert.equal(allocateFreeSlotIndex(active, retrying), 0);
-  assert.equal(allocateFreeSlotIndex(active, retrying, 1), 0, 'occupied preferred slot falls back to free slot');
+  const walmartA = allocateFreeSlotIndex(active, retrying, undefined, MAX_INTEGRATION_SLOTS, 'walmart');
+  assert.equal(walmartA, 0);
+  active.w1 = { taskId: 'w1', slotIndex: walmartA!, startedAt: 1004, scope: 'walmart' };
+  const walmartB = allocateFreeSlotIndex(active, retrying, undefined, MAX_INTEGRATION_SLOTS, 'walmart');
+  assert.equal(walmartB, 1);
+  active.w2 = { taskId: 'w2', slotIndex: walmartB!, startedAt: 1005, scope: 'walmart' };
+
+  // 6 tasks running concurrently across 3 integrations without any global cap
+  assert.equal(countOccupiedSlots(active, retrying), 6);
+
+  // Moving o1 into retry keeps Outlook slot 0 reserved; reserved stagger slots also block allocation
+  delete active.o1;
+  retrying.o1 = { taskId: 'o1', slotIndex: 0, attempt: 2, retryAt: 5000, scope: 'outlook' };
+  assert.equal(countFreeSlots(active, retrying, MAX_INTEGRATION_SLOTS, 'outlook'), 0);
+  assert.equal(slotIndexForTask('o1', active, retrying), 0);
+
+  delete retrying.o1;
+  assert.equal(countFreeSlots(active, retrying, MAX_INTEGRATION_SLOTS, 'outlook'), 1);
+  assert.equal(countFreeSlots(active, retrying, MAX_INTEGRATION_SLOTS, 'outlook', new Set([0])), 0);
+  assert.equal(allocateFreeSlotIndex(active, retrying, undefined, MAX_INTEGRATION_SLOTS, 'outlook', new Set([0])), null);
+  assert.equal(allocateFreeSlotIndex(active, retrying, 1, MAX_INTEGRATION_SLOTS, 'outlook'), 0);
 });
 
-test('collectActiveProxies excludes self and includes both live and retrying peer slots', () => {
+test('collectActiveProxies scopes proxy exclusion per integration and excludes self', () => {
   const active: Record<string, ActiveSlotEntry> = {
-    t1: { taskId: 't1', slotIndex: 0, startedAt: 1, proxy: ' 198.51.100.10:8001:u:p ' }
+    t1: { taskId: 't1', slotIndex: 0, startedAt: 1, proxy: ' 198.51.100.10:8001:u:p ', scope: 'outlook' },
+    w1: { taskId: 'w1', slotIndex: 0, startedAt: 2, proxy: '198.51.100.99:8009:u:p', scope: 'walmart' }
   };
   const retrying: Record<string, RetryingSlotEntry> = {
-    t2: { taskId: 't2', slotIndex: 1, attempt: 2, retryAt: 2, proxy: '198.51.100.11:8002:u:p' }
+    t2: { taskId: 't2', slotIndex: 1, attempt: 2, retryAt: 2, proxy: '198.51.100.11:8002:u:p', scope: 'outlook' }
   };
 
   assert.deepEqual(
-    [...collectActiveProxies(active, retrying)],
+    [...collectActiveProxies(active, retrying, undefined, 'outlook')],
     ['198.51.100.10:8001:u:p', '198.51.100.11:8002:u:p']
   );
   assert.deepEqual(
-    [...collectActiveProxies(active, retrying, 't1')],
+    [...collectActiveProxies(active, retrying, 't1', 'outlook')],
     ['198.51.100.11:8002:u:p']
+  );
+  assert.deepEqual(
+    [...collectActiveProxies(active, retrying, undefined, 'walmart')],
+    ['198.51.100.99:8009:u:p']
+  );
+  assert.equal(
+    countActionRequiredForScope(active, { t1: 'captcha_manual', w1: 'captcha_manual' }, 'outlook'),
+    1
   );
 });
 
@@ -93,7 +125,7 @@ test('buildSlotViewModels projects running, action_required, retrying, and idle 
     taskStatusMessages: { t1: 'Action needed · Solve CAPTCHA', t2: 'Waiting for code' }
   });
 
-  assert.equal(models.length, 2);
+  assert.equal(models.length, MAX_CREATION_SLOTS);
   assert.equal(models[0].label, 'Slot 1');
   assert.equal(models[0].state, 'action_required');
   assert.equal(models[1].label, 'Slot 2');
@@ -107,9 +139,9 @@ test('buildSlotViewModels projects running, action_required, retrying, and idle 
     taskStatusStages: { t2: 'code_wait' },
     taskStatusMessages: { t2: 'Waiting for code' }
   });
+  assert.equal(idleModels[1].state, 'running');
   assert.equal(idleModels[0].state, 'idle');
   assert.equal(idleModels[0].task, null);
-  assert.equal(idleModels[1].state, 'running');
   assert.equal(countActionRequiredSlots(idleModels), 0);
 });
 

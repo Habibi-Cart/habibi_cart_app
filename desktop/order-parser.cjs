@@ -64,6 +64,7 @@ function receiptDate(value) {
   if (/(?:Z|[+-]\d{2}:?\d{2}|\b(?:GMT|UTC))\s*(?:\([^)]*\))?$/i.test(raw) && Number.isFinite(Date.parse(raw))) return new Date(raw).toISOString();
   return date;
 }
+const PRODUCT_STOPWORDS = new Set(['a', 'an', 'and', 'for', 'of', 'the', 'with']);
 function comparableProductName(value) {
   return String(value ?? '')
     .normalize('NFKD')
@@ -72,6 +73,35 @@ function comparableProductName(value) {
     .replace(/trading card game/g, 'tcg')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
+}
+function productTokens(value) {
+  return new Set(
+    comparableProductName(value)
+      .split(' ')
+      .filter(token => token && !PRODUCT_STOPWORDS.has(token))
+  );
+}
+function sameTokenSet(a, b) {
+  if (a.size !== b.size) return false;
+  for (const token of a) if (!b.has(token)) return false;
+  return true;
+}
+function sameRetailerProduct(a, b) {
+  const skuA = String(a?.sku ?? '').trim().toLowerCase();
+  const skuB = String(b?.sku ?? '').trim().toLowerCase();
+  if (skuA && skuB) return skuA === skuB;
+  const compA = comparableProductName(a?.name);
+  const compB = comparableProductName(b?.name);
+  if (!compA || !compB) return false;
+  if (compA === compB) return true;
+  const fullA = productTokens(a?.name);
+  const fullB = productTokens(b?.name);
+  if (fullA.size >= 3 && sameTokenSet(fullA, fullB)) return true;
+  const baseA = productTokens(String(a?.name ?? '').replace(/\([^)]*\)/g, ' '));
+  const baseB = productTokens(String(b?.name ?? '').replace(/\([^)]*\)/g, ' '));
+  if (fullA.size >= 4 && sameTokenSet(fullA, baseB)) return true;
+  if (fullB.size >= 4 && sameTokenSet(fullB, baseA)) return true;
+  return false;
 }
 function productKey(product) { return product.sku ? `sku:${product.sku.toLowerCase()}` : `name:${comparableProductName(product.name)}`; }
 function fulfillmentStatus(subject, text, known) {
@@ -89,32 +119,53 @@ function fulfillmentStatus(subject, text, known) {
       /\btracking\s*(?:number|no\.?|#|:)\s*[:#]?\s*(?:1Z[A-Z0-9]{16}|\d{12,34})\b/i.test(body)) return 'pre_transit';
 }
 function productEvidence(events, issues) {
-  const purchases = events.filter(e => e.kind === 'ordered' && !e.partial && !e.unconfirmed);
-  const summaries = events.filter(e => e.orderSummary && !e.partial && !e.unconfirmed);
-  const baseline = purchases.length ? purchases : summaries.length ? summaries : events.filter(e => ['declined', 'pending_review'].includes(e.kind));
+  const prioritized = [
+    ...events.filter(e => e.source?.type !== 'discord'),
+    ...events.filter(e => e.source?.type === 'discord')
+  ];
+  const purchases = prioritized.filter(e => e.kind === 'ordered' && !e.partial && !e.unconfirmed);
+  const summaries = prioritized.filter(e => e.orderSummary && !e.partial && !e.unconfirmed);
+  const baseline = purchases.length ? purchases : summaries.length ? summaries : prioritized.filter(e => ['declined', 'pending_review'].includes(e.kind));
+  const mailBaselineHasProducts = baseline.some(e => e.source?.type !== 'discord' && e.products?.length > 0);
   const products = new Map();
   for (const event of baseline) {
+    const isDiscordBackup = mailBaselineHasProducts && event.source?.type === 'discord';
     const occurrences = new Map();
     for (const p of event.products) {
       const base = productKey(p), occurrence = occurrences.get(base) ?? 0;
       occurrences.set(base, occurrence + 1);
       let key = `${base}:${occurrence}`;
-      const pComparable = comparableProductName(p.name);
-      const named = [...products].filter(([, existing]) => comparableProductName(existing.name) === pComparable);
-      if (!p.sku && named.length > 1 && (named.some(([, existing]) => existing.sku) || event.products.filter(item => comparableProductName(item.name) === pComparable).length < named.length)) { issues.add('Ambiguous purchased product identity — check source items'); continue; }
-      if (!products.has(key) && occurrence === 0 && named.length === 1 && (!p.sku || !named[0][1].sku)) key = named[0][0];
+      let named = [...products].filter(([, existing]) => sameRetailerProduct(existing, p));
+      if (isDiscordBackup && !named.length && products.size === 1 && event.products.length === 1 && occurrence === 0) {
+        const [[soleKey, soleExisting]] = [...products.entries()];
+        if (!p.sku || !soleExisting.sku || p.sku.toLowerCase() === soleExisting.sku.toLowerCase()) {
+          named = [[soleKey, soleExisting]];
+        }
+      }
+      if (!p.sku && named.length > 1 && (named.some(([, existing]) => existing.sku) || event.products.filter(item => sameRetailerProduct(item, p)).length < named.length)) { issues.add('Ambiguous purchased product identity — check source items'); continue; }
+      if (!products.has(key) && occurrence === 0 && named.length === 1 && (!p.sku || !named[0][1].sku || p.sku.toLowerCase() === named[0][1].sku.toLowerCase())) key = named[0][0];
+      if (isDiscordBackup && !products.has(key)) continue;
       const previous = products.get(key);
       if (previous?.quantity !== undefined && p.quantity !== undefined && previous.quantity !== p.quantity) issues.add('Conflicting purchased product quantities');
-      const preferredName = previous ? (/[^\x00-\x7f]/.test(p.name) && !/[^\x00-\x7f]/.test(previous.name) ? p.name : previous.name) : p.name;
+      const samePlainTitle = previous && comparableProductName(p.name) === comparableProductName(previous.name);
+      const preferredName = previous
+        ? (samePlainTitle && /[^\x00-\x7f]/.test(p.name) && !/[^\x00-\x7f]/.test(previous.name) ? p.name : previous.name)
+        : p.name;
       products.set(key, previous ? { ...p, ...previous, name: preferredName, sku: previous.sku ?? p.sku, quantity: previous.quantity ?? p.quantity,
         unitPrice: previous.unitPrice ?? p.unitPrice, lineTotal: previous.lineTotal ?? p.lineTotal } : { ...p });
     }
   }
-  for (const event of events.filter(e => !baseline.includes(e))) for (const p of event.products) {
-    const pComparable = comparableProductName(p.name);
-    let matches = [...products].filter(([, existing]) => p.sku ? existing.sku?.toLowerCase() === p.sku.toLowerCase() : comparableProductName(existing.name) === pComparable);
-    if (!matches.length && p.sku) matches = [...products].filter(([, existing]) => !existing.sku && comparableProductName(existing.name) === pComparable);
+  for (const event of prioritized.filter(e => !baseline.includes(e))) for (const p of event.products) {
+    let matches = [...products].filter(([, existing]) => p.sku ? existing.sku?.toLowerCase() === p.sku.toLowerCase() : sameRetailerProduct(existing, p));
+    if (!matches.length && p.sku) matches = [...products].filter(([, existing]) => !existing.sku && sameRetailerProduct(existing, p));
+    if (!matches.length && mailBaselineHasProducts && event.source?.type === 'discord' && products.size === 1 && event.products.length === 1) {
+      const [[soleKey, soleExisting]] = [...products.entries()];
+      if (!p.sku || !soleExisting.sku || p.sku.toLowerCase() === soleExisting.sku.toLowerCase()) {
+        matches = [[soleKey, soleExisting]];
+      }
+    }
     if (!matches.length) {
+      if (mailBaselineHasProducts && event.source?.type === 'discord') continue;
       const key = productKey(p);
       products.set(key, { name: p.name, sku: p.sku });
       matches = [[key, products.get(key)]];
@@ -427,7 +478,11 @@ function buildOrder(events, previous = {}) {
     if (e.reportedTotal && base.amount && (e.reportedTotal.cents !== base.amount.cents || e.reportedTotal.currency !== base.amount.currency)) addConflict('Discord and email report different order totals');
     if (e.issues.includes('Discord email and profile email disagree')) conflict = true;
     for (const product of e.products) {
-      const match = base.products.find(p => p.sku && product.sku ? p.sku.toLowerCase() === product.sku.toLowerCase() : comparableProductName(p.name) === comparableProductName(product.name));
+      let match = base.products.find(p => sameRetailerProduct(p, product));
+      if (!match && base.products.length === 1 && e.products.length === 1) {
+        const sole = base.products[0];
+        if (!product.sku || !sole.sku || product.sku.toLowerCase() === sole.sku.toLowerCase()) match = sole;
+      }
       if (mail.length && match?.quantity && product.quantity && match.quantity !== product.quantity) addConflict('Discord and email report different product quantities');
     }
   }
@@ -444,4 +499,4 @@ function buildOrder(events, previous = {}) {
     updatedAt: [...events].map(e => e.occurredAt).filter(Boolean).sort().at(-1), events
   };
 }
-module.exports = { PARSER_VERSION, decodeHtmlEntities, cleanBody, comparableProductName, parseOrderMessage, buildOrder };
+module.exports = { PARSER_VERSION, decodeHtmlEntities, cleanBody, comparableProductName, sameRetailerProduct, parseOrderMessage, buildOrder };

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createRequire } from 'node:module';
 import type { OrderRecord } from '../src/types/orders';
-import { checkout, cohortDate, dashboardProducts, dashboardProgress, deliveryDay, financeRows, inRange, isActiveConfirmedCheckout, isConfirmedCheckout, orderCategory, parseSavedReportRange, presetRange, reportSummary, scanSummary, stickRateTrend, upcomingDeliveries, usableAmount, validRange } from '../src/utils/order-reporting';
+import { checkout, cohortDate, dashboardProducts, dashboardProgress, deliveryDay, financeRows, inRange, isActiveConfirmedCheckout, isConfirmedCheckout, orderCategory, parseSavedReportRange, presetRange, reportSummary, sameRetailerProduct, scanSummary, stickRateTrend, upcomingDeliveries, usableAmount, validRange } from '../src/utils/order-reporting';
 import type { OrderSource, OrderWorkspace } from '../src/types/orders';
 import { checkoutFailure, checkoutPools, compareCheckouts, fisherExactP, randomCheckouts } from '../src/utils/checkout-analysis';
 import { approvedCardActivity, spendingCurrency, spendingReport } from '../src/utils/spending-report';
@@ -808,4 +808,68 @@ test('dashboard products merge accented SKU rows with unaccented no-SKU Discord 
   assert.equal(result.rows[0].quantity, 6);
   assert.equal(result.rows[0].photo, 'data:image/png;base64,AAA');
   assert.deepEqual(result.rows[0].orderIds, ['pkc-1', 'pkc-2']);
+});
+
+test('dashboard products unify reordered parenthetical Costco titles across email and Discord orders while keeping Day/Night and distinct items separate', () => {
+  assert.equal(
+    sameRetailerProduct(
+      { name: 'Pokemon TCG: 2-Pack Figure Collection - 30th Celebration', sku: '2007498' },
+      { name: 'Pokemon TCG: 30th Celebration Figure Collection, 2-pack (Mew & Mewtwo Bundle)' }
+    ),
+    true
+  );
+  assert.equal(
+    sameRetailerProduct(
+      { name: 'Pokemon TCG: 30th Celebration Mini Tin – Pikachu (Night)' },
+      { name: 'Pokemon TCG: 30th Celebration Mini Tin – Pikachu (Day)' }
+    ),
+    false
+  );
+  assert.equal(
+    sameRetailerProduct(
+      { name: 'Pokemon TCG: 2-Pack Figure Collection - 30th Celebration', sku: '2007498' },
+      { name: 'Pokémon TCG: 30th Celebration Elite Trainer Box and Booster Bundle, 2-pack', sku: '2007497' }
+    ),
+    false
+  );
+
+  const figureEmailOrders = Array.from({ length: 7 }, (_, i) =>
+    order(`costco-fig-${i + 1}`, {
+      retailer: 'Costco',
+      products: [{
+        name: 'Pokemon TCG: 2-Pack Figure Collection - 30th Celebration',
+        sku: '2007498',
+        quantity: 1,
+        photo: 'data:image/jpeg;base64,FIG'
+      }]
+    })
+  );
+  const figureDiscordPendingEmail = order('costco-fig-8', {
+    retailer: 'Costco',
+    checkoutEvidence: 'discord',
+    products: [{
+      name: 'Pokemon TCG: 30th Celebration Figure Collection, 2-pack (Mew & Mewtwo Bundle)',
+      quantity: 1
+    }]
+  });
+  const etbOrders = Array.from({ length: 6 }, (_, i) =>
+    order(`costco-etb-${i + 1}`, {
+      retailer: 'Costco',
+      products: [{
+        name: 'Pokémon TCG: 30th Celebration Elite Trainer Box and Booster Bundle, 2-pack',
+        sku: '2007497',
+        quantity: 1
+      }]
+    })
+  );
+
+  const result = dashboardProducts([...figureEmailOrders, figureDiscordPendingEmail, ...etbOrders], range);
+  assert.equal(result.rows.length, 2);
+  assert.equal(result.rows[0].name, 'Pokemon TCG: 2-Pack Figure Collection - 30th Celebration');
+  assert.equal(result.rows[0].sku, '2007498');
+  assert.equal(result.rows[0].quantity, 8);
+  assert.equal(result.rows[0].photo, 'data:image/jpeg;base64,FIG');
+  assert.equal(result.rows[0].orderIds.length, 8);
+  assert.equal(result.rows[1].sku, '2007497');
+  assert.equal(result.rows[1].quantity, 6);
 });

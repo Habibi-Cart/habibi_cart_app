@@ -180,6 +180,12 @@ function ipv4Subnets(host: string): { slash16: string; slash24: string } | null 
   return { slash16: `${parts[0]}.${parts[1]}`, slash24: `${parts[0]}.${parts[1]}.${parts[2]}` };
 }
 
+/** The /24 subnet (a.b.c) of a proxy line, or null when it is not a dotted IPv4 host. */
+export function proxySlash24(proxyLine: string): string | null {
+  const subnets = ipv4Subnets(extractProxyHost(proxyLine));
+  return subnets ? subnets.slash24 : null;
+}
+
 /**
  * Picks the next proxy from `pool` on retry, preferring an untried proxy from a
  * different /16 subnet, then a different /24 subnet, then any untried proxy.
@@ -192,7 +198,8 @@ export function pickNextRotatedProxy(
   pool: readonly string[],
   tried: readonly string[],
   currentProxy?: string,
-  recentlyUsed: readonly string[] = []
+  recentlyUsed: readonly string[] = [],
+  excludeSlash24: ReadonlySet<string> = new Set()
 ): string {
   const normalizedPool = pool.map(p => p.trim()).filter(Boolean);
   if (normalizedPool.length === 0) return currentProxy ?? '';
@@ -233,21 +240,31 @@ export function pickNextRotatedProxy(
 
   const untried = normalizedPool.filter(line => !triedSet.has(line));
   if (untried.length > 0) {
-    const diff16 = untried.filter(line => {
+    // Highest priority: never pick an exit whose /24 is already in use by another running slot.
+    // Same-/24 concurrent signups read as one bot-farm burst to the risk gate.
+    const outsideActive = excludeSlash24.size > 0
+      ? untried.filter(line => {
+          const subnets = ipv4Subnets(extractProxyHost(line));
+          return !subnets || !excludeSlash24.has(subnets.slash24);
+        })
+      : untried;
+    const tierPool = outsideActive.length > 0 ? outsideActive : untried;
+
+    const diff16 = tierPool.filter(line => {
       const subnets = ipv4Subnets(extractProxyHost(line));
       return !subnets || !triedSlash16.has(subnets.slash16);
     });
     const picked16 = pickBest(diff16);
     if (picked16) return picked16;
 
-    const diff24 = untried.filter(line => {
+    const diff24 = tierPool.filter(line => {
       const subnets = ipv4Subnets(extractProxyHost(line));
       return !subnets || !triedSlash24.has(subnets.slash24);
     });
     const picked24 = pickBest(diff24);
     if (picked24) return picked24;
 
-    return pickBest(untried) ?? untried[0];
+    return pickBest(tierPool) ?? tierPool[0];
   }
 
   if (normalizedPool.length > 1) {
@@ -255,6 +272,38 @@ export function pickNextRotatedProxy(
     return normalizedPool[(currentIdx + 1) % normalizedPool.length];
   }
   return normalizedPool[0];
+}
+
+export function isMicrosoftBlockFailure(reason?: string | null, code?: string | null): boolean {
+  if (normalizeSignupFailureCode(code) === 'blocked_risk') return true;
+  return /blocked by microsoft|account creation (?:has been|is) blocked|unusual activity and (?:have )?blocked|signupblockederror|blocked at stage:/i.test(
+    String(reason || '')
+  );
+}
+
+export type CreatorBrowserType = 'camoucat' | 'fpchromium';
+
+export const CREATOR_BROWSER_OPTIONS: readonly {
+  value: CreatorBrowserType;
+  label: string;
+  shortLabel: string;
+}[] = [
+  { value: 'camoucat', label: 'Camoucat (Firefox)', shortLabel: 'Camoucat' },
+  { value: 'fpchromium', label: 'Fingerprint-Chromium (Chrome)', shortLabel: 'FP-Chrome' }
+] as const;
+
+export function normalizeCreatorBrowserType(raw?: string | null): CreatorBrowserType {
+  return String(raw || '').trim().toLowerCase() === 'fpchromium' ? 'fpchromium' : 'camoucat';
+}
+
+export function creatorBrowserLabel(raw?: string | null): string {
+  return normalizeCreatorBrowserType(raw) === 'fpchromium'
+    ? 'Fingerprint-Chromium (Chrome)'
+    : 'Camoucat (Firefox)';
+}
+
+export function creatorBrowserShortLabel(raw?: string | null): string {
+  return normalizeCreatorBrowserType(raw) === 'fpchromium' ? 'FP-Chrome' : 'Camoucat';
 }
 
 export function isTerminalTaskFailure(reason: string): boolean {
@@ -285,9 +334,9 @@ export type SignupFailureCode =
   | 'unknown';
 
 /**
- * Terminal codes end the retry loop immediately: the account already exists, or the user closed
- * the browser. Everything else gets the full three attempts, each on a freshly rotated exit IP —
- * in the earlier stress logs three accounts (`#2`, `#6`, `#10`) only ever succeeded on attempt 2/3.
+ * Terminal codes end the retry loop immediately: the account already exists or the user closed
+ * the browser. Soft blocks and risk blocks (`blocked_risk`, `auth_denied`, `proxy`, `captcha`, etc.)
+ * always run all 3 attempts before being marked failed.
  */
 const TERMINAL_FAILURE_CODES = new Set<SignupFailureCode>(['exists', 'closed']);
 
@@ -346,14 +395,11 @@ export function shouldRotateProxyForFailure(
   context?: RetryPolicyContext
 ): boolean {
   const normalized = normalizeSignupFailureCode(code);
-  // A wrong-country exit is the one code where the exit *is* the defect: the worker refused the
-  // session before contacting Microsoft, so there is no verdict to cool down and no reason to
-  // keep the IP. Rotate under either isolation mode.
   if (normalized === 'exit_region') {
     return true;
   }
   if (normalized === 'blocked_risk') {
-    return normalizeSessionIsolation(context?.isolation) === 'strict';
+    return normalizeSessionIsolation(context?.isolation) !== 'persistent';
   }
   return !TERMINAL_FAILURE_CODES.has(normalized);
 }

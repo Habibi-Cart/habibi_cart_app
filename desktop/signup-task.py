@@ -43,6 +43,100 @@ except Exception:
     HAS_INVISIBLE = False
     InvisiblePlaywright = None
 
+try:
+    from camoucat import Camoucat
+    HAS_CAMOUCAT = True
+except Exception:
+    Camoucat = None
+    HAS_CAMOUCAT = False
+
+try:
+    from patchright.sync_api import (
+        Locator as PatchrightLocator,
+        expect as patchright_expect,
+        sync_playwright as patchright_sync_playwright,
+    )
+    HAS_PATCHRIGHT = True
+except Exception:
+    PatchrightLocator = None
+    patchright_expect = None
+    patchright_sync_playwright = None
+    HAS_PATCHRIGHT = False
+
+try:
+    from camoucore.geolocation import get_geolocation as _camoucore_get_geolocation
+except Exception:
+    _camoucore_get_geolocation = None
+
+
+FP_CHROMIUM_PIN_VERSION = "148.0.7778.215"
+FP_CHROMIUM_BASE_ARGS = (
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-non-proxied-udp",
+    "--window-size=1920,1080",
+    "--fingerprint-brand=Chrome",
+    "--lang=en-US",
+    "--accept-lang=en-US,en",
+)
+
+
+def normalize_browser_type(raw) -> str:
+    return "fpchromium" if str(raw or "").strip().lower() == "fpchromium" else "camoucat"
+
+
+def browser_type_display(browser_type: str) -> str:
+    return (
+        "Fingerprint-Chromium (Chrome)"
+        if normalize_browser_type(browser_type) == "fpchromium"
+        else "Camoucat (Firefox)"
+    )
+
+
+def host_os_for_camoucat() -> str:
+    if sys.platform == "darwin":
+        return "macos"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return "windows"
+
+
+def resolve_fpchromium_executable(explicit_path=None) -> str:
+    if explicit_path and Path(str(explicit_path)).is_file():
+        return str(Path(str(explicit_path)).resolve())
+    home = Path.home()
+    if sys.platform == "win32":
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+        root = local_app / "Build-A-Habibi" / "fingerprint-chromium" / FP_CHROMIUM_PIN_VERSION
+        candidates = [
+            root / f"ungoogled-chromium_{FP_CHROMIUM_PIN_VERSION}-1.1_windows_x64" / "chrome.exe",
+            root / "chrome.exe",
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand)
+        if root.is_dir():
+            for found in root.rglob("chrome.exe"):
+                return str(found)
+    elif sys.platform == "darwin":
+        root = home / "Library" / "Application Support" / "Build-A-Habibi" / "fingerprint-chromium" / FP_CHROMIUM_PIN_VERSION
+        cand = root / "Chromium.app" / "Contents" / "MacOS" / "Chromium"
+        if cand.is_file():
+            return str(cand)
+        if root.is_dir():
+            for found in root.glob("*.app/Contents/MacOS/Chromium"):
+                if found.is_file():
+                    return str(found)
+    else:
+        root = home / ".local" / "share" / "Build-A-Habibi" / "fingerprint-chromium" / FP_CHROMIUM_PIN_VERSION
+        cand = root / f"ungoogled-chromium-{FP_CHROMIUM_PIN_VERSION}-1-x86_64_linux" / "chrome"
+        if cand.is_file():
+            return str(cand)
+    raise RuntimeError("Fingerprint-Chromium binary is not installed on this computer.")
+
 
 def _load_engine_sync_types():
     """The engine's own ``Locator``/``expect``, or ``(None, None)`` when unavailable.
@@ -140,6 +234,11 @@ BROWSER_EXTRA_PREFS = {
     "dom.min_background_timeout_value": 4,
     "dom.timeout.enable_budget_timer_throttling": False,
     "dom.timeout.background_throttling_max_budget": -1,
+    # navigator.buildID: the patched Firefox reports a stale 2018 juggler default
+    # ("20181001000000") while the UA claims Firefox 159.0 (~2026). That 7.5-yr gap is a
+    # value-level tell the MSA/HUMAN risk gate can flag. Pin it to the binary's real BuildID
+    # (invisible_core seal.json: 20261119174916) so buildID and UA agree.
+    "general.buildID.override": "20261119174916",
 }
 
 
@@ -152,6 +251,25 @@ BROWSER_EXTRA_PREFS = {
 # tell (invisible_playwright/launcher.py warns about exactly that), so the pin is the only
 # geometry override used on the stealth path.
 SIGNUP_SCREEN_PIN = {"screen.width": 1920, "screen.height": 1080, "screen.dpr": 1}
+
+# A fixed 1080p desktop for every account is itself a cross-account cluster signal. invisible_core
+# derives the matching maximized window / avail / viewport from the pin, so varying the pin keeps
+# the geometry coherent while making each attempt a different machine. The single-pin value above is
+# kept as the constant and fallback (see `_enter_invisible`).
+SCREEN_PIN_OPTIONS = (
+    {"screen.width": 1920, "screen.height": 1080, "screen.dpr": 1},
+    {"screen.width": 1600, "screen.height": 900, "screen.dpr": 1},
+    {"screen.width": 1536, "screen.height": 864, "screen.dpr": 1},
+    {"screen.width": 1440, "screen.height": 900, "screen.dpr": 1},
+    {"screen.width": 1680, "screen.height": 1050, "screen.dpr": 1},
+    {"screen.width": 1366, "screen.height": 768, "screen.dpr": 1},
+)
+
+
+def _fresh_screen_pin():
+    """A random screen pin for one attempt: each browser presents different geometry."""
+    return dict(random.choice(SCREEN_PIN_OPTIONS))
+
 
 # The standard-Playwright fallback cannot spoof `screen`, so it is given the same literal
 # geometry instead of inheriting whatever panel the host happens to have.
@@ -182,7 +300,9 @@ def _module_version(name):
 
 
 def stealth_runtime_label():
-    """``wrapper 0.57.1 | core 67.79.0 | engine firefox-67 (Firefox 159.0)``, or fallback text."""
+    """``wrapper 0.57.1 | core 67.79.0 | engine firefox-67 (Firefox 159.0)``, or engine text."""
+    if HAS_CAMOUCAT:
+        return f"camoucat {_module_version('camoucat') or 'unknown'} (current Firefox, fpgen fingerprint)"
     if not HAS_INVISIBLE:
         return "stock-playwright (invisible-playwright not installed)"
     engine = ""
@@ -295,6 +415,11 @@ def _seed_for(key):
     digest = hashlib.sha256((key or "outlook").strip().lower().encode("utf-8")).digest()
     seed = int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
     return seed or 1
+
+
+def _fresh_seed():
+    """A fresh random int31 machine seed: every attempt is a brand-new fingerprint."""
+    return random.randrange(1, 2**31)
 
 
 def _profile_slug_for_email(email):
@@ -427,14 +552,14 @@ def resolve_session_identity(config, email, attempt=1):
 
     ``sessionIsolation`` (config):
       * ``strict`` (default) - NO on-disk profile: every attempt launches a brand-new browser
-        context (empty cookie jar, cache and history), while the deterministic per-account
-        seed keeps the fingerprint the same machine across retries.
+        context (empty cookie jar, cache and history) AND draws a fresh random fingerprint seed,
+        so every attempt is a brand-new machine and a blocked fingerprint is never re-presented.
       * ``persistent`` - legacy behaviour: the warm per-account profile directory
         (see resolve_profile_identity).
     """
     if session_isolation_mode(config) == "persistent":
         return resolve_profile_identity(config, email, attempt)
-    return None, _seed_for(email)
+    return None, _fresh_seed()
 
 
 
@@ -683,6 +808,8 @@ def check_risk_verdict(stage):
 
 
 def expect(locator):
+    if HAS_PATCHRIGHT and PatchrightLocator is not None and isinstance(locator, PatchrightLocator):
+        return patchright_expect(locator)
     if HAS_INVISIBLE and InvisibleLocator is not None and isinstance(locator, InvisibleLocator):
         return invisible_expect(locator)
     if playwright_expect is not None:
@@ -847,9 +974,38 @@ def wait_with_block_detection(page, stage, min_sec=4, max_sec=9):
     report_status("timing", f"stage=settle_{stage} elapsed={time.monotonic() - started:.1f}s")
 
 
-def human_move_and_click(page, locator):
-    locator.scroll_into_view_if_needed()
-    locator.click()
+def human_move_and_click(page, locator, timeout=None):
+    kwargs = {"timeout": timeout} if timeout is not None else {}
+    locator.scroll_into_view_if_needed(**kwargs)
+    if hasattr(page, "mouse") and hasattr(locator, "bounding_box"):
+        try:
+            box = locator.bounding_box(**kwargs)
+        except Exception:
+            box = None
+        if box and box.get("width", 0) > 4 and box.get("height", 0) > 4:
+            target_x = box["x"] + box["width"] * (0.5 + random.uniform(-0.2, 0.2))
+            target_y = box["y"] + box["height"] * (0.5 + random.uniform(-0.2, 0.2))
+            steps = random.randint(10, 22)
+            try:
+                if random.random() < 0.5:
+                    mid_x = target_x + random.uniform(-32, 32)
+                    mid_y = target_y + random.uniform(-18, 18)
+                    page.mouse.move(mid_x, mid_y, steps=max(4, steps // 2))
+                    time.sleep(random.uniform(0.04, 0.14))
+                page.mouse.move(target_x, target_y, steps=steps)
+                time.sleep(random.uniform(0.12, 0.34))
+                if random.random() < 0.45:
+                    jx = target_x + random.uniform(-3.5, 3.5)
+                    jy = target_y + random.uniform(-2.5, 2.5)
+                    page.mouse.move(jx, jy, steps=random.randint(2, 4))
+                    time.sleep(random.uniform(0.04, 0.14))
+                    page.mouse.move(target_x, target_y, steps=2)
+                    time.sleep(random.uniform(0.03, 0.10))
+                page.mouse.click(target_x, target_y, delay=random.randint(35, 105))
+                return
+            except Exception:
+                pass
+    locator.click(**kwargs)
 
 
 def pause_between_fields(min_seconds=0.5, max_seconds=1.5, sleep_fn=time.sleep):
@@ -924,12 +1080,14 @@ MONTH_ALIASES = {
 
 def birthday_dropdown(page, field):
     name = re.compile(rf"^(?:Birth\s+)?{field}$", re.IGNORECASE)
+    title = field.title()
     return page.get_by_role("combobox", name=name).or_(
         page.locator(
-            f"#Birth{field.title()}Dropdown, select#Birth{field.title()}, "
-            f"[id*='Birth{field.title()}' i], [data-testid*='Birth{field.title()}' i], [name*='Birth{field.title()}' i]"
+            f"button#Birth{title}Dropdown, select#Birth{title}, "
+            f"[role='combobox'][id*='Birth{title}' i], [role='combobox'][data-testid*='Birth{title}' i], "
+            f"select[name*='Birth{title}' i], button[id*='Birth{title}' i]"
         )
-    ).filter(visible=True)
+    ).filter(visible=True).first
 
 
 BIRTHDAY_OPTION_SELECTOR = '[role="option"], fluent-option, .fui-Option'
@@ -1067,8 +1225,9 @@ def match_birthday_option(options, label, numeric_value=None, aliases=()):
     return None
 
 
-def birthday_control_text(control):
-    """Whatever the combobox currently displays, for a cheap "did the click land?" check."""
+def _birthday_control_texts(control):
+    """All distinct non-empty strings exposed by the combobox (value, aria-valuetext, visible text)."""
+    texts = []
     for read in (
         lambda: control.input_value(),
         lambda: control.get_attribute("value"),
@@ -1080,20 +1239,44 @@ def birthday_control_text(control):
         except Exception:
             continue
         text = str(value or "").strip()
-        if text:
-            return text
-    return ""
+        if text and text not in texts:
+            texts.append(text)
+    return texts
 
 
-def birthday_selection_landed(control, option):
+def birthday_control_text(control):
+    """Whatever the combobox currently displays, for a cheap "did the click land?" check."""
+    texts = _birthday_control_texts(control)
+    return texts[0] if texts else ""
+
+
+def birthday_selection_landed(control, option, numeric_value=None, aliases=()):
     """True when the combobox now shows the option we picked (best effort, never raises)."""
-    shown = birthday_control_text(control).lower()
-    if not shown:
+    shown_values = [text.lower() for text in _birthday_control_texts(control)]
+    if not shown_values:
         return False
-    for candidate in (option.get("text"), option.get("value")):
-        candidate = str(candidate or "").strip().lower()
-        if candidate and candidate in shown:
+    numeric_targets = set()
+    if numeric_value is not None:
+        try:
+            num = int(numeric_value)
+            numeric_targets.update({num, str(num), f"{num:02d}"})
+        except Exception:
+            pass
+    for raw in (option.get("text"), option.get("value"), *aliases):
+        candidate = str(raw or "").strip().lower()
+        if not candidate:
+            continue
+        if candidate.isdigit():
+            numeric_targets.update({int(candidate), candidate})
+            continue
+        if any(candidate in shown for shown in shown_values):
             return True
+    if numeric_targets:
+        for shown in shown_values:
+            if shown in numeric_targets:
+                return True
+            if shown.isdigit() and int(shown) in numeric_targets:
+                return True
     return False
 
 
@@ -1129,7 +1312,7 @@ def select_birthday_option(page, control, label, numeric_value=None, aliases=())
     if control.get_attribute("aria-expanded") != "true":
         expect(control).to_be_enabled(timeout=5000)
         try:
-            human_move_and_click(page, control)
+            human_move_and_click(page, control, timeout=3500)
             page.wait_for_timeout(250)
         except Exception:
             pass
@@ -1154,7 +1337,11 @@ def select_birthday_option(page, control, label, numeric_value=None, aliases=())
 
     if chosen is not None:
         try:
-            human_move_and_click(page, birthday_option_locator(page, control, scope).nth(chosen["index"]))
+            human_move_and_click(
+                page,
+                birthday_option_locator(page, control, scope).nth(chosen["index"]),
+                timeout=3500,
+            )
             page.wait_for_timeout(200)
         except Exception as click_err:
             report_status(
@@ -1162,7 +1349,9 @@ def select_birthday_option(page, control, label, numeric_value=None, aliases=())
                 f"Clicking '{matched_label}' failed ({type(click_err).__name__}); using the keyboard.",
             )
         else:
-            if birthday_selection_landed(control, chosen):
+            if birthday_selection_landed(
+                control, chosen, numeric_value=numeric_value, aliases=(label, *aliases)
+            ):
                 return
             report_status(
                 "birthday_warn",
@@ -1198,7 +1387,9 @@ def select_birthday_option(page, control, label, numeric_value=None, aliases=())
         page.wait_for_timeout(200)
         # The keyboard path is the last resort, so say whether it landed instead of assuming: a
         # silent wrong month would only surface as a blocked signup two steps later.
-        if chosen is not None and not birthday_selection_landed(control, chosen):
+        if chosen is not None and not birthday_selection_landed(
+            control, chosen, numeric_value=numeric_value, aliases=(label, *aliases)
+        ):
             report_status(
                 "birthday_warn",
                 f"Keyboard selection left '{label}' showing '{birthday_control_text(control)}'.",
@@ -1342,10 +1533,9 @@ def _enter_invisible(proxy_config, pw_headless, profile_dir=None, seed=None, pin
         "seed": seed,
         # Lock the machine's screen geometry instead of sampling whatever panel the host has.
         "pin": dict(pin) if pin else dict(SIGNUP_SCREEN_PIN),
-        # No `about:newtab` preload process (~200 MB per session) and no demo cursor: the
-        # session's first page is Microsoft's, and nothing on screen is being demonstrated.
+        # No `about:newtab` preload process (~200 MB per session); keep native cursor overlay on
+        # so visible / Show Browser sessions display natural mouse movement like Target.
         "preload_newtab": False,
-        "show_cursor": False,
     }
     if profile_dir:
         _clear_stale_profile_locks(profile_dir)
@@ -1362,6 +1552,96 @@ def _enter_invisible(proxy_config, pw_headless, profile_dir=None, seed=None, pin
             if profile_dir:
                 _clear_stale_profile_locks(profile_dir)
             ctx_mgr2 = InvisiblePlaywright(**kwargs)
+            try:
+                return ctx_mgr2, ctx_mgr2.__enter__()
+            except Exception:
+                raise first_err
+        raise
+
+
+def _resolve_fpchromium_geo(proxy_config):
+    """Resolve (exit_ip, timezone) for Fingerprint-Chromium before launching the browser."""
+    if not proxy_config:
+        return None, _detect_local_iana_timezone()
+    exit_ip = check_proxy_endpoint(proxy_config)
+    if not exit_ip:
+        raise RuntimeError(
+            f"Proxy launch failed for {proxy_config['server']}: could not reach exit IP through proxy"
+        )
+    tz = None
+    if _camoucore_get_geolocation is not None:
+        try:
+            geo = _camoucore_get_geolocation(exit_ip)
+            tz = getattr(geo, "timezone", None)
+        except Exception:
+            tz = None
+    return exit_ip, (str(tz).strip() if tz else "America/New_York")
+
+
+def _enter_fpchromium(proxy_config, pw_headless, fp_exe_path=None):
+    """Launch Fingerprint-Chromium (C++-patched Chrome 148) with a unique per-run hardware seed."""
+    exe_path = resolve_fpchromium_executable(fp_exe_path)
+    launcher_fn = patchright_sync_playwright if HAS_PATCHRIGHT else sync_playwright
+    if launcher_fn is None:
+        raise RuntimeError("Neither patchright nor playwright is installed in the Python runtime.")
+    exit_ip, resolved_tz = _resolve_fpchromium_geo(proxy_config)
+    fp_seed = random.randint(100_000, 2_147_483_647)
+    args = list(FP_CHROMIUM_BASE_ARGS) + [
+        f"--fingerprint={fp_seed}",
+        f"--fingerprint-platform={host_os_for_camoucat()}",
+        f"--timezone={resolved_tz}",
+    ]
+    pw = launcher_fn().start()
+    try:
+        browser = pw.chromium.launch(
+            executable_path=exe_path,
+            headless=bool(pw_headless),
+            proxy=proxy_config or None,
+            args=args,
+        )
+    except Exception:
+        try:
+            pw.stop()
+        except Exception:
+            pass
+        raise
+    report_status(
+        "fpchromium_seed",
+        f"Fingerprint-Chromium PC seed {fp_seed} | exit {exit_ip or 'direct'} | timezone {resolved_tz}",
+    )
+    return pw, browser, resolved_tz, exit_ip
+
+
+def _enter_camoucat(proxy_config, pw_headless, extra_prefs=None):
+    """Launch Camoucat (a current Firefox with an fpgen device fingerprint) as the browser.
+
+    Camoucat returns a standard Playwright ``Browser``, so the rest of the worker
+    (fingerprint checks, risk watcher, flow) drives it exactly like invisible_playwright.
+    Host OS + ``locale="en-US"`` + ``geoip`` keep the fingerprint coherent with a US
+    exit; ``humanize=False`` leaves the existing per-keystroke / mouse pacing helpers in
+    charge so Camoucat's own humanizer does not double-apply on top of them.
+    """
+    prefs = dict(BROWSER_EXTRA_PREFS)
+    if extra_prefs:
+        prefs.update(extra_prefs)
+    kwargs = {
+        "os": host_os_for_camoucat(),
+        "locale": "en-US",
+        "geoip": True,
+        "humanize": False,
+        "window": (1920, 1080),
+        "firefox_user_prefs": prefs,
+        "proxy": proxy_config or None,
+        "headless": bool(pw_headless),
+    }
+    ctx_mgr = Camoucat(**kwargs)
+    try:
+        browser = ctx_mgr.__enter__()
+        return ctx_mgr, browser
+    except Exception as first_err:
+        if proxy_config is None:
+            kwargs["geoip"] = False
+            ctx_mgr2 = Camoucat(**kwargs)
             try:
                 return ctx_mgr2, ctx_mgr2.__enter__()
             except Exception:
@@ -1393,7 +1673,15 @@ def firefox_user_agent(browser=None, *, prefer_engine=True):
     return f"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{short}) Gecko/20100101 Firefox/{short}"
 
 
-def open_isolated_context(browser_or_context, *, user_agent=None, viewport=None, init_script=None):
+def open_isolated_context(
+    browser_or_context,
+    *,
+    user_agent=None,
+    viewport=None,
+    locale=None,
+    timezone_id=None,
+    init_script=None,
+):
     """Return a browser context for one attempt, with nothing inherited from the previous one.
 
     A ``Browser`` (the stealth launcher's non-persistent mode) gets a BRAND-NEW context, so no
@@ -1411,6 +1699,10 @@ def open_isolated_context(browser_or_context, *, user_agent=None, viewport=None,
             kwargs["user_agent"] = user_agent
         if viewport:
             kwargs["viewport"] = dict(viewport)
+        if locale:
+            kwargs["locale"] = locale
+        if timezone_id:
+            kwargs["timezone_id"] = timezone_id
         context = browser_or_context.new_context(**kwargs)
     else:
         context = browser_or_context
@@ -1826,6 +2118,17 @@ def open_signup_page(page, link, timeout=60000):
     context = page.context
     direct_url = signup_entry_url(link)
     if direct_url:
+        if hasattr(page, "mouse") and hasattr(link, "bounding_box"):
+            try:
+                link.scroll_into_view_if_needed(timeout=3000)
+                box = link.bounding_box(timeout=2000)
+                if box and box.get("width", 0) > 4 and box.get("height", 0) > 4:
+                    tx = box["x"] + box["width"] * (0.5 + random.uniform(-0.18, 0.18))
+                    ty = box["y"] + box["height"] * (0.5 + random.uniform(-0.18, 0.18))
+                    page.mouse.move(tx, ty, steps=random.randint(12, 22))
+                    time.sleep(random.uniform(0.15, 0.35))
+            except Exception:
+                pass
         report_status("signup_locale", "Opening the en-US signup URL directly (single page load, no reload).")
         try:
             page.goto(direct_url, wait_until="domcontentloaded", timeout=timeout)
@@ -2808,8 +3111,98 @@ def send_test_email_to_backup(
     return True
 
 
+class _Win32WindowApi:
+    """64-bit-safe private Win32 bindings so SetWindowPos / SetWindowLongPtrW never truncate HWNDs."""
+
+    _instance = None
+
+    @classmethod
+    def get(cls):
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    def __init__(self):
+        long_ptr = ctypes.c_ssize_t
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        self.PROCESSENTRY32W = PROCESSENTRY32W
+        self.WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        k32 = ctypes.WinDLL("kernel32")
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        self.kernel32 = k32
+
+        u32 = ctypes.WinDLL("user32")
+        u32.EnumWindows.argtypes = [self.WNDENUMPROC, wintypes.LPARAM]
+        u32.EnumWindows.restype = wintypes.BOOL
+        u32.IsWindow.argtypes = [wintypes.HWND]
+        u32.IsWindow.restype = wintypes.BOOL
+        u32.IsWindowVisible.argtypes = [wintypes.HWND]
+        u32.IsWindowVisible.restype = wintypes.BOOL
+        u32.IsIconic.argtypes = [wintypes.HWND]
+        u32.IsIconic.restype = wintypes.BOOL
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u32.GetWindowRect.restype = wintypes.BOOL
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            get_long = u32.GetWindowLongPtrW
+            set_long = u32.SetWindowLongPtrW
+        else:
+            get_long = u32.GetWindowLongW
+            set_long = u32.SetWindowLongW
+        get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_long.restype = long_ptr
+        set_long.argtypes = [wintypes.HWND, ctypes.c_int, long_ptr]
+        set_long.restype = long_ptr
+        self.get_window_long = get_long
+        self.set_window_long = set_long
+        u32.SetLayeredWindowAttributes.argtypes = [
+            wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD
+        ]
+        u32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+        u32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u32.SetWindowPos.restype = wintypes.BOOL
+        u32.BringWindowToTop.argtypes = [wintypes.HWND]
+        u32.BringWindowToTop.restype = wintypes.BOOL
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+        u32.SystemParametersInfoW.argtypes = [
+            wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT
+        ]
+        u32.SystemParametersInfoW.restype = wintypes.BOOL
+        self.user32 = u32
+
+
 class BrowserWindowController:
-    """Parks headed Firefox off-screen on Windows / hidden on macOS while hidden, with instant Show Browser reveal."""
+    """Keeps hidden browsers invisible & click-through on the real monitor on Windows (hidden on macOS), with instant Show Browser reveal into the visible viewport."""
 
     def __init__(self, hide_initially: bool, show_signal_path: str | None = None, slot_index: int = 0):
         self.is_hidden = bool(hide_initially)
@@ -2818,6 +3211,8 @@ class BrowserWindowController:
         self._stop_event = threading.Event()
         self._thread = None
         self._managed_hwnds: set[int] = set()
+        self._alpha_zeroed: set[int] = set()
+        self._reveal_pending = False
         self._lock = threading.Lock()
         self._root_pid = os.getpid()
 
@@ -2831,6 +3226,14 @@ class BrowserWindowController:
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=1.5)
+
+    def _consume_show_signal(self):
+        if not self.show_signal_path:
+            return
+        try:
+            Path(self.show_signal_path).unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def _darwin_descendant_pids(self) -> list[int]:
         try:
@@ -2883,10 +3286,12 @@ class BrowserWindowController:
             self.is_hidden = False
             hwnds = list(self._managed_hwnds)
         if sys.platform == "win32":
-            if not hwnds or force:
-                found = self._find_child_windows()
-                if found:
-                    hwnds = list(dict.fromkeys([*hwnds, *found]))
+            found = self._find_child_windows()
+            if found:
+                hwnds = list(dict.fromkeys([*hwnds, *found]))
+            with self._lock:
+                self._managed_hwnds.update(hwnds)
+                self._reveal_pending = not bool(hwnds)
             for hwnd in hwnds:
                 self._show_hwnd(hwnd)
         elif sys.platform == "darwin":
@@ -2894,35 +3299,48 @@ class BrowserWindowController:
         if was_hidden or force:
             report_status("browser_shown", "Browser window opened on screen.")
 
-    def _descendant_pids(self) -> set[int]:
-        class PROCESSENTRY32W(ctypes.Structure):
-            _fields_ = [
-                ("dwSize", wintypes.DWORD),
-                ("cntUsage", wintypes.DWORD),
-                ("th32ProcessID", wintypes.DWORD),
-                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
-                ("th32ModuleID", wintypes.DWORD),
-                ("cntThreads", wintypes.DWORD),
-                ("th32ParentProcessID", wintypes.DWORD),
-                ("pcPriClassBase", ctypes.c_long),
-                ("dwFlags", wintypes.DWORD),
-                ("szExeFile", wintypes.WCHAR * 260),
-            ]
+    def hide(self):
+        with self._lock:
+            if self.is_hidden:
+                return
+            self.is_hidden = True
+            self._reveal_pending = False
+            hwnds = list(self._managed_hwnds)
+        if sys.platform == "win32":
+            if not hwnds:
+                hwnds = self._find_child_windows()
+            with self._lock:
+                self._managed_hwnds.update(hwnds)
+            for hwnd in hwnds:
+                self._hide_hwnd(hwnd)
+        elif sys.platform == "darwin":
+            self._darwin_set_visibility(False)
+        report_status("browser_hidden", "Browser window hidden.")
 
-        kernel32 = ctypes.windll.kernel32
-        snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
-        if snap == -1:
+    def _work_area(self) -> tuple[int, int, int, int]:
+        api = _Win32WindowApi.get()
+        rect = wintypes.RECT()
+        if api.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+            if rect.right > rect.left and rect.bottom > rect.top:
+                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        return (0, 0, 1600, 900)
+
+    def _descendant_pids(self) -> set[int]:
+        api = _Win32WindowApi.get()
+        snap = api.kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        invalid = ctypes.c_void_p(-1).value
+        if not snap or snap == invalid:
             return set()
         children_by_parent: dict[int, list[int]] = {}
         try:
-            entry = PROCESSENTRY32W()
-            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            entry = api.PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(api.PROCESSENTRY32W)
+            ok = api.kernel32.Process32FirstW(snap, ctypes.byref(entry))
             while ok:
-                children_by_parent.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
-                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+                children_by_parent.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+                ok = api.kernel32.Process32NextW(snap, ctypes.byref(entry))
         finally:
-            kernel32.CloseHandle(snap)
+            api.kernel32.CloseHandle(snap)
 
         result: set[int] = set()
         stack = [self._root_pid]
@@ -2935,94 +3353,161 @@ class BrowserWindowController:
         return result
 
     def _find_child_windows(self) -> list[int]:
-        user32 = ctypes.windll.user32
+        api = _Win32WindowApi.get()
+        u32 = api.user32
         pids = self._descendant_pids()
         if not pids:
             return []
         found: list[int] = []
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def enum_cb(hwnd, _lparam):
-            if not user32.IsWindowVisible(hwnd):
+            if not u32.IsWindowVisible(hwnd):
                 return True
             pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value not in pids:
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if int(pid.value) not in pids:
+                return True
+            if u32.IsIconic(hwnd):
+                found.append(int(hwnd))
                 return True
             rect = wintypes.RECT()
-            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            if u32.GetWindowRect(hwnd, ctypes.byref(rect)):
                 w = rect.right - rect.left
                 h = rect.bottom - rect.top
                 if w >= 200 and h >= 150:
-                    found.append(hwnd)
+                    found.append(int(hwnd))
             return True
 
-        user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
+        u32.EnumWindows(api.WNDENUMPROC(enum_cb), 0)
         return found
 
     def _hide_hwnd(self, hwnd: int):
-        user32 = ctypes.windll.user32
+        api = _Win32WindowApi.get()
+        u32 = api.user32
+        if not u32.IsWindow(hwnd):
+            return
         GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
         WS_EX_TOOLWINDOW = 0x00000080
         WS_EX_APPWINDOW = 0x00040000
+        WS_EX_NOACTIVATE = 0x08000000
+        LWA_ALPHA = 0x00000002
+        SW_SHOWNOACTIVATE = 4
         SWP_NOSIZE = 0x0001
-        SWP_NOZORDER = 0x0004
+        SWP_NOMOVE = 0x0002
         SWP_NOACTIVATE = 0x0010
         SWP_FRAMECHANGED = 0x0020
 
-        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        new_style = (ex_style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
-        if new_style != ex_style:
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        if u32.IsIconic(hwnd):
+            u32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+
+        ex_style = api.get_window_long(hwnd, GWL_EXSTYLE)
+        hidden_mask = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        new_style = (ex_style | hidden_mask) & ~WS_EX_APPWINDOW
+        style_changed = new_style != ex_style
+        if style_changed:
+            api.set_window_long(hwnd, GWL_EXSTYLE, new_style)
+        if style_changed or hwnd not in self._alpha_zeroed:
+            u32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
+            self._alpha_zeroed.add(hwnd)
+
+        work_left, work_top, work_right, work_bottom = self._work_area()
         rect = wintypes.RECT()
-        user32.GetWindowRect(hwnd, ctypes.byref(rect))
-        if rect.left > -10000 or rect.top > -10000:
-            user32.SetWindowPos(
-                hwnd, 0, -16000, -16000, 0, 0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        u32.GetWindowRect(hwnd, ctypes.byref(rect))
+        slot = self.slot_index % 4
+        target_x = work_left + 48 + slot * 36
+        target_y = work_top + 40 + slot * 28
+        out_of_work_area = (
+            rect.left < work_left - 50
+            or rect.top < work_top - 50
+            or rect.left > work_right - 120
+            or rect.top > work_bottom - 120
+        )
+        if out_of_work_area:
+            u32.SetWindowPos(
+                hwnd, wintypes.HWND(1), target_x, target_y, 0, 0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        elif style_changed:
+            u32.SetWindowPos(
+                hwnd, wintypes.HWND(1), 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             )
 
     def _show_hwnd(self, hwnd: int):
-        user32 = ctypes.windll.user32
+        api = _Win32WindowApi.get()
+        u32 = api.user32
+        if not u32.IsWindow(hwnd):
+            return
         GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
         WS_EX_TOOLWINDOW = 0x00000080
         WS_EX_APPWINDOW = 0x00040000
-        SW_HIDE = 0
-        SW_SHOWNORMAL = 1
+        WS_EX_NOACTIVATE = 0x08000000
+        LWA_ALPHA = 0x00000002
+        SW_SHOW = 5
         SW_RESTORE = 9
-        HWND_TOPMOST = -1
-        HWND_NOTOPMOST = -2
         SWP_NOSIZE = 0x0001
-        SWP_SHOWWINDOW = 0x0040
         SWP_FRAMECHANGED = 0x0020
+        SWP_SHOWWINDOW = 0x0040
 
-        x, y = reveal_position(self.slot_index)
-        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        new_style = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+        self._alpha_zeroed.discard(hwnd)
+        ex_style = api.get_window_long(hwnd, GWL_EXSTYLE)
+        if ex_style & WS_EX_LAYERED:
+            u32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
+        clear_mask = WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED
+        new_style = (ex_style & ~clear_mask) | WS_EX_APPWINDOW
         if new_style != ex_style:
-            user32.ShowWindow(hwnd, SW_HIDE)
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
-        user32.ShowWindow(hwnd, SW_SHOWNORMAL)
-        user32.ShowWindow(hwnd, SW_RESTORE)
-        user32.SetWindowPos(
-            hwnd, HWND_TOPMOST, x, y, 0, 0,
-            SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-        )
-        user32.SetWindowPos(
-            hwnd, HWND_NOTOPMOST, x, y, 0, 0,
-            SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-        )
-        user32.BringWindowToTop(hwnd)
-        user32.SetForegroundWindow(hwnd)
+            api.set_window_long(hwnd, GWL_EXSTYLE, new_style)
+
+        if u32.IsIconic(hwnd):
+            u32.ShowWindow(hwnd, SW_RESTORE)
+        else:
+            u32.ShowWindow(hwnd, SW_SHOW)
+
+        work_left, work_top, work_right, work_bottom = self._work_area()
+        rect = wintypes.RECT()
+        u32.GetWindowRect(hwnd, ctypes.byref(rect))
+        cur_w = max(200, rect.right - rect.left)
+        cur_h = max(150, rect.bottom - rect.top)
+
+        raw_x, raw_y = reveal_position(self.slot_index)
+        max_x = max(work_left + 16, work_right - cur_w - 16)
+        max_y = max(work_top + 16, work_bottom - cur_h - 16)
+        x = min(max(work_left + raw_x, work_left + 16), max_x)
+        y = min(max(work_top + raw_y, work_top + 16), max_y)
+
+        flags = SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED
+        u32.SetWindowPos(hwnd, wintypes.HWND(-1), x, y, 0, 0, flags)
+        u32.SetWindowPos(hwnd, wintypes.HWND(-2), x, y, 0, 0, flags)
+        u32.BringWindowToTop(hwnd)
+        u32.SetForegroundWindow(hwnd)
+
+    def _needs_reveal_repair(self, hwnd: int) -> bool:
+        api = _Win32WindowApi.get()
+        u32 = api.user32
+        if not u32.IsWindow(hwnd):
+            return False
+        if hwnd in self._alpha_zeroed:
+            return True
+        ex_style = api.get_window_long(hwnd, -20)
+        if ex_style & 0x00000020:
+            return True
+        if u32.IsIconic(hwnd):
+            return False
+        rect = wintypes.RECT()
+        if u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            if rect.left < -10000 or rect.top < -10000:
+                return True
+        return False
 
     def _watch_loop(self):
         while not self._stop_event.is_set():
             try:
                 if self.show_signal_path and Path(self.show_signal_path).exists():
-                    try:
-                        Path(self.show_signal_path).unlink(missing_ok=True)
-                    except Exception:
-                        pass
+                    self._consume_show_signal()
                     self.reveal(force=True)
                 if self.is_hidden:
                     if sys.platform == "win32":
@@ -3036,9 +3521,21 @@ class BrowserWindowController:
                                 self._hide_hwnd(hwnd)
                     elif sys.platform == "darwin":
                         self._darwin_set_visibility(False)
+                elif sys.platform == "win32":
+                    hwnds = self._find_child_windows()
+                    with self._lock:
+                        pending = self._reveal_pending and bool(hwnds)
+                        if pending:
+                            self._reveal_pending = False
+                        self._managed_hwnds.update(hwnds)
+                        still_visible = not self.is_hidden
+                    if still_visible:
+                        for hwnd in hwnds:
+                            if pending or self._needs_reveal_repair(hwnd):
+                                self._show_hwnd(hwnd)
             except Exception:
                 pass
-            self._stop_event.wait(0.08 if self.is_hidden else 0.35)
+            self._stop_event.wait(0.08 if self.is_hidden and sys.platform == "win32" else 0.35)
 
 
 DIAG_DIR = Path(
@@ -3184,7 +3681,12 @@ def run_signup_task(config: dict):
     show_signal_path = config.get("showBrowserSignalPath")
     task_id = config.get("taskId")
     slot_index = max(0, int(config.get("slotIndex") or 0))
-    use_window_park = (sys.platform == "win32" and HAS_INVISIBLE) or sys.platform == "darwin"
+    browser_type = normalize_browser_type(config.get("browserType"))
+    fp_chromium_exe = config.get("fpChromiumExecutablePath")
+    prechecked_exit_ip = {"ip": None}
+    use_window_park = sys.platform in ("win32", "darwin") and (
+        HAS_CAMOUCAT or HAS_PATCHRIGHT or HAS_INVISIBLE or sync_playwright is not None
+    )
     window_ctrl = (
         BrowserWindowController(hide_initially=hide_browser, show_signal_path=show_signal_path, slot_index=slot_index)
         if use_window_park
@@ -3201,7 +3703,7 @@ def run_signup_task(config: dict):
     imap_label = imap_config.get("email") if (imap_config and imap_config.get("email")) else "None (manual)"
     report_status(
         "starting",
-        f"Starting signup for {handle}@outlook.com | Proxy: {proxy_label} | IMAP: {imap_label} | Hidden: {hide_browser}",
+        f"Starting signup for {handle}@outlook.com | Browser: {browser_type_display(browser_type)} | Proxy: {proxy_label} | IMAP: {imap_label} | Hidden: {hide_browser}",
     )
 
     # Session identity: strict isolation (default) gives every attempt a brand-new browser
@@ -3218,7 +3720,7 @@ def run_signup_task(config: dict):
         if strict_isolation:
             report_status(
                 "profile",
-                f"Session isolation: strict | machine seed {profile_seed} | fresh context per run "
+                f"Session isolation: strict | fresh machine seed {profile_seed} | fresh context per run "
                 f"| attempt {attempt_no}",
             )
         else:
@@ -3250,11 +3752,15 @@ def run_signup_task(config: dict):
         exit_ip = None
         if proxy_config:
             report_status("proxy_check", f"Step 1/10: Testing proxy connection ({proxy_config['server']})...")
-            exit_ip = check_exit_ip(browser_context)
-            route = "browser request channel"
-            if not exit_ip:
-                exit_ip = check_proxy_endpoint(proxy_config)
-                route = "proxied HTTP probe"
+            if prechecked_exit_ip["ip"]:
+                exit_ip = prechecked_exit_ip["ip"]
+                route = "pre-launch proxy probe"
+            else:
+                exit_ip = check_exit_ip(browser_context)
+                route = "browser request channel"
+                if not exit_ip:
+                    exit_ip = check_proxy_endpoint(proxy_config)
+                    route = "proxied HTTP probe"
             if exit_ip:
                 report_status("proxy_ok", f"Proxy check succeeded: exit IP {exit_ip} ({route})")
             else:
@@ -3482,6 +3988,98 @@ def run_signup_task(config: dict):
             if window_ctrl is not None:
                 window_ctrl.stop()
 
+    if browser_type == "fpchromium":
+        report_status("browser_launch", "Launching Fingerprint-Chromium (Chrome) browser...")
+        pw_headless = False if use_window_park else bool(hide_browser)
+        if window_ctrl is not None:
+            window_ctrl.start()
+        try:
+            pw_driver = None
+            browser = None
+            resolved_tz = None
+            try:
+                pw_driver, browser, resolved_tz, resolved_ip = _enter_fpchromium(
+                    proxy_config, pw_headless, fp_chromium_exe
+                )
+                prechecked_exit_ip["ip"] = resolved_ip
+            except Exception as launch_err:
+                detail = f"{type(launch_err).__name__}: {launch_err}"
+                if proxy_config is not None and (
+                    "proxy launch failed" in str(launch_err).lower() or is_proxy_launch_error(launch_err)
+                ):
+                    raise RuntimeError(f"Proxy launch failed for {proxy_label}: {detail}") from launch_err
+                raise RuntimeError(f"Fingerprint-Chromium launch failed: {detail}") from launch_err
+            context = None
+            try:
+                context = open_isolated_context(
+                    browser,
+                    viewport=SIGNUP_VIEWPORT,
+                    locale="en-US",
+                    timezone_id=resolved_tz,
+                )
+                try:
+                    execute_flow(context)
+                except Exception:
+                    capture_failure_artifacts(context, "outlook", task_id=task_id)
+                    raise
+            finally:
+                if context is not None and context is not browser:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+                try:
+                    pw_driver.stop()
+                except Exception:
+                    pass
+        finally:
+            if window_ctrl is not None:
+                window_ctrl.stop()
+        return
+
+    # Use Camoucat (patched Firefox + fpgen fingerprint) by default, with off-screen parking + Show Browser.
+    if HAS_CAMOUCAT:
+        report_status("browser_launch", "Launching Camoucat (Firefox) browser...")
+        pw_headless = False if use_window_park else bool(hide_browser)
+        if window_ctrl is not None:
+            window_ctrl.start()
+        try:
+            ctx_mgr = None
+            browser = None
+            try:
+                ctx_mgr, browser = _enter_camoucat(proxy_config, pw_headless)
+            except Exception as launch_err:
+                detail = f"{type(launch_err).__name__}: {launch_err}"
+                if proxy_config is not None and is_proxy_launch_error(launch_err):
+                    raise RuntimeError(f"Proxy launch failed for {proxy_label}: {detail}") from launch_err
+                raise RuntimeError(f"Camoucat launch failed: {detail}") from launch_err
+            context = None
+            try:
+                context = open_isolated_context(browser, viewport=SIGNUP_VIEWPORT)
+                try:
+                    execute_flow(context)
+                except Exception:
+                    capture_failure_artifacts(context, "outlook", task_id=task_id)
+                    raise
+            finally:
+                if context is not None and context is not browser:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                try:
+                    ctx_mgr.__exit__(None, None, None)
+                except Exception:
+                    pass
+        finally:
+            if window_ctrl is not None:
+                window_ctrl.stop()
+        return
+
     # Use InvisiblePlaywright if available, otherwise fall back to regular Playwright
     if HAS_INVISIBLE:
         report_status("browser_launch", "Launching browser...")
@@ -3497,7 +4095,7 @@ def run_signup_task(config: dict):
                     pw_headless,
                     profile_dir=profile_dir,
                     seed=profile_seed,
-                    pin=SIGNUP_SCREEN_PIN,
+                    pin=_fresh_screen_pin(),
                 )
             except Exception as launch_err:
                 detail = f"{type(launch_err).__name__}: {launch_err}"

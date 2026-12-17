@@ -3,19 +3,25 @@ import assert from 'node:assert/strict';
 import {
   BLOCKED_RISK_QUEUE_PAUSE_MS,
   BLOCKED_RISK_STRICT_RETRY_FLOOR_MS,
+  CREATOR_BROWSER_OPTIONS,
   INFRASTRUCTURE_RETRY_COOLDOWN_MS,
   RETRY_BACKOFF_MS,
   applyBulkStatusWithCompletionOrder,
   applyTaskUpdateWithCompletionOrder,
   condenseFailureMessage,
+  creatorBrowserLabel,
+  creatorBrowserShortLabel,
   isInfrastructureFailure,
+  isMicrosoftBlockFailure,
   isTerminalFailureCode,
   isTerminalTaskFailure,
   maxInfrastructureRefunds,
   normalizeCreationTaskSortMode,
+  normalizeCreatorBrowserType,
   normalizeSessionIsolation,
   normalizeSignupFailureCode,
   pickNextRotatedProxy,
+  proxySlash24,
   retryCooldownForFailure,
   shouldRotateProxyForFailure,
   sortCreationTasks,
@@ -51,9 +57,10 @@ test('every retryable failure rotates the exit IP before the next attempt', () =
   assert.equal(shouldRotateProxyForFailure('closed'), false);
 });
 
-test('existing-account and closed-browser failure codes stop the retry loop', () => {
+test('only existing-account and closed-browser failure codes stop the 3-attempt retry loop', () => {
   assert.equal(isTerminalFailureCode('exists'), true);
   assert.equal(isTerminalFailureCode('closed'), true);
+  assert.equal(isTerminalFailureCode('blocked_risk'), false);
   assert.equal(isTerminalFailureCode('captcha'), false);
   assert.equal(isTerminalFailureCode(null), false);
 });
@@ -83,11 +90,19 @@ test('all retryable failures wait 10s before attempt 2 and 15s before attempt 3'
   }
 });
 
-test('a risk block under strict isolation rotates the exit and waits 90s before retrying', () => {
+test('an explicit Microsoft risk block still retries up to 3 attempts and rotates proxy under strict isolation', () => {
   assert.equal(normalizeSignupFailureCode('BLOCKED_RISK'), 'blocked_risk');
   assert.equal(normalizeSignupFailureCode(' blocked_risk '), 'blocked_risk');
   assert.equal(isTerminalFailureCode('blocked_risk'), false);
+  assert.equal(isMicrosoftBlockFailure('Account creation has been blocked.', 'blocked_risk'), true);
+  assert.equal(isMicrosoftBlockFailure('We detected some unusual activity and blocked the creation of this account', undefined), true);
+  assert.equal(isTerminalTaskFailure('Account creation blocked at stage: after_name'), false);
+  assert.equal(shouldRotateProxyForFailure('blocked_risk'), true);
+  assert.equal(shouldRotateProxyForFailure('blocked_risk', { isolation: 'strict' }), true);
+  assert.equal(shouldRotateProxyForFailure('blocked_risk', { isolation: 'persistent' }), false);
   assert.equal(BLOCKED_RISK_STRICT_RETRY_FLOOR_MS, 90_000);
+  assert.equal(retryCooldownForFailure('blocked_risk', 1, 3000, { isolation: 'strict' }), 90_000);
+  assert.equal(retryCooldownForFailure('blocked_risk', 1, 3000, { isolation: 'persistent' }), 10_000);
 
   // Strict is the worker default, so an unspecified isolation is strict.
   assert.equal(normalizeSessionIsolation(undefined), 'strict');
@@ -95,21 +110,6 @@ test('a risk block under strict isolation rotates the exit and waits 90s before 
   assert.equal(normalizeSessionIsolation('persistent'), 'persistent');
   assert.equal(normalizeSessionIsolation('profile'), 'persistent');
   assert.equal(normalizeSessionIsolation('legacy'), 'persistent');
-
-  // No warm profile survives the attempt, so the retry is a new device on a new exit.
-  assert.equal(shouldRotateProxyForFailure('blocked_risk'), true);
-  assert.equal(shouldRotateProxyForFailure('blocked_risk', { isolation: 'strict' }), true);
-  assert.equal(retryCooldownForFailure('blocked_risk', 1), 90000);
-  assert.equal(retryCooldownForFailure('blocked_risk', 2), 90000);
-  assert.equal(retryCooldownForFailure('blocked_risk', 9, 3000, { isolation: 'strict' }), 90000);
-});
-
-test('a risk block with a warm profile keeps the exit and the short cooldown', () => {
-  // The legacy persistent profile IS the same machine coming back, so hopping exits behind it
-  // only feeds "many IPs, one behaviour" to the verdict.
-  assert.equal(shouldRotateProxyForFailure('blocked_risk', { isolation: 'persistent' }), false);
-  assert.equal(retryCooldownForFailure('blocked_risk', 1, 3000, { isolation: 'persistent' }), 10000);
-  assert.equal(retryCooldownForFailure('blocked_risk', 2, 3000, { isolation: 'persistent' }), 15000);
 });
 
 test('a non-US exit is a rotated infrastructure failure, not a Microsoft verdict', () => {
@@ -270,16 +270,19 @@ test('pickNextRotatedProxy avoids recently used proxies across tasks so retries 
     '10.13.14.15:6898:user:pass',
     '10.14.15.16:6899:user:pass',
     '10.15.16.17:3120:user:pass'
-  ];  // Task 1 starts on one synthetic subnet and rotates to the first different /16.
+  ];
+  // Task 1 starts on one synthetic subnet and rotates to the first different /16.
   const task1Retry = pickNextRotatedProxy(pool, ['10.12.13.14:8001:user:pass'], '10.12.13.14:8001:user:pass', []);
-  assert.equal(task1Retry, '10.13.14.15:6898:user:pass');  // Task 2 starts on another synthetic IP and avoids the recently used proxy.
+  assert.equal(task1Retry, '10.13.14.15:6898:user:pass');
+  // Task 2 starts on another synthetic IP and avoids the recently used proxy.
   const task2Retry = pickNextRotatedProxy(
     pool,
     ['10.12.13.14:8001:user:pass'],
     '10.12.13.14:8001:user:pass',
     ['10.12.13.14:8001:user:pass', task1Retry]
   );
-  assert.equal(task2Retry, '10.14.15.16:6899:user:pass');  // Once all different-/16 proxies were used, choose the least-recently-used synthetic proxy.
+  assert.equal(task2Retry, '10.14.15.16:6899:user:pass');
+  // Once all different-/16 proxies were used, choose the least-recently-used synthetic proxy.
   const task4Retry = pickNextRotatedProxy(
     pool,
     ['10.12.13.14:8001:user:pass'],
@@ -287,6 +290,40 @@ test('pickNextRotatedProxy avoids recently used proxies across tasks so retries 
     ['10.13.14.15:6898:user:pass', '10.14.15.16:6899:user:pass', '10.15.16.17:3120:user:pass']
   );
   assert.equal(task4Retry, '10.13.14.15:6898:user:pass');
+});
+
+test('proxySlash24 extracts the /24 subnet from a proxy line', () => {
+  assert.equal(proxySlash24('9.237.62.29:45278:user:pass'), '9.237.62');
+  assert.equal(proxySlash24('https://212.116.251.69:3120'), '212.116.251');
+  assert.equal(proxySlash24('http://user:pass@92.53.177.195:3120'), '92.53.177');
+  assert.equal(proxySlash24('proxy.example.com:8080'), null);
+  assert.equal(proxySlash24('socks5://[::1]:1080'), null);
+});
+
+test('pickNextRotatedProxy avoids the /24 subnets already in use by concurrent slots', () => {
+  const pool = [
+    '9.237.62.28:34791:user:pass',
+    '9.237.62.29:45278:user:pass',
+    '9.237.60.10:3120:user:pass'
+  ];
+
+  // Slot 1 is on 9.237.62.x; the next pick must not land on the same /24.
+  assert.equal(
+    pickNextRotatedProxy(pool, [], '9.237.62.28:34791:user:pass', [], new Set(['9.237.62'])),
+    '9.237.60.10:3120:user:pass'
+  );
+
+  // When every candidate shares the excluded /24, it still falls back to an untried proxy.
+  assert.equal(
+    pickNextRotatedProxy(
+      ['9.237.62.28:34791:user:pass', '9.237.62.29:45278:user:pass'],
+      ['9.237.62.28:34791:user:pass'],
+      '9.237.62.28:34791:user:pass',
+      [],
+      new Set(['9.237.62'])
+    ),
+    '9.237.62.29:45278:user:pass'
+  );
 });
 
 test('isTerminalTaskFailure identifies non-retryable account/session errors', () => {
@@ -330,4 +367,21 @@ test('a retailer refusal stays the address\'s problem so it can still be burned'
   assert.equal(isInfrastructureFailure(''), false);
   assert.equal(isInfrastructureFailure(undefined), false);
   assert.equal(maxInfrastructureRefunds, 2);
+});
+
+test('creator browser type defaults to camoucat with fpchromium as free unlimited second option', () => {
+  assert.deepEqual(
+    CREATOR_BROWSER_OPTIONS.map(o => o.value),
+    ['camoucat', 'fpchromium']
+  );
+  assert.equal(normalizeCreatorBrowserType(undefined), 'camoucat');
+  assert.equal(normalizeCreatorBrowserType(null), 'camoucat');
+  assert.equal(normalizeCreatorBrowserType(''), 'camoucat');
+  assert.equal(normalizeCreatorBrowserType('camoucat'), 'camoucat');
+  assert.equal(normalizeCreatorBrowserType('fpchromium'), 'fpchromium');
+  assert.equal(normalizeCreatorBrowserType('FPCHROMIUM'), 'fpchromium');
+  assert.equal(creatorBrowserLabel(undefined), 'Camoucat (Firefox)');
+  assert.equal(creatorBrowserLabel('fpchromium'), 'Fingerprint-Chromium (Chrome)');
+  assert.equal(creatorBrowserShortLabel('camoucat'), 'Camoucat');
+  assert.equal(creatorBrowserShortLabel('fpchromium'), 'FP-Chrome');
 });

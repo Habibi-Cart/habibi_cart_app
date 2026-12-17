@@ -1,14 +1,22 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { AlertTriangle, Check, Clock, Copy, Download, Eye, FileText, Hourglass, Loader2, ShoppingBag, SkipForward, Square } from 'lucide-react';
+import { AlertTriangle, Check, Clock, Copy, Download, Hourglass, Loader2, ShoppingBag, SkipForward } from 'lucide-react';
 import { EmailDialog } from './EmailAccountEditor';
 import { useShallow } from 'zustand/react/shallow';
 import { useProfileStore } from '../../store/useProfileStore';
 import { emailLists, listAccounts, uniqueAccounts } from '../../utils/savedLibrary';
 import { formatAccount } from '../../utils/quickGeneration';
 import { formatProxyLine } from '../../utils/batchProfileGenerator';
-import { pickNextRotatedProxy } from '../../utils/creationTaskSort';
+import {
+  CREATOR_BROWSER_OPTIONS,
+  creatorBrowserLabel,
+  creatorBrowserShortLabel,
+  normalizeCreatorBrowserType,
+  pickNextRotatedProxy,
+  proxySlash24,
+  type CreatorBrowserType
+} from '../../utils/creationTaskSort';
 import { formatCountdownDuration } from '../../utils/queueRateLimit';
-import type { SlotViewModel } from '../../utils/creationSlotScheduler';
+import { MAX_INTEGRATION_SLOTS, type IntegrationLiveCount } from '../../utils/creationSlotScheduler';
 import type { RetailerId } from '../../utils/accountCreationStorage';
 import type { ProxySettings } from '../../types/desktop';
 
@@ -113,6 +121,48 @@ export interface SharedLogEntry {
   message: string;
 }
 
+export function CreatorBrowserBadge({ browserType }: { browserType?: CreatorBrowserType | string | null }) {
+  const normalized = normalizeCreatorBrowserType(browserType);
+  const isChromium = normalized === 'fpchromium';
+  return (
+    <span
+      title={`Browser Type: ${creatorBrowserLabel(normalized)}`}
+      className={
+        isChromium
+          ? 'inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300 border border-sky-200/80 dark:border-sky-800/60'
+          : 'inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300 border border-violet-200/80 dark:border-violet-800/60'
+      }
+    >
+      {creatorBrowserShortLabel(normalized)}
+    </span>
+  );
+}
+
+export function CreatorBrowserTypeField({
+  value,
+  onChange
+}: {
+  value: CreatorBrowserType;
+  onChange: (next: CreatorBrowserType) => void;
+}) {
+  return (
+    <label className="email-form-field">
+      Browser Type
+      <select
+        className="email-field"
+        value={value}
+        onChange={e => onChange(normalizeCreatorBrowserType(e.target.value))}
+      >
+        {CREATOR_BROWSER_OPTIONS.map(opt => (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 export interface SharedTaskBase {
   id: string;
   email: string;
@@ -205,12 +255,14 @@ export function resolveTaskProxyGroupId(
 export async function loadProxyPoolForGroup(
   groupId: string | undefined,
   currentProxies?: ProxySettings,
-  options?: { excludeActive?: boolean }
+  options?: { excludeActive?: boolean; scope?: string }
 ): Promise<string[]> {
   let pool: string[] = [];
   if (window.desktopApp?.outlook?.getGroupProxyLines) {
     try {
-      const arg = options?.excludeActive ? { groupId, excludeActive: true } : groupId;
+      const arg = options?.excludeActive
+        ? { groupId, excludeActive: true, ...(options.scope ? { scope: options.scope } : {}) }
+        : groupId;
       const res = await window.desktopApp.outlook.getGroupProxyLines(arg);
       if (res && !res.error && Array.isArray(res.value)) {
         pool = res.value.filter(Boolean);
@@ -233,7 +285,8 @@ export async function resolveRotatedProxy(
   tried: string[],
   currentProxies?: ProxySettings,
   recentlyUsed: readonly string[] = [],
-  excludeActiveProxies?: ReadonlySet<string>
+  excludeActiveProxies?: ReadonlySet<string>,
+  scope?: string
 ): Promise<{
   nextProxy?: string;
   resolvedGroupId?: string;
@@ -241,7 +294,7 @@ export async function resolveRotatedProxy(
 }> {
   const excludeActive = Boolean(excludeActiveProxies && excludeActiveProxies.size > 0);
   let groupId = resolveTaskProxyGroupId(task, currentProxies);
-  let pool = groupId ? await loadProxyPoolForGroup(groupId, currentProxies, { excludeActive }) : [];
+  let pool = groupId ? await loadProxyPoolForGroup(groupId, currentProxies, { excludeActive, scope }) : [];
 
   // If the stored groupId was deleted/empty or only contained 1 entry, try re-matching the proxy across all current groups
   if (pool.length <= 1 && task.proxy && currentProxies?.proxies?.length) {
@@ -251,7 +304,7 @@ export async function resolveRotatedProxy(
       return cleanTaskProxy === cleanServer || cleanTaskProxy.startsWith(`${cleanServer}:`);
     });
     if (matched?.groupId && matched.groupId !== groupId) {
-      const rematchedPool = await loadProxyPoolForGroup(matched.groupId, currentProxies, { excludeActive });
+      const rematchedPool = await loadProxyPoolForGroup(matched.groupId, currentProxies, { excludeActive, scope });
       if (rematchedPool.length > pool.length) {
         groupId = matched.groupId;
         pool = rematchedPool;
@@ -262,7 +315,7 @@ export async function resolveRotatedProxy(
   // If no specific group could be resolved at all (legacy custom proxy without groupId), fall back to all saved proxies.
   // Never assign a proxy to a task that was intentionally configured as Direct (no proxy).
   if (pool.length === 0 && !groupId && task.proxy) {
-    pool = await loadProxyPoolForGroup(undefined, currentProxies, { excludeActive });
+    pool = await loadProxyPoolForGroup(undefined, currentProxies, { excludeActive, scope });
   }
 
   if (excludeActiveProxies && excludeActiveProxies.size > 0) {
@@ -273,7 +326,15 @@ export async function resolveRotatedProxy(
     return { nextProxy: task.proxy, resolvedGroupId: groupId, rotated: false };
   }
 
-  const nextProxy = pickNextRotatedProxy(pool, tried, task.proxy, recentlyUsed);
+  const activeSlash24 = new Set<string>();
+  if (excludeActiveProxies) {
+    for (const line of excludeActiveProxies) {
+      const slash24 = proxySlash24(line);
+      if (slash24) activeSlash24.add(slash24);
+    }
+  }
+
+  const nextProxy = pickNextRotatedProxy(pool, tried, task.proxy, recentlyUsed, activeSlash24);
 
   const rotated = Boolean(nextProxy && (!task.proxy || nextProxy.trim() !== task.proxy.trim()));
   return { nextProxy, resolvedGroupId: groupId, rotated };
@@ -895,207 +956,138 @@ export function MoveTasksToGroupDialog({
   );
 }
 
-export function CreationSlotStrip<TTask extends { id: string; email: string }>({
-  slots,
-  actionRequiredCount,
-  waitingCount,
-  staggerCountdown,
-  staggerSeconds,
+export function CreationQueueSummaryBar({
+  runningCount,
+  maxSlots = MAX_INTEGRATION_SLOTS,
+  queuedCount,
+  actionRequiredCount = 0,
+  staggerCountdown = 0,
   nextQueuedEmail,
-  pauseCountdown,
+  pauseCountdown = 0,
   pauseLabel,
   pauseReason,
-  getTaskBadge,
-  onShowBrowser,
-  onStopTask,
-  onViewLogs,
+  integrationCounts,
+  currentIntegrationId,
+  onSelectIntegration,
   onSkipStagger,
   onResumePause
 }: {
-  slots: readonly SlotViewModel<TTask>[];
-  actionRequiredCount: number;
-  waitingCount: number;
-  staggerCountdown: number;
-  staggerSeconds: number;
+  runningCount: number;
+  maxSlots?: number;
+  queuedCount: number;
+  actionRequiredCount?: number;
+  staggerCountdown?: number;
   nextQueuedEmail?: string;
   pauseCountdown?: number;
   pauseLabel?: string;
   pauseReason?: string;
-  getTaskBadge?: (task: TTask) => string | undefined;
-  onShowBrowser: (taskId: string) => void;
-  onStopTask: (taskId: string) => void;
-  onViewLogs: (taskId: string) => void;
-  onSkipStagger: () => void;
+  integrationCounts?: readonly IntegrationLiveCount[];
+  currentIntegrationId?: string;
+  onSelectIntegration?: (id: string) => void;
+  onSkipStagger?: () => void;
   onResumePause?: () => void;
 }) {
-  const occupiedCount = slots.filter(s => s.state !== 'idle').length;
-
   return (
-    <div className="creation-slot-strip" role="status" aria-live="polite" aria-label="Active creation slots">
-      <div className="creation-slot-strip-header">
-        <div className="creation-slot-summary">
-          <span className="creation-summary-pill" data-tone={occupiedCount > 0 ? 'active' : 'neutral'}>
-            {occupiedCount > 0 && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
-            <span>{occupiedCount}/{slots.length} slots active</span>
-          </span>
-          {actionRequiredCount > 0 && (
-            <span className="creation-summary-pill" data-tone="warning">
-              <AlertTriangle size={12} aria-hidden="true" />
-              <span>
-                {actionRequiredCount} {actionRequiredCount === 1 ? 'needs' : 'need'} attention
-              </span>
-            </span>
-          )}
-          <span className="creation-summary-pill" data-tone={waitingCount > 0 ? 'neutral' : 'muted'}>
-            <Clock size={12} aria-hidden="true" />
+    <div
+      className="creation-queue-summary-bar"
+      role="status"
+      aria-live="polite"
+      aria-label="Queue status summary"
+    >
+      <div className="creation-slot-summary">
+        <span
+          className="creation-summary-pill"
+          data-tone={runningCount > 0 ? 'active' : queuedCount > 0 ? 'warning' : 'neutral'}
+          data-testid="creation-queue-summary-text"
+        >
+          {runningCount > 0 && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
+          <span>{runningCount}/{maxSlots} slots running · {queuedCount} queued</span>
+        </span>
+        {actionRequiredCount > 0 && (
+          <span className="creation-summary-pill" data-tone="warning">
+            <AlertTriangle size={12} aria-hidden="true" />
             <span>
-              {waitingCount > 0
-                ? `${waitingCount} waiting${staggerSeconds > 0 ? ` (${staggerSeconds}s stagger)` : ''}`
-                : 'Queue empty'}
+              {actionRequiredCount} {actionRequiredCount === 1 ? 'needs' : 'need'} attention
             </span>
           </span>
-          {(pauseCountdown ?? 0) > 0 && (
-            <span className="creation-summary-pill" data-tone="warning" title={pauseReason || undefined}>
-              <Hourglass size={12} aria-hidden="true" />
-              <span>
-                {pauseLabel ? `${pauseLabel} paused` : 'Rate-limit pause'} ({formatCountdownDuration(pauseCountdown ?? 0)})
-              </span>
+        )}
+        {pauseCountdown > 0 && (
+          <span className="creation-summary-pill" data-tone="warning" title={pauseReason || undefined}>
+            <Hourglass size={12} aria-hidden="true" />
+            <span>
+              {pauseLabel ? `${pauseLabel} paused` : 'Rate-limit pause'} ({formatCountdownDuration(pauseCountdown)})
             </span>
-          )}
-          {staggerCountdown > 0 && (
-            <span className="creation-summary-pill" data-tone="active" title={nextQueuedEmail || undefined}>
-              <Clock size={12} aria-hidden="true" />
-              <span className="truncate max-w-[220px]">
-                Next in {staggerCountdown}s{nextQueuedEmail ? `: ${nextQueuedEmail}` : ''}
-              </span>
+          </span>
+        )}
+        {staggerCountdown > 0 && (
+          <span className="creation-summary-pill" data-tone="active" title={nextQueuedEmail || undefined} data-testid="creation-stagger-pill">
+            <Clock size={12} aria-hidden="true" />
+            <span className="truncate max-w-[220px]">
+              Next in {staggerCountdown}s{nextQueuedEmail ? `: ${nextQueuedEmail}` : ''}
             </span>
-          )}
-        </div>
-        {((pauseCountdown ?? 0) > 0 && onResumePause) || staggerCountdown > 0 ? (
-          <div className="creation-slot-strip-controls">
-            {(pauseCountdown ?? 0) > 0 && onResumePause && (
-              <button
-                type="button"
-                className="email-control email-control-sm flex items-center gap-1"
-                onClick={onResumePause}
-              >
-                <SkipForward size={12} aria-hidden="true" />
-                <span>Resume now</span>
-              </button>
-            )}
-            {staggerCountdown > 0 && (
-              <button
-                type="button"
-                className="email-control email-control-sm flex items-center gap-1"
-                onClick={onSkipStagger}
-              >
-                <SkipForward size={12} aria-hidden="true" />
-                <span>Start Now</span>
-              </button>
-            )}
-          </div>
-        ) : null}
+          </span>
+        )}
       </div>
 
-      <div className="creation-slot-grid">
-        {slots.map(slot => {
-          const badge = slot.task && getTaskBadge ? getTaskBadge(slot.task) : undefined;
-          const stateLabel =
-            slot.state === 'action_required'
-              ? 'Action required'
-              : slot.state === 'retrying'
-                ? `Retrying (${slot.retryingEntry?.attempt ?? 2})`
-                : slot.state === 'running'
-                  ? 'Running'
-                  : 'Idle';
-          const badgeTone =
-            slot.state === 'action_required'
-              ? 'warning'
-              : slot.state === 'running'
-                ? 'active'
-                : slot.state === 'retrying'
-                  ? 'warning'
-                  : 'neutral';
-
-          return (
-            <div
-              key={slot.slotIndex}
-              className="creation-slot-card"
-              data-state={slot.state}
-              data-slot-index={slot.slotIndex}
-            >
-              <div className="creation-slot-card-top">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="creation-slot-label">{slot.label}</span>
-                  {badge && <span className="creation-slot-retailer">{badge}</span>}
-                </div>
-                <span className="email-badge creation-slot-badge" data-tone={badgeTone}>
-                  {stateLabel}
-                </span>
-              </div>
-
-              {slot.task ? (
-                <>
-                  <div className="creation-slot-card-body">
-                    <div className="creation-slot-email" title={slot.task.email}>
-                      {slot.task.email}
-                    </div>
-                    <div className="creation-slot-message" title={slot.statusMessage || undefined}>
-                      {slot.state === 'action_required' ? (
-                        <button
-                          type="button"
-                          className="creation-slot-action-link"
-                          onClick={() => onShowBrowser(slot.task!.id)}
-                        >
-                          <AlertTriangle size={12} className="flex-none" aria-hidden="true" />
-                          <span className="truncate">{slot.statusMessage || 'Manual action required in browser'}</span>
-                        </button>
-                      ) : (
-                        <span className="truncate">{slot.statusMessage || (slot.state === 'retrying' ? 'Waiting to retry…' : 'Starting…')}</span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="creation-slot-actions">
-                    {slot.activeEntry && (
-                      <button
-                        type="button"
-                        className={`email-control email-control-sm flex items-center gap-1 ${
-                          slot.state === 'action_required' ? 'email-primary' : ''
-                        }`}
-                        onClick={() => onShowBrowser(slot.task!.id)}
-                      >
-                        <Eye size={12} aria-hidden="true" />
-                        <span>Show Browser</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      title={`Stop only ${slot.label} (${slot.task.email})`}
-                      className="email-control email-control-sm text-red-600 dark:text-red-400 flex items-center gap-1"
-                      onClick={() => onStopTask(slot.task!.id)}
-                    >
-                      <Square size={11} aria-hidden="true" />
-                      <span>Stop Task</span>
-                    </button>
-                    <button
-                      type="button"
-                      title={`View logs for ${slot.task.email}`}
-                      aria-label={`View logs for ${slot.task.email}`}
-                      className="email-quiet email-icon-control creation-slot-logs-btn"
-                      onClick={() => onViewLogs(slot.task!.id)}
-                    >
-                      <FileText size={13} aria-hidden="true" />
-                    </button>
-                  </div>
-                </>
+      <div className="creation-slot-strip-controls">
+        {integrationCounts && integrationCounts.length > 0 && (
+          <div className="creation-integration-live-list" aria-label="Live integration activity">
+            {integrationCounts.map(entry => {
+              const isActive = entry.runningCount > 0 || entry.queuedCount > 0;
+              const isCurrent = entry.id === currentIntegrationId;
+              const labelText = entry.queuedCount > 0
+                ? `${entry.label} ${entry.runningCount}/${entry.maxSlots} · ${entry.queuedCount}q`
+                : `${entry.label} ${entry.runningCount}/${entry.maxSlots}`;
+              return onSelectIntegration ? (
+                <button
+                  key={entry.id}
+                  type="button"
+                  className="creation-integration-live-pill"
+                  data-active={isActive ? 'true' : undefined}
+                  data-current={isCurrent ? 'true' : undefined}
+                  data-integration-id={entry.id}
+                  title={`${entry.label}: ${entry.runningCount}/${entry.maxSlots} slots running · ${entry.queuedCount} queued`}
+                  onClick={() => onSelectIntegration(entry.id)}
+                >
+                  {entry.runningCount > 0 && <span className="creation-live-dot" aria-hidden="true" />}
+                  <span>{labelText}</span>
+                </button>
               ) : (
-                <div className="creation-slot-idle">
-                  Ready — {waitingCount > 0 ? 'waiting for stagger or rate-limit timer' : 'no task assigned'}
-                </div>
-              )}
-            </div>
-          );
-        })}
+                <span
+                  key={entry.id}
+                  className="creation-integration-live-pill"
+                  data-active={isActive ? 'true' : undefined}
+                  data-current={isCurrent ? 'true' : undefined}
+                  data-integration-id={entry.id}
+                  title={`${entry.label}: ${entry.runningCount}/${entry.maxSlots} slots running · ${entry.queuedCount} queued`}
+                >
+                  {entry.runningCount > 0 && <span className="creation-live-dot" aria-hidden="true" />}
+                  <span>{labelText}</span>
+                </span>
+              );
+            })}
+          </div>
+        )}
+        {pauseCountdown > 0 && onResumePause && (
+          <button
+            type="button"
+            className="email-control email-control-sm flex items-center gap-1"
+            onClick={onResumePause}
+          >
+            <SkipForward size={12} aria-hidden="true" />
+            <span>Resume now</span>
+          </button>
+        )}
+        {staggerCountdown > 0 && onSkipStagger && (
+          <button
+            type="button"
+            className="email-control email-control-sm flex items-center gap-1"
+            onClick={onSkipStagger}
+          >
+            <SkipForward size={12} aria-hidden="true" />
+            <span>Start Now</span>
+          </button>
+        )}
       </div>
     </div>
   );

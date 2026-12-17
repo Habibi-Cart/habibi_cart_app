@@ -240,7 +240,7 @@ declare global {
         exportAccounts: (input: { scope: 'all' } | { scope: 'selected'; ids: string[] }) =>
           Promise<EmailResult<{ cancelled: boolean; count: number; missingPasswords: number }>>;
         listProxies: () => Promise<EmailResult<ProxySettings>>;
-        getGroupProxyLines?: (input?: string | { groupId?: string; excludeActive?: boolean }) => Promise<EmailResult<string[]>>;
+        getGroupProxyLines?: (input?: string | { groupId?: string; excludeActive?: boolean; scope?: string }) => Promise<EmailResult<string[]>>;
         loadCreatorSecrets?: () => Promise<EmailResult<{ version: number; entries: Record<string, CreatorSecretRecord> }>>;
         saveCreatorSecrets?: (input: {
           upsert?: Record<string, CreatorSecretRecord | null>;

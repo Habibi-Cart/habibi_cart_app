@@ -1,4 +1,4 @@
-import { isInfrastructureFailure, normalizeSignupFailureCode } from './creationTaskSort';
+import { isInfrastructureFailure, isMicrosoftBlockFailure, normalizeSignupFailureCode } from './creationTaskSort';
 
 export type CreationTaskKind = 'email' | 'account';
 
@@ -61,7 +61,7 @@ const SILENT_STATUS_STAGES = new Set<string>([
 ]);
 
 const CLEAN_OUTCOME_PREFIX_RE =
-  /^(Email Created|Account Created|Stopped|Parked\b|Skipped\b|Failed · )/i;
+  /^(Email Created|Account Created|Stopped|Blocked by Microsoft\b|Parked\b|Skipped\b|Failed · )/i;
 
 export function isManualActionStage(stage?: string | null): boolean {
   return MANUAL_ACTION_STAGES.has(String(stage || '').trim().toLowerCase());
@@ -404,6 +404,12 @@ export function classifyHighLevelFailure(
   return 'Failed · Check Logs';
 }
 
+export function formatBlockedTaskStatus(code?: string | null): string {
+  const rawCode = String(code || '').trim().toLowerCase();
+  const displayCode = rawCode || 'blocked_risk';
+  return `Blocked by Microsoft (${displayCode})`;
+}
+
 export function formatTaskOutcomeStatus(options: {
   status: 'completed' | 'failed' | 'stopped' | 'parked';
   reason?: string | null;
@@ -417,6 +423,9 @@ export function formatTaskOutcomeStatus(options: {
   }
   if (options.status === 'stopped') {
     return 'Stopped';
+  }
+  if (isMicrosoftBlockFailure(options.reason, options.code)) {
+    return formatBlockedTaskStatus(options.code);
   }
   if (options.status === 'parked' || options.parked) {
     return 'Parked · Press Play to Retry';

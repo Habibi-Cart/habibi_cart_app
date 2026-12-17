@@ -4,7 +4,13 @@ const { randomUUID } = require('node:crypto');
 const { gunzipSync } = require('node:zlib');
 const path = require('node:path');
 const os = require('node:os');
-const { ensureSignupPython, killProcessTree, spawnPipedWorker, pruneStaleDiagnostics } = require('./signup-task.cjs');
+const {
+  ensureCreatorBrowserRuntime,
+  normalizeCreatorBrowserType,
+  killProcessTree,
+  spawnPipedWorker,
+  pruneStaleDiagnostics
+} = require('./signup-task.cjs');
 
 function runTargetSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onStatus, onRegisterControls }) {
   return new Promise(async (resolve, reject) => {
@@ -43,9 +49,26 @@ function runTargetSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onSt
       if (existsSync(resPath)) scriptPath = resPath;
     }
 
+    const browserType = normalizeCreatorBrowserType(task.browserType);
+
+    void pruneStaleDiagnostics({ runtimeDir }).catch(() => {});
+
+    let pythonExe;
+    let fpChromiumExecutablePath = null;
+    try {
+      const resolved = await ensureCreatorBrowserRuntime({ browserType, runtimeDir, signal, emitStatus });
+      pythonExe = resolved.pythonExe;
+      fpChromiumExecutablePath = resolved.fpChromiumExecutablePath || null;
+    } catch (setupErr) {
+      reject(setupErr);
+      return;
+    }
+
     const config = {
       taskId: task.id,
       slotIndex: Number.isInteger(task.slotIndex) ? Math.max(0, task.slotIndex) : 0,
+      browserType,
+      fpChromiumExecutablePath,
       retailer: task.retailer || 'target',
       firstName: task.firstName,
       lastName: task.lastName,
@@ -68,17 +91,6 @@ function runTargetSignupTask({ task, imap, otpEndpoint, runtimeDir, signal, onSt
       maxAttempts: Number.isFinite(Number(task.maxAttempts)) ? Math.max(1, Number(task.maxAttempts)) : 3,
       showBrowserSignalPath
     };
-
-    void pruneStaleDiagnostics({ runtimeDir }).catch(() => {});
-
-    let pythonExe;
-    try {
-      const resolved = await ensureSignupPython({ runtimeDir, signal, emitStatus });
-      pythonExe = resolved.pythonExe;
-    } catch (setupErr) {
-      reject(setupErr);
-      return;
-    }
 
     const cleanUp = async () => {
       try {

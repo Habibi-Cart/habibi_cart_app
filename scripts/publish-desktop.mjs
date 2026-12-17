@@ -55,8 +55,8 @@ if (dryRun) {
     throw new Error('Sign in on this PC first: npm run desktop:login\nIf GitHub CLI is missing, install it with: winget install --id GitHub.cli --exact');
   }
   const repo = JSON.parse((await github('api', `repos/${releaseRepository}`)).stdout);
-  if (repo.full_name !== releaseRepository || repo.private || !repo.default_branch) {
-    throw new Error('The downloads repository must be public and have an initial README commit.');
+  if (repo.full_name !== releaseRepository || !repo.private || !repo.default_branch) {
+    throw new Error('The release repository must remain private and have an initial branch commit.');
   }
   let tagExists = false;
   try {

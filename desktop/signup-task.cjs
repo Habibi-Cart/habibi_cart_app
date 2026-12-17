@@ -500,6 +500,421 @@ async function ensureSignupPython({ runtimeDir, signal, emitStatus } = {}) {
   );
 }
 
+const FP_CHROMIUM_VERSION = '148.0.7778.215';
+
+function normalizeCreatorBrowserType(raw) {
+  return String(raw || '').trim().toLowerCase() === 'fpchromium' ? 'fpchromium' : 'camoucat';
+}
+
+function fpChromiumInstallRoot() {
+  if (process.platform === 'win32') {
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(base, 'Build-A-Habibi', 'fingerprint-chromium', FP_CHROMIUM_VERSION);
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'Build-A-Habibi', 'fingerprint-chromium', FP_CHROMIUM_VERSION);
+  }
+  return path.join(os.homedir(), '.local', 'share', 'Build-A-Habibi', 'fingerprint-chromium', FP_CHROMIUM_VERSION);
+}
+
+async function findFpChromiumExecutable(installRoot) {
+  if (!existsSync(installRoot)) return null;
+  if (process.platform === 'win32') {
+    const direct = path.join(installRoot, `ungoogled-chromium_${FP_CHROMIUM_VERSION}-1.1_windows_x64`, 'chrome.exe');
+    if (existsSync(direct)) return direct;
+    const rootExe = path.join(installRoot, 'chrome.exe');
+    if (existsSync(rootExe)) return rootExe;
+    try {
+      for (const entry of await readdir(installRoot, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          const nested = path.join(installRoot, entry.name, 'chrome.exe');
+          if (existsSync(nested)) return nested;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+  if (process.platform === 'darwin') {
+    const direct = path.join(installRoot, 'Chromium.app', 'Contents', 'MacOS', 'Chromium');
+    if (existsSync(direct)) return direct;
+    try {
+      for (const entry of await readdir(installRoot, { withFileTypes: true })) {
+        if (entry.isDirectory() && entry.name.endsWith('.app')) {
+          const macBin = path.join(installRoot, entry.name, 'Contents', 'MacOS', 'Chromium');
+          if (existsSync(macBin)) return macBin;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+  const directLinux = path.join(installRoot, `ungoogled-chromium-${FP_CHROMIUM_VERSION}-1-x86_64_linux`, 'chrome');
+  if (existsSync(directLinux)) return directLinux;
+  try {
+    for (const entry of await readdir(installRoot, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        const nested = path.join(installRoot, entry.name, 'chrome');
+        if (existsSync(nested)) return nested;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function hasPatchrightReady(pythonExe, signal) {
+  try {
+    const res = await runProcess(pythonExe, [
+      '-c',
+      'import patchright, camoucore.geolocation; print("READY")'
+    ], { signal });
+    return res.code === 0 && res.stdout.includes('READY');
+  } catch {
+    return false;
+  }
+}
+
+async function ensureFingerprintChromiumBinary({ signal, emitStatus } = {}) {
+  const installRoot = fpChromiumInstallRoot();
+  const existing = await findFpChromiumExecutable(installRoot);
+  if (existing) return existing;
+
+  await mkdir(installRoot, { recursive: true });
+  if (emitStatus) {
+    emitStatus(
+      'setup_install',
+      `First-time setup: downloading Fingerprint-Chromium ${FP_CHROMIUM_VERSION} (runs once)...`
+    );
+  }
+
+  if (process.platform === 'win32') {
+    const url = `https://github.com/adryfish/fingerprint-chromium/releases/download/${FP_CHROMIUM_VERSION}/ungoogled-chromium_${FP_CHROMIUM_VERSION}-1.1_windows_x64.zip`;
+    const zipPath = path.join(installRoot, `fp-chromium-${randomUUID()}.zip`);
+    try {
+      const dl = await runProcess('curl.exe', ['-L', '--fail', '-sS', '-o', zipPath, url], { signal });
+      if (dl.code !== 0) {
+        throw new Error(dl.stderr?.trim() || `curl exited with code ${dl.code}`);
+      }
+      const ex = await runProcess('tar.exe', ['-xf', zipPath, '-C', installRoot], { signal });
+      if (ex.code !== 0) {
+        throw new Error(ex.stderr?.trim() || `tar extraction exited with code ${ex.code}`);
+      }
+    } finally {
+      await rm(zipPath, { force: true }).catch(() => {});
+    }
+  } else if (process.platform === 'darwin') {
+    const url = `https://github.com/adryfish/fingerprint-chromium/releases/download/${FP_CHROMIUM_VERSION}/ungoogled-chromium_${FP_CHROMIUM_VERSION}-1.1_macos.dmg`;
+    const dmgPath = path.join(installRoot, `fp-chromium-${randomUUID()}.dmg`);
+    const mountDir = path.join(os.tmpdir(), `habibi-fpchromium-mnt-${randomUUID()}`);
+    await mkdir(mountDir, { recursive: true });
+    let attached = false;
+    try {
+      const dl = await runProcess('curl', ['-L', '--fail', '-sS', '-o', dmgPath, url], { signal });
+      if (dl.code !== 0) {
+        throw new Error(dl.stderr?.trim() || `curl exited with code ${dl.code}`);
+      }
+      const att = await runProcess('hdiutil', ['attach', '-nobrowse', '-readonly', '-mountpoint', mountDir, dmgPath], { signal });
+      if (att.code !== 0) {
+        throw new Error(att.stderr?.trim() || `hdiutil attach exited with code ${att.code}`);
+      }
+      attached = true;
+      const entries = await readdir(mountDir);
+      const appName = entries.find(name => name.endsWith('.app'));
+      if (!appName) {
+        throw new Error('Could not locate Chromium.app inside the downloaded macOS DMG.');
+      }
+      const targetApp = path.join(installRoot, 'Chromium.app');
+      await rm(targetApp, { recursive: true, force: true }).catch(() => {});
+      const cpRes = await runProcess('cp', ['-R', path.join(mountDir, appName), targetApp], { signal });
+      if (cpRes.code !== 0) {
+        throw new Error(cpRes.stderr?.trim() || `cp exited with code ${cpRes.code}`);
+      }
+      await runProcess('xattr', ['-cr', targetApp], { signal }).catch(() => {});
+    } finally {
+      if (attached) {
+        await runProcess('hdiutil', ['detach', mountDir, '-force']).catch(() => {});
+      }
+      await rm(mountDir, { recursive: true, force: true }).catch(() => {});
+      await rm(dmgPath, { force: true }).catch(() => {});
+    }
+  } else {
+    const url = `https://github.com/adryfish/fingerprint-chromium/releases/download/${FP_CHROMIUM_VERSION}/ungoogled-chromium-${FP_CHROMIUM_VERSION}-1-x86_64_linux.tar.xz`;
+    const tarPath = path.join(installRoot, `fp-chromium-${randomUUID()}.tar.xz`);
+    try {
+      const dl = await runProcess('curl', ['-L', '--fail', '-sS', '-o', tarPath, url], { signal });
+      if (dl.code !== 0) {
+        throw new Error(dl.stderr?.trim() || `curl exited with code ${dl.code}`);
+      }
+      const ex = await runProcess('tar', ['-xf', tarPath, '-C', installRoot], { signal });
+      if (ex.code !== 0) {
+        throw new Error(ex.stderr?.trim() || `tar extraction exited with code ${ex.code}`);
+      }
+    } finally {
+      await rm(tarPath, { force: true }).catch(() => {});
+    }
+  }
+
+  const verified = await findFpChromiumExecutable(installRoot);
+  if (!verified) {
+    throw new Error('Fingerprint-Chromium finished downloading, but the browser executable could not be found.');
+  }
+  return verified;
+}
+
+async function ensureCreatorBrowserRuntime({ browserType = 'camoucat', runtimeDir, signal, emitStatus } = {}) {
+  const normalizedType = normalizeCreatorBrowserType(browserType);
+  const base = await ensureCamoucatPython({ runtimeDir, signal, emitStatus });
+  if (normalizedType !== 'fpchromium') {
+    return { ...base, browserType: 'camoucat', fpChromiumExecutablePath: null };
+  }
+  const targetDir = runtimeDir || path.join(os.tmpdir(), 'habibi-signup-runtime');
+  return runWithSetupMutex(
+    targetDir,
+    'fpchromium',
+    { signal, emitStatus },
+    async ({ signal: sharedSignal, emitStatus: sharedEmit }) => {
+      if (!(await hasPatchrightReady(base.pythonExe, sharedSignal))) {
+        if (sharedEmit) {
+          sharedEmit('setup_install', 'First-time setup: installing Patchright driver for Fingerprint-Chromium (runs once)...');
+        }
+        const pipRes = await runProcess(base.pythonExe, [
+          '-m', 'pip', 'install', '--upgrade', '--no-input', '--quiet', '--disable-pip-version-check', 'patchright'
+        ], { signal: sharedSignal });
+        if (pipRes.code !== 0 || !(await hasPatchrightReady(base.pythonExe, sharedSignal))) {
+          throw new Error(`Could not install Patchright driver: ${pipRes.stderr?.trim() || `exit ${pipRes.code}`}`);
+        }
+      }
+      const exePath = await ensureFingerprintChromiumBinary({ signal: sharedSignal, emitStatus: sharedEmit });
+      return {
+        pythonExe: base.pythonExe,
+        moduleName: 'fpchromium',
+        browserType: 'fpchromium',
+        fpChromiumExecutablePath: exePath
+      };
+    }
+  );
+}
+
+async function probeCompatibleCamoucatPython(candidate, signal) {
+  try {
+    const res = await runProcess(candidate.cmd, [
+      ...candidate.args,
+      '-c',
+      'import sys; sys.exit(1) if (sys.version_info < (3, 10) or sys.version_info >= (3, 15)) else print(sys.executable)'
+    ], { signal });
+    if (res.code === 0 && res.stdout.trim()) {
+      return res.stdout.trim().split(/\r?\n/)[0].trim();
+    }
+  } catch {
+    // candidate unavailable
+  }
+  return null;
+}
+
+async function hasCamoucatReady(pythonExe, signal) {
+  try {
+    const res = await runProcess(pythonExe, [
+      '-c',
+      'import os; from camoucat.pkgman import camoucat_path; p = str(camoucat_path()); print("READY" if p and os.path.exists(p) else "FETCH")'
+    ], { signal });
+    if (res.code === 0 && res.stdout.includes('READY')) return 'ready';
+    if (res.code === 0 && res.stdout.includes('FETCH')) return 'fetch';
+  } catch {
+    // module missing
+  }
+  try {
+    const modRes = await runProcess(pythonExe, ['-c', 'import camoucat; print("INSTALLED")'], { signal });
+    if (modRes.code === 0 && modRes.stdout.includes('INSTALLED')) return 'fetch';
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+// Camoucat (a current Firefox + fpgen fingerprint) needs Python <3.15, so it lives in its
+// own venv on Windows & macOS (set up once automatically).
+function legacyCamoucatVenvDir() {
+  if (process.platform !== 'win32') return null;
+  const base = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  return path.join(base, 'Build-A-Habibi', 'camoucat-venv');
+}
+
+function camoucatPythonPath() {
+  const dir = legacyCamoucatVenvDir();
+  return dir ? path.join(dir, 'Scripts', 'python.exe') : null;
+}
+
+async function listCamoucatPythonCandidates(targetDir) {
+  const candidates = [];
+  const isWin = process.platform === 'win32';
+  const legacyExe = camoucatPythonPath();
+  if (legacyExe && existsSync(legacyExe)) {
+    candidates.push({ cmd: legacyExe, args: [], isVenv: true });
+  }
+  const managedExe = path.join(targetDir, 'camoucat-venv', isWin ? 'Scripts/python.exe' : 'bin/python');
+  if (existsSync(managedExe)) {
+    candidates.push({ cmd: managedExe, args: [], isVenv: true });
+  }
+  if (isWin) {
+    for (const ver of ['-3.12', '-3.13', '-3.11', '-3.14', '-3.10']) {
+      candidates.push({ cmd: 'py', args: [ver] });
+    }
+    const localPyRoot = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData/Local'), 'Programs/Python');
+    if (existsSync(localPyRoot)) {
+      try {
+        const dirs = (await readdir(localPyRoot)).filter(name => /^Python3\d+$/i.test(name)).sort().reverse();
+        for (const dir of dirs) {
+          const exe = path.join(localPyRoot, dir, 'python.exe');
+          if (existsSync(exe)) candidates.push({ cmd: exe, args: [] });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    candidates.push({ cmd: 'py', args: ['-3'] });
+    candidates.push({ cmd: 'python', args: [] });
+  } else {
+    for (const brewVer of ['3.12', '3.13', '3.11']) {
+      candidates.push({ cmd: `/opt/homebrew/opt/python@${brewVer}/bin/python${brewVer}`, args: [] });
+      candidates.push({ cmd: `/usr/local/opt/python@${brewVer}/bin/python${brewVer}`, args: [] });
+    }
+    candidates.push({ cmd: '/opt/homebrew/bin/python3', args: [] });
+    candidates.push({ cmd: '/usr/local/bin/python3', args: [] });
+    candidates.push({ cmd: 'python3', args: [] });
+    candidates.push({ cmd: '/Library/Frameworks/Python.framework/Versions/Current/bin/python3', args: [] });
+    candidates.push({ cmd: '/usr/bin/python3', args: [] });
+  }
+  return candidates;
+}
+
+async function ensureCamoucatPython({ runtimeDir, signal, emitStatus } = {}) {
+  const targetDir = runtimeDir || path.join(os.tmpdir(), 'habibi-signup-runtime');
+  return runWithSetupMutex(
+    targetDir,
+    'camoucat',
+    { signal, emitStatus },
+    ({ signal: sharedSignal, emitStatus: sharedEmit }) =>
+      ensureCamoucatPythonUnlocked({
+        runtimeDir: targetDir,
+        signal: sharedSignal,
+        emitStatus: sharedEmit
+      })
+  );
+}
+
+async function ensureCamoucatPythonUnlocked({ runtimeDir, signal, emitStatus }) {
+  const isWin = process.platform === 'win32';
+  const legacyExe = camoucatPythonPath();
+  const useLegacyVenv = Boolean(legacyExe && existsSync(legacyExe));
+  const venvDir = useLegacyVenv
+    ? legacyCamoucatVenvDir()
+    : path.join(runtimeDir, 'camoucat-venv');
+  const venvPython = useLegacyVenv
+    ? legacyExe
+    : path.join(venvDir, isWin ? 'Scripts/python.exe' : 'bin/python');
+
+  if (existsSync(venvPython)) {
+    const state = await hasCamoucatReady(venvPython, signal);
+    if (state === 'ready') {
+      return { pythonExe: venvPython, moduleName: 'camoucat' };
+    }
+    if (state === 'fetch') {
+      if (emitStatus) emitStatus('setup_install', 'First-time setup: downloading Camoucat Firefox browser (runs once)...');
+      const fetchRes = await runProcess(venvPython, ['-m', 'camoucat', 'fetch'], { signal });
+      if (fetchRes.code !== 0) {
+        throw new Error(`Could not download Camoucat browser binary: ${fetchRes.stderr?.trim() || `exit ${fetchRes.code}`}`);
+      }
+      return { pythonExe: venvPython, moduleName: 'camoucat' };
+    }
+  }
+
+  let basePython = existsSync(venvPython) ? venvPython : null;
+  if (!basePython) {
+    for (const candidate of await listCamoucatPythonCandidates(runtimeDir)) {
+      if (signal?.aborted) throw new Error('Task was cancelled.');
+      const resolvedExe = await probeCompatibleCamoucatPython(candidate, signal);
+      if (resolvedExe) {
+        basePython = resolvedExe;
+        break;
+      }
+    }
+  }
+
+  if (!basePython) {
+    if (isWin) {
+      if (emitStatus) emitStatus('setup_runtime', 'First-time setup: installing Python 3.12 runtime (runs once)...');
+      const installRes = await runProcess('winget', [
+        'install',
+        '--id', 'Python.Python.3.12',
+        '--exact',
+        '--silent',
+        '--accept-package-agreements',
+        '--accept-source-agreements'
+      ], { signal }).catch(err => ({ code: -1, stderr: err.message, stdout: '' }));
+      if (installRes.code === 0) {
+        for (const candidate of await listCamoucatPythonCandidates(runtimeDir)) {
+          const resolvedExe = await probeCompatibleCamoucatPython(candidate, signal);
+          if (resolvedExe) {
+            basePython = resolvedExe;
+            break;
+          }
+        }
+      }
+    } else if (process.platform === 'darwin') {
+      const brewPath = existsSync('/opt/homebrew/bin/brew') ? '/opt/homebrew/bin/brew'
+        : existsSync('/usr/local/bin/brew') ? '/usr/local/bin/brew' : null;
+      if (brewPath) {
+        if (emitStatus) emitStatus('setup_runtime', 'First-time setup: installing Python 3.12 runtime (runs once)...');
+        const brewRes = await runProcess(brewPath, ['install', 'python@3.12'], { signal })
+          .catch(err => ({ code: -1, stderr: err.message, stdout: '' }));
+        if (brewRes.code === 0) {
+          for (const candidate of await listCamoucatPythonCandidates(runtimeDir)) {
+            const resolvedExe = await probeCompatibleCamoucatPython(candidate, signal);
+            if (resolvedExe) {
+              basePython = resolvedExe;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!basePython) {
+      throw new Error('Compatible Python (3.10–3.14) could not be found or installed automatically. Install Python 3.12 and retry.');
+    }
+  }
+
+  await mkdir(runtimeDir, { recursive: true });
+  if (!existsSync(venvPython)) {
+    if (emitStatus) emitStatus('setup_runtime', 'First-time setup: creating Camoucat Python environment (runs once)...');
+    const venvRes = await runProcess(basePython, ['-m', 'venv', venvDir], { signal });
+    if (venvRes.code !== 0 || !existsSync(venvPython)) {
+      throw new Error(`Could not prepare Camoucat Python environment: ${venvRes.stderr?.trim() || `exit ${venvRes.code}`}`);
+    }
+  }
+
+  if (emitStatus) emitStatus('setup_install', 'First-time setup: installing Camoucat (Firefox) package (runs once)...');
+  const pipRes = await runProcess(venvPython, [
+    '-m', 'pip', 'install', '--upgrade', '--no-input', '--quiet', '--disable-pip-version-check', 'camoucat[geoip]'
+  ], { signal });
+  if (pipRes.code !== 0) {
+    throw new Error(`Could not install Camoucat automatically: ${pipRes.stderr?.trim() || `exit ${pipRes.code}`}`);
+  }
+  const camoState = await hasCamoucatReady(venvPython, signal);
+  if (camoState !== 'ready') {
+    if (emitStatus) emitStatus('setup_install', 'First-time setup: downloading Camoucat Firefox browser (runs once)...');
+    const fetchRes = await runProcess(venvPython, ['-m', 'camoucat', 'fetch'], { signal });
+    if (fetchRes.code !== 0 || (await hasCamoucatReady(venvPython, signal)) !== 'ready') {
+      throw new Error(`Could not download Camoucat browser binary: ${fetchRes.stderr?.trim() || `exit ${fetchRes.code}`}`);
+    }
+  }
+  if (emitStatus) emitStatus('setup_ready', 'Camoucat runtime ready.');
+  return { pythonExe: venvPython, moduleName: 'camoucat' };
+}
+
 async function ensureSignupPythonUnlocked({ runtimeDir, signal, emitStatus }) {
   const isWin = process.platform === 'win32';
   const targetDir = runtimeDir || path.join(os.tmpdir(), 'habibi-signup-runtime');
@@ -708,9 +1123,24 @@ function runSignupTask({ task, imap, runtimeDir, signal, onStatus, onRegisterCon
       if (existsSync(resPath)) scriptPath = resPath;
     }
 
+    const browserType = normalizeCreatorBrowserType(task.browserType);
+
+    let pythonExe;
+    let fpChromiumExecutablePath = null;
+    try {
+      const resolved = await ensureCreatorBrowserRuntime({ browserType, runtimeDir, signal, emitStatus });
+      pythonExe = resolved.pythonExe;
+      fpChromiumExecutablePath = resolved.fpChromiumExecutablePath || null;
+    } catch (setupErr) {
+      reject(setupErr);
+      return;
+    }
+
     const config = {
       taskId: task.id,
       slotIndex: Number.isInteger(task.slotIndex) ? Math.max(0, task.slotIndex) : 0,
+      browserType,
+      fpChromiumExecutablePath,
       firstName: task.firstName,
       lastName: task.lastName,
       handle: task.handle,
@@ -750,15 +1180,6 @@ function runSignupTask({ task, imap, runtimeDir, signal, onStatus, onRegisterCon
     };
 
     void pruneStaleDiagnostics({ runtimeDir }).catch(() => {});
-
-    let pythonExe;
-    try {
-      const resolved = await ensureSignupPython({ runtimeDir, signal, emitStatus });
-      pythonExe = resolved.pythonExe;
-    } catch (setupErr) {
-      reject(setupErr);
-      return;
-    }
 
     const cleanUp = async () => {
       try {
@@ -904,6 +1325,10 @@ function runSignupTask({ task, imap, runtimeDir, signal, onStatus, onRegisterCon
 module.exports = {
   runSignupTask,
   ensureSignupPython,
+  ensureCamoucatPython,
+  ensureCreatorBrowserRuntime,
+  ensureFingerprintChromiumBinary,
+  normalizeCreatorBrowserType,
   ensureLoginChromiumPython,
   runWithSetupMutex,
   killProcessTree,

@@ -231,7 +231,28 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
   const proxyPath = join(dirname(storePath), 'email-proxies.enc');
   const bridgePath = join(dirname(storePath), 'email-bridge.enc');
   const creatorSecretsPath = join(dirname(storePath), 'creator-secrets.enc');
-  const signupSlotCap = Math.max(1, Math.min(4, Number.isFinite(Number(maxConcurrentSignupTasks)) ? Math.trunc(Number(maxConcurrentSignupTasks)) : 2));
+  const perIntegrationSlotCap = Math.max(
+    1,
+    Number.isFinite(Number(maxConcurrentSignupTasks)) && Number(maxConcurrentSignupTasks) > 0
+      ? Math.trunc(Number(maxConcurrentSignupTasks))
+      : 2
+  );
+
+  function resolveSignupScope(rawTask) {
+    if (rawTask?.provider === 'icloud-hme') return 'icloud';
+    const raw = String(rawTask?.retailer || rawTask?.scope || rawTask?.provider || '').trim().toLowerCase();
+    if (!raw || raw === 'email' || raw === 'outlook') return 'outlook';
+    if (raw === 'icloud-hme' || raw === 'apple') return 'icloud';
+    return raw;
+  }
+
+  function countActiveTasksForScope(scopeKey) {
+    let count = 0;
+    for (const active of activeSignupTasks.values()) {
+      if (active?.scope === scopeKey) count += 1;
+    }
+    return count;
+  }
   let queue = Promise.resolve();
   let connecting;
   let mailboxConsent;
@@ -366,11 +387,14 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
     return writeEncrypted(proxyPath, settings);
   };
 
-  function activeProxyIds() {
+  function activeProxyIds(scopeKey) {
     const ids = new Set();
-    if (connecting?.proxyId) ids.add(connecting.proxyId);
-    if (mailboxConsent?.assignedProxyId) ids.add(mailboxConsent.assignedProxyId);
+    if (!scopeKey) {
+      if (connecting?.proxyId) ids.add(connecting.proxyId);
+      if (mailboxConsent?.assignedProxyId) ids.add(mailboxConsent.assignedProxyId);
+    }
     for (const active of activeSignupTasks.values()) {
+      if (scopeKey && active?.scope !== scopeKey) continue;
       if (active?.proxyId) ids.add(active.proxyId);
     }
     return ids;
@@ -380,24 +404,48 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
     return typeof line === 'string' ? line.trim().toLowerCase() : '';
   }
 
-  function activeProxyLines() {
+  function activeProxyLines(scopeKey) {
     const lines = new Set();
     for (const active of activeSignupTasks.values()) {
+      if (scopeKey && active?.scope !== scopeKey) continue;
       const key = normalizeProxyLineKey(active?.proxyLine);
       if (key) lines.add(key);
     }
     return lines;
   }
 
-  function allocateSignupSlot(requestedSlot) {
+  // The /24 subnet (a.b.c) of a proxy line, or null when it is not a dotted IPv4 host.
+  // Two browser slots on the same /24 read as one bot-farm burst to Microsoft's risk gate, so
+  // concurrent signups must be spread across distinct /24 subnets, not just distinct lines.
+  function proxySlash24(line) {
+    const parsed = parseProxy(typeof line === 'string' ? line.trim() : '');
+    if (!parsed) return null;
+    const match = String(parsed.server || '').match(/^[a-z0-9]+:\/\/([^:]+):\d+$/i);
+    const host = match ? match[1] : '';
+    const parts = host.split('.');
+    if (parts.length !== 4 || parts.some(part => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return null;
+    return `${parts[0]}.${parts[1]}.${parts[2]}`;
+  }
+
+  function activeProxySlash24(scopeKey) {
+    const subnets = new Set();
+    for (const active of activeSignupTasks.values()) {
+      if (scopeKey && active?.scope !== scopeKey) continue;
+      const slash24 = proxySlash24(active?.proxyLine);
+      if (slash24) subnets.add(slash24);
+    }
+    return subnets;
+  }
+
+  function allocateSignupSlot(scopeKey, requestedSlot) {
     const usedSlots = new Set();
     for (const active of activeSignupTasks.values()) {
-      if (Number.isInteger(active?.slotIndex)) usedSlots.add(active.slotIndex);
+      if (active?.scope === scopeKey && Number.isInteger(active?.slotIndex)) usedSlots.add(active.slotIndex);
     }
-    if (Number.isInteger(requestedSlot) && requestedSlot >= 0 && requestedSlot < signupSlotCap && !usedSlots.has(requestedSlot)) {
+    if (Number.isInteger(requestedSlot) && requestedSlot >= 0 && requestedSlot < perIntegrationSlotCap && !usedSlots.has(requestedSlot)) {
       return requestedSlot;
     }
-    for (let i = 0; i < signupSlotCap; i++) {
+    for (let i = 0; i < perIntegrationSlotCap; i++) {
       if (!usedSlots.has(i)) return i;
     }
     return -1;
@@ -1335,16 +1383,18 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       const task = input?.task;
       if (!task || !task.id) throw new OutlookError('Invalid task.');
       if (activeSignupTasks.has(task.id)) throw new OutlookError('This task is already running.');
-      if (activeSignupTasks.size >= signupSlotCap) {
+      const taskScope = resolveSignupScope(task);
+      const scopeActiveCount = countActiveTasksForScope(taskScope);
+      if (scopeActiveCount >= perIntegrationSlotCap) {
         throw new OutlookError(
-          signupSlotCap === 1
+          perIntegrationSlotCap === 1
             ? 'Another browser task is already running. Wait for it to finish or stop it first.'
-            : `All ${signupSlotCap} browser slots are currently running. Wait for a slot to finish or stop one first.`
+            : `All ${perIntegrationSlotCap} browser slots are currently running for ${taskScope}. Wait for a slot to finish or stop one first.`
         );
       }
-      const slotIndex = allocateSignupSlot(Number.isInteger(task.slotIndex) ? task.slotIndex : -1);
+      const slotIndex = allocateSignupSlot(taskScope, Number.isInteger(task.slotIndex) ? task.slotIndex : -1);
       if (slotIndex < 0) {
-        throw new OutlookError(`All ${signupSlotCap} browser slots are currently busy.`);
+        throw new OutlookError(`All ${perIntegrationSlotCap} browser slots are currently busy for ${taskScope}.`);
       }
 
       let imap = null;
@@ -1645,8 +1695,11 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
       const progressState = { terminalReported: false };
       let activeProxyId;
       let launchProxy = typeof task.proxy === 'string' && task.proxy.trim() ? task.proxy.trim() : undefined;
-      const usedProxyIds = activeProxyIds();
-      const usedProxyLines = activeProxyLines();
+      const scopeUsedProxyIds = activeProxyIds(taskScope);
+      const scopeUsedProxyLines = activeProxyLines(taskScope);
+      const scopeUsedProxySlash24 = activeProxySlash24(taskScope);
+      const allUsedProxyIds = activeProxyIds();
+      const allUsedProxyLines = activeProxyLines();
       if (launchProxy || task.proxyGroupId) {
         let pSettings = null;
         try {
@@ -1659,18 +1712,33 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         const scopedEntries = task.proxyGroupId
           ? entries.filter(entry => entry.groupId === task.proxyGroupId)
           : entries;
+        const pickUnusedProxyEntry = pool => {
+          // Strongest preference: a different /24 than every running slot in this scope AND not
+          // exactly in use anywhere. A same-/24 exit reads as one bot-farm burst to the risk gate.
+          const preferred = pool.find(entry => {
+            if (allUsedProxyIds.has(entry.id)) return false;
+            const formatted = formatProxyEntryLine(entry);
+            if (!formatted) return false;
+            const slash24 = proxySlash24(formatted);
+            if (slash24 && scopeUsedProxySlash24.has(slash24)) return false;
+            return !allUsedProxyLines.has(normalizeProxyLineKey(formatted));
+          });
+          if (preferred) return preferred;
+          return pool.find(entry => {
+            if (scopeUsedProxyIds.has(entry.id)) return false;
+            const formatted = formatProxyEntryLine(entry);
+            return formatted && !scopeUsedProxyLines.has(normalizeProxyLineKey(formatted));
+          });
+        };
         if (launchProxy) {
           const matched = findMatchingGroupProxy(scopedEntries, launchProxy) || findMatchingGroupProxy(entries, launchProxy);
           activeProxyId = matched?.id;
           const lineKey = normalizeProxyLineKey(launchProxy);
-          const collides = (activeProxyId && usedProxyIds.has(activeProxyId)) || (lineKey && usedProxyLines.has(lineKey));
+          const launchSlash24 = proxySlash24(launchProxy);
+          const collides = (activeProxyId && scopeUsedProxyIds.has(activeProxyId)) || (lineKey && scopeUsedProxyLines.has(lineKey)) || (launchSlash24 && scopeUsedProxySlash24.has(launchSlash24));
           if (collides) {
             const candidatePool = task.proxyGroupId ? scopedEntries : [];
-            const alternate = candidatePool.find(entry => {
-              if (usedProxyIds.has(entry.id)) return false;
-              const formatted = formatProxyEntryLine(entry);
-              return formatted && !usedProxyLines.has(normalizeProxyLineKey(formatted));
-            });
+            const alternate = pickUnusedProxyEntry(candidatePool);
             if (alternate) {
               const previousProxy = launchProxy;
               launchProxy = formatProxyEntryLine(alternate);
@@ -1707,15 +1775,11 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
             }
           }
         } else if (task.proxyGroupId && scopedEntries.length) {
-          const available = scopedEntries.find(entry => {
-            if (usedProxyIds.has(entry.id)) return false;
-            const formatted = formatProxyEntryLine(entry);
-            return formatted && !usedProxyLines.has(normalizeProxyLineKey(formatted));
-          });
+          const available = pickUnusedProxyEntry(scopedEntries);
           if (available) {
             launchProxy = formatProxyEntryLine(available);
             activeProxyId = available.id;
-          } else if (activeSignupTasks.size > 0) {
+          } else if (scopeActiveCount > 0) {
             closeOtpServer();
             clearInterval(watchdog);
             throw new OutlookError('All proxies in the selected proxy group are currently in use by another running browser slot.');
@@ -1723,12 +1787,13 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
         }
       }
 
-      const launchTask = { ...task, slotIndex, ...(launchProxy !== undefined ? { proxy: launchProxy } : {}) };
+      const launchTask = { ...task, slotIndex, scope: taskScope, ...(launchProxy !== undefined ? { proxy: launchProxy } : {}) };
       let resolveExit;
       const exitPromise = new Promise(resolve => { resolveExit = resolve; });
       const activeEntry = {
         controller,
         slotIndex,
+        scope: taskScope,
         status: 'Starting browser...',
         accountCreated: false,
         closeOtpServer,
@@ -1754,7 +1819,8 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
           hasImap: Boolean(imap),
           hasOtpEndpoint: Boolean(otpEndpoint),
           hasSmsEndpoint: Boolean(smsEndpoint),
-          headless: task.headless
+          headless: task.headless,
+          browserType: task.browserType || 'camoucat'
         }
       });
 
@@ -1999,14 +2065,26 @@ function createOutlook({ storePath, safeStorage, smsService, openExternal, openL
     getGroupProxyLines: input => serialize(async () => {
       const groupId = typeof input === 'string' ? input : input?.groupId;
       const excludeActive = typeof input === 'object' && input !== null && input.excludeActive === true;
+      const scopeFilter = typeof input === 'object' && input !== null && typeof input.scope === 'string' && input.scope.trim()
+        ? resolveSignupScope({ scope: input.scope })
+        : undefined;
       const settings = await readProxies();
-      const usedIds = excludeActive ? activeProxyIds() : null;
-      const usedLines = excludeActive ? activeProxyLines() : null;
+      const usedIds = excludeActive ? activeProxyIds(scopeFilter) : null;
+      const usedLines = excludeActive ? activeProxyLines(scopeFilter) : null;
+      const usedSlash24 = excludeActive ? activeProxySlash24(scopeFilter) : null;
       const entries = (groupId ? settings.entries.filter(e => e.groupId === groupId) : settings.entries)
         .filter(e => !usedIds || !usedIds.has(e.id));
       return entries
         .map(formatProxyEntryLine)
-        .filter(line => Boolean(line) && (!usedLines || !usedLines.has(normalizeProxyLineKey(line))));
+        .filter(line => {
+          if (!line) return false;
+          if (usedLines && usedLines.has(normalizeProxyLineKey(line))) return false;
+          if (usedSlash24) {
+            const slash24 = proxySlash24(line);
+            if (slash24 && usedSlash24.has(slash24)) return false;
+          }
+          return true;
+        });
     }),
     loadCreatorSecrets: () => serialize(async () => readCreatorSecretsStore()),
     saveCreatorSecrets: input => serialize(async () => {

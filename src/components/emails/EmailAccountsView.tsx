@@ -20,6 +20,7 @@ import { AccountCreationQueue } from './AccountCreationQueue';
 import { CreatorTestLoggerBar } from './CreatorTestLoggerBar';
 import { logCreatorEvent } from '../../utils/creatorTestLogger';
 import { EmailCreatorProviderIcon, resolvePreservedProxyFields } from './creationQueueShared';
+import { MAX_INTEGRATION_SLOTS, type IntegrationLiveCount } from '../../utils/creationSlotScheduler';
 import {
   hydrateIcloudHmeGroups,
   readIcloudHmeQueue,
@@ -85,13 +86,73 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
   const [accountQueue, setAccountQueue] = useState(readAccountCreationQueue);
   const [addingAccountTask, setAddingAccountTask] = useState(false);
   const [focusAccountGroupId, setFocusAccountGroupId] = useState('');
+  const [focusAccountRetailer, setFocusAccountRetailer] = useState<{ retailer: RetailerId; nonce: number } | null>(null);
   const [externalAccountRunRequest, setExternalAccountRunRequest] = useState<{ taskId: string; nonce: number } | null>(null);
   const [creatorOpened, setCreatorOpened] = useState(creator);
+  const [outlookLive, setOutlookLive] = useState({ runningCount: 0, queuedCount: 0 });
+  const [icloudLive, setIcloudLive] = useState({ runningCount: 0, queuedCount: 0 });
+  const [retailerLive, setRetailerLive] = useState<Record<RetailerId, { runningCount: number; queuedCount: number }>>(() => {
+    const initial = {} as Record<RetailerId, { runningCount: number; queuedCount: number }>;
+    for (const r of RETAILERS) initial[r.id] = { runningCount: 0, queuedCount: 0 };
+    return initial;
+  });
   const emailActiveStateRef = useRef({ runningCount: 0, queuedCount: 0 });
   const icloudActiveStateRef = useRef({ runningCount: 0, queuedCount: 0 });
   const accountActiveStateRef = useRef({ runningCount: 0, queuedCount: 0 });
   const creating = creator && managerTab === 'create';
   const creatingAccounts = creator && managerTab === 'accounts';
+
+  const integrationCounts = useMemo<IntegrationLiveCount[]>(() => {
+    const retailerShortLabel = (id: RetailerId, fallback: string) => {
+      if (id === 'pbandai') return 'P-Bandai';
+      if (id === 'pokemoncenter') return 'Pokémon';
+      if (id === 'riot') return 'Riot';
+      return fallback;
+    };
+    return [
+      {
+        id: 'outlook',
+        label: 'Outlook',
+        kind: 'email' as const,
+        runningCount: outlookLive.runningCount,
+        maxSlots: MAX_INTEGRATION_SLOTS,
+        queuedCount: outlookLive.queuedCount
+      },
+      {
+        id: 'icloud',
+        label: 'iCloud',
+        kind: 'email' as const,
+        runningCount: icloudLive.runningCount,
+        maxSlots: MAX_INTEGRATION_SLOTS,
+        queuedCount: icloudLive.queuedCount
+      },
+      ...RETAILERS.filter(r => r.enabled).map(r => ({
+        id: r.id,
+        label: retailerShortLabel(r.id, r.name),
+        kind: 'account' as const,
+        runningCount: retailerLive[r.id]?.runningCount ?? 0,
+        maxSlots: MAX_INTEGRATION_SLOTS,
+        queuedCount: retailerLive[r.id]?.queuedCount ?? 0
+      }))
+    ];
+  }, [outlookLive, icloudLive, retailerLive]);
+
+  const handleSelectIntegration = useCallback((id: string) => {
+    if (id === 'outlook') {
+      setManagerTab('create');
+      setEmailCreatorProvider('outlook');
+      return;
+    }
+    if (id === 'icloud' || id === 'apple') {
+      setManagerTab('create');
+      setEmailCreatorProvider('apple');
+      return;
+    }
+    if (RETAILERS.some(r => r.id === id && r.enabled)) {
+      setManagerTab('accounts');
+      setFocusAccountRetailer({ retailer: id as RetailerId, nonce: Date.now() });
+    }
+  }, []);
 
   useEffect(() => {
     if (creator) setCreatorOpened(true);
@@ -1484,10 +1545,11 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
                 </div>
                 <ul className="account-retailer-list">
                   {([
-                    { id: 'outlook' as const, label: 'Outlook', description: 'Create @outlook.com email accounts' },
-                    { id: 'apple' as const, label: 'Apple', description: 'Create iCloud+ Hide My Email aliases (5/hr)' }
+                    { id: 'outlook' as const, label: 'Outlook', description: 'Create @outlook.com email accounts', live: outlookLive },
+                    { id: 'apple' as const, label: 'Apple', description: 'Create iCloud+ Hide My Email aliases (5/hr)', live: icloudLive }
                   ]).map(provider => {
                     const isSelected = emailCreatorProvider === provider.id;
+                    const pActive = provider.live.runningCount > 0 || provider.live.queuedCount > 0;
                     return (
                       <li
                         key={provider.id}
@@ -1498,13 +1560,16 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
                           type="button"
                           className="account-retailer-button"
                           aria-current={isSelected ? 'true' : undefined}
-                          title={`${provider.label} — ${provider.description}`}
+                          title={`${provider.label} — ${provider.live.runningCount}/${MAX_INTEGRATION_SLOTS} slots running · ${provider.live.queuedCount} queued`}
                           onClick={() => setEmailCreatorProvider(provider.id)}
                         >
                           <span className="account-retailer-icon">
                             <EmailCreatorProviderIcon provider={provider.id} size={22} />
                           </span>
                           <span className="account-retailer-label">{provider.label}</span>
+                          <span className="account-retailer-live-count" data-active={pActive ? 'true' : undefined}>
+                            {provider.live.runningCount}/{MAX_INTEGRATION_SLOTS}{provider.live.queuedCount > 0 ? ` · ${provider.live.queuedCount}q` : ''}
+                          </span>
                         </button>
                       </li>
                     );
@@ -1547,8 +1612,13 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
                   }}
                   onActiveStateChange={state => {
                     emailActiveStateRef.current = state;
+                    setOutlookLive(prev =>
+                      prev.runningCount === state.runningCount && prev.queuedCount === state.queuedCount ? prev : state
+                    );
                     syncActiveTasksToDesktop();
-                  }}/>
+                  }}
+                  integrationCounts={integrationCounts}
+                  onSelectIntegration={handleSelectIntegration}/>
               </div>
 
               <div className={emailCreatorProvider === 'apple' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
@@ -1560,8 +1630,13 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
                   proxies={proxies}
                   onActiveStateChange={state => {
                     icloudActiveStateRef.current = state;
+                    setIcloudLive(prev =>
+                      prev.runningCount === state.runningCount && prev.queuedCount === state.queuedCount ? prev : state
+                    );
                     syncActiveTasksToDesktop();
                   }}
+                  integrationCounts={integrationCounts}
+                  onSelectIntegration={handleSelectIntegration}
                 />
               </div>
             </div>
@@ -1578,12 +1653,29 @@ function EmailAccounts({ api, orderVisit, onOpenLinkedOrder }: { api: EmailApi; 
               accounts={accounts}
               focusGroupId={focusAccountGroupId}
               onClearFocusGroup={() => setFocusAccountGroupId('')}
+              focusRetailer={focusAccountRetailer}
               externalRunRequest={externalAccountRunRequest}
               onClearExternalRun={() => setExternalAccountRunRequest(null)}
               onActiveStateChange={state => {
                 accountActiveStateRef.current = state;
                 syncActiveTasksToDesktop();
               }}
+              onRetailerCountsChange={counts => {
+                setRetailerLive(prev => {
+                  let same = true;
+                  for (const r of RETAILERS) {
+                    const a = prev[r.id];
+                    const b = counts[r.id];
+                    if (!a || !b || a.runningCount !== b.runningCount || a.queuedCount !== b.queuedCount) {
+                      same = false;
+                      break;
+                    }
+                  }
+                  return same ? prev : counts;
+                });
+              }}
+              integrationCounts={integrationCounts}
+              onSelectIntegration={handleSelectIntegration}
             />
           </div>
         </>

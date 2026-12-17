@@ -37,6 +37,7 @@ import {
   type IcloudHmeQueueState
 } from '../../utils/icloudHmeStorage';
 import {
+  CreationQueueSummaryBar,
   SaveToSavedEmailsDialog,
   SharedTaskLogsDialog,
   hideBrowserStorageKey,
@@ -44,9 +45,17 @@ import {
   maxStoredTaskLogs,
   proxyGroupDisplay,
   readInitialHideBrowser,
+  readInitialStaggerSeconds,
+  staggerOptions,
+  staggerStorageKey,
   taskDateFormat,
   type SharedLogEntry
 } from './creationQueueShared';
+import {
+  MAX_INTEGRATION_SLOTS,
+  type IntegrationLiveCount,
+  type ScheduledStartEntry
+} from '../../utils/creationSlotScheduler';
 import type { ProxySettings } from '../../types/desktop';
 import { logCreatorEvent } from '../../utils/creatorTestLogger';
 
@@ -64,7 +73,9 @@ export function IcloudHideMyEmailQueue({
   addingTask,
   onCloseTask,
   proxies,
-  onActiveStateChange
+  onActiveStateChange,
+  integrationCounts,
+  onSelectIntegration
 }: {
   queue: IcloudHmeQueueState;
   onQueueChange: (queue: IcloudHmeQueueState) => void;
@@ -72,6 +83,8 @@ export function IcloudHideMyEmailQueue({
   onCloseTask: () => void;
   proxies?: ProxySettings;
   onActiveStateChange?: (state: { runningCount: number; queuedCount: number }) => void;
+  integrationCounts?: readonly IntegrationLiveCount[];
+  onSelectIntegration?: (id: string) => void;
 }) {
   const [selectedGroupId, setSelectedGroupId] = useState(() => queue.groups[0]?.id ?? '');
   const [activeView, setActiveView] = useState<IcloudPaneView>('accounts');
@@ -90,12 +103,31 @@ export function IcloudHideMyEmailQueue({
   const [formProxyGroupId, setFormProxyGroupId] = useState('');
   const [formBusy, setFormBusy] = useState(false);
 
-  // Runtime state for running iCloud tasks (per-account slot tracking)
+  // Runtime state for running & queued iCloud tasks (2 slots shared across all iCloud groups)
   const [runningAccountIds, setRunningAccountIds] = useState<Set<string>>(() => new Set());
+  const runningAccountIdsRef = useRef<Set<string>>(runningAccountIds);
+  runningAccountIdsRef.current = runningAccountIds;
   const [runningSlotById, setRunningSlotById] = useState<Record<string, number>>({});
   const runningSlotByIdRef = useRef<Record<string, number>>({});
   runningSlotByIdRef.current = runningSlotById;
+  const [queuedAccountIds, setQueuedAccountIds] = useState<string[]>([]);
+  const queuedAccountIdsRef = useRef<string[]>(queuedAccountIds);
+  queuedAccountIdsRef.current = queuedAccountIds;
+  const [scheduledStarts, setScheduledStarts] = useState<Record<string, ScheduledStartEntry>>({});
+  const scheduledStartsRef = useRef<Record<string, ScheduledStartEntry>>(scheduledStarts);
+  scheduledStartsRef.current = scheduledStarts;
+  const staggerTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const nextLaunchAllowedAtRef = useRef<number>(0);
+  const [isQueueActive, setIsQueueActive] = useState(false);
+  const isQueueActiveRef = useRef(isQueueActive);
+  isQueueActiveRef.current = isQueueActive;
+  const [staggerSeconds, setStaggerSeconds] = useState<number>(readInitialStaggerSeconds);
+  const staggerSecondsRef = useRef(staggerSeconds);
+  staggerSecondsRef.current = staggerSeconds;
   const [hideBrowser, setHideBrowser] = useState<boolean>(readInitialHideBrowser);
+  const hideBrowserRef = useRef(hideBrowser);
+  hideBrowserRef.current = hideBrowser;
+  const [selectedAccountIds, setSelectedAccountIds] = useState<Set<string>>(() => new Set());
   const [statusMessages, setStatusMessages] = useState<Record<string, string>>({});
   const [statusStages, setStatusStages] = useState<Record<string, string>>({});
   const [taskLogs, setTaskLogs] = useState<Record<string, SharedLogEntry[]>>({});
@@ -144,18 +176,28 @@ export function IcloudHideMyEmailQueue({
   const onActiveStateChangeRef = useRef(onActiveStateChange);
   onActiveStateChangeRef.current = onActiveStateChange;
 
+  const scheduledEntries = Object.values(scheduledStarts).sort((a, b) => a.startAt - b.startAt);
+  const totalQueuedCount = queuedAccountIds.length + scheduledEntries.length;
+  const earliestScheduled = scheduledEntries[0] ?? null;
+  const staggerCountdown = earliestScheduled ? Math.max(1, Math.ceil((earliestScheduled.startAt - clockNow) / 1000)) : 0;
+
   useEffect(() => {
-    onActiveStateChangeRef.current?.({ runningCount: runningAccountIds.size, queuedCount: 0 });
-  }, [runningAccountIds.size]);
+    onActiveStateChangeRef.current?.({ runningCount: runningAccountIds.size, queuedCount: totalQueuedCount });
+  }, [runningAccountIds.size, totalQueuedCount]);
 
   useEffect(() => () => {
+    for (const timer of Object.values(staggerTimersRef.current)) {
+      clearTimeout(timer);
+    }
+    staggerTimersRef.current = {};
     onActiveStateChangeRef.current?.({ runningCount: 0, queuedCount: 0 });
   }, []);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setClockNow(Date.now()), 1000);
+    const intervalMs = Object.keys(scheduledStarts).length > 0 ? 500 : 1000;
+    const timer = window.setInterval(() => setClockNow(Date.now()), intervalMs);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [scheduledStarts]);
 
   const group = queue.groups.find(g => g.id === selectedGroupId) ?? queue.groups[0];
 
@@ -276,18 +318,16 @@ export function IcloudHideMyEmailQueue({
       }
 
       if (progress.status === 'stopped' || progress.status === 'failed' || progress.status === 'completed') {
-        setRunningAccountIds(prev => {
-          if (!prev.has(accountId)) return prev;
-          const next = new Set(prev);
-          next.delete(accountId);
-          return next;
-        });
-        setRunningSlotById(prev => {
-          if (!(accountId in prev)) return prev;
-          const next = { ...prev };
-          delete next[accountId];
-          return next;
-        });
+        const nextRunning = new Set(runningAccountIdsRef.current);
+        nextRunning.delete(accountId);
+        runningAccountIdsRef.current = nextRunning;
+        setRunningAccountIds(nextRunning);
+
+        const nextSlots = { ...runningSlotByIdRef.current };
+        delete nextSlots[accountId];
+        runningSlotByIdRef.current = nextSlots;
+        setRunningSlotById(nextSlots);
+
         dismissTwoFaPrompt(accountId);
         const msgLower = (progress.message || '').toLowerCase();
         const clearSession =
@@ -314,6 +354,9 @@ export function IcloudHideMyEmailQueue({
             : g
         );
         save(nextGroups);
+        if (progress.status !== 'stopped') {
+          notifySlotFreedAndPumpRef.current();
+        }
       }
     });
     return () => unsub?.();
@@ -426,26 +469,120 @@ export function IcloudHideMyEmailQueue({
     }
   }
 
-  async function handleStartAccount(account: IcloudConnectedAccount) {
-    if (runningAccountIds.has(account.id)) {
-      await handleStopAccount(account.id);
-      return;
+  function updateStaggerSeconds(nextSec: number) {
+    const clamped = Math.max(0, Math.min(300, Math.round(nextSec)));
+    setStaggerSeconds(clamped);
+    staggerSecondsRef.current = clamped;
+    try {
+      localStorage.setItem(staggerStorageKey, String(clamped));
+    } catch {
+      // ignore
     }
+  }
+
+  function setScheduledStartEntry(accountId: string, entry: ScheduledStartEntry | null) {
+    const next = { ...scheduledStartsRef.current };
+    if (entry) next[accountId] = entry;
+    else delete next[accountId];
+    scheduledStartsRef.current = next;
+    setScheduledStarts(next);
+  }
+
+  function clearScheduledStartFor(accountId: string) {
+    const timer = staggerTimersRef.current[accountId];
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      delete staggerTimersRef.current[accountId];
+    }
+    if (scheduledStartsRef.current[accountId]) {
+      setScheduledStartEntry(accountId, null);
+    }
+  }
+
+  function clearAllScheduledStarts() {
+    for (const [accountId, timer] of Object.entries(staggerTimersRef.current)) {
+      clearTimeout(timer);
+      delete staggerTimersRef.current[accountId];
+    }
+    nextLaunchAllowedAtRef.current = 0;
+    if (Object.keys(scheduledStartsRef.current).length > 0) {
+      scheduledStartsRef.current = {};
+      setScheduledStarts({});
+    }
+  }
+
+  function allocateFreeIcloudSlot(preferredSlot?: number): number | null {
+    const used = new Set<number>([
+      ...Object.values(runningSlotByIdRef.current),
+      ...Object.values(scheduledStartsRef.current).map(s => s.slotIndex)
+    ]);
+    if (
+      typeof preferredSlot === 'number' &&
+      preferredSlot >= 0 &&
+      preferredSlot < MAX_INTEGRATION_SLOTS &&
+      !used.has(preferredSlot)
+    ) {
+      return preferredSlot;
+    }
+    for (let i = 0; i < MAX_INTEGRATION_SLOTS; i++) {
+      if (!used.has(i)) return i;
+    }
+    return null;
+  }
+
+  async function launchSingleAccount(account: IcloudConnectedAccount, preferredSlot?: number) {
+    if (runningAccountIdsRef.current.has(account.id)) return;
     if (!window.desktopApp?.outlook?.startSignupTask) {
       showToast('Apple Hide My Email tasks require the desktop app.');
       return;
     }
 
+    const usedWithoutSelf = new Set<number>([
+      ...Object.values(runningSlotByIdRef.current),
+      ...Object.values(scheduledStartsRef.current)
+        .filter(s => s.taskId !== account.id)
+        .map(s => s.slotIndex)
+    ]);
+    let slotIndex: number | null = null;
+    if (
+      typeof preferredSlot === 'number' &&
+      preferredSlot >= 0 &&
+      preferredSlot < MAX_INTEGRATION_SLOTS &&
+      !usedWithoutSelf.has(preferredSlot)
+    ) {
+      slotIndex = preferredSlot;
+    } else {
+      for (let i = 0; i < MAX_INTEGRATION_SLOTS; i++) {
+        if (!usedWithoutSelf.has(i)) {
+          slotIndex = i;
+          break;
+        }
+      }
+    }
+    if (slotIndex === null) {
+      showToast(`Both iCloud browser slots (${MAX_INTEGRATION_SLOTS}) are busy.`);
+      return;
+    }
+
+    // Reserve the slot synchronously before async proxy lookup
+    const nextRunning = new Set(runningAccountIdsRef.current);
+    nextRunning.add(account.id);
+    runningAccountIdsRef.current = nextRunning;
+    setRunningAccountIds(nextRunning);
+    const nextSlots = { ...runningSlotByIdRef.current, [account.id]: slotIndex };
+    runningSlotByIdRef.current = nextSlots;
+    setRunningSlotById(nextSlots);
+
     const activeProxySet = new Set(
       queueRef.current.groups
         .flatMap(g => g.accounts)
-        .filter(a => a.id !== account.id && runningAccountIds.has(a.id) && a.proxy?.trim())
+        .filter(a => a.id !== account.id && runningAccountIdsRef.current.has(a.id) && a.proxy?.trim())
         .map(a => a.proxy!.trim())
     );
     let launchProxy = account.proxy?.trim() || undefined;
     const proxyCollides = Boolean(launchProxy && activeProxySet.has(launchProxy));
     if (account.proxyGroupId && (!launchProxy || proxyCollides)) {
-      const pool = await loadProxyPoolForGroup(account.proxyGroupId, proxies, { excludeActive: true });
+      const pool = await loadProxyPoolForGroup(account.proxyGroupId, proxies, { excludeActive: true, scope: 'icloud' });
       const available = pool.filter(line => !activeProxySet.has(line.trim()));
       const candidates = available.length > 0 ? available : pool;
       if (candidates.length > 0) {
@@ -453,18 +590,13 @@ export function IcloudHideMyEmailQueue({
       }
     }
 
-    const usedSlots = new Set(Object.values(runningSlotByIdRef.current));
-    const slotIndex = usedSlots.has(0) ? (usedSlots.has(1) ? 0 : 1) : 0;
-
     const recentTimestamps = pruneHourlyTimestamps(account.createdTimestamps);
     setTaskLogs(prev => ({ ...prev, [account.id]: [] }));
     taskLogsRef.current = { ...taskLogsRef.current, [account.id]: [] };
     setStatusStages(prev => ({ ...prev, [account.id]: 'starting' }));
     setStatusMessages(prev => ({ ...prev, [account.id]: 'Launching Apple Hide My Email browser...' }));
-    setRunningAccountIds(prev => new Set([...prev, account.id]));
-    setRunningSlotById(prev => ({ ...prev, [account.id]: slotIndex }));
     logCreatorEvent('queue.launch_task', {
-      headless: hideBrowser,
+      headless: hideBrowserRef.current,
       proxyGroupId: account.proxyGroupId || null,
       hasProxy: Boolean(launchProxy)
     }, { source: 'queue', taskId: account.id, slotIndex, retailer: 'icloud-hme', email: account.email });
@@ -481,28 +613,224 @@ export function IcloudHideMyEmailQueue({
         slotIndex,
         label: ICLOUD_HME_LABEL,
         existingTimestamps: recentTimestamps,
-        headless: hideBrowser
+        headless: hideBrowserRef.current
       }
     });
 
     if (res?.error || !res?.value?.started) {
-      setRunningAccountIds(prev => {
-        const next = new Set(prev);
-        next.delete(account.id);
-        return next;
-      });
-      setRunningSlotById(prev => {
-        const next = { ...prev };
-        delete next[account.id];
-        return next;
-      });
+      const cleanedRunning = new Set(runningAccountIdsRef.current);
+      cleanedRunning.delete(account.id);
+      runningAccountIdsRef.current = cleanedRunning;
+      setRunningAccountIds(cleanedRunning);
+      const cleanedSlots = { ...runningSlotByIdRef.current };
+      delete cleanedSlots[account.id];
+      runningSlotByIdRef.current = cleanedSlots;
+      setRunningSlotById(cleanedSlots);
+
       const msg = res?.error || 'Could not start Apple Hide My Email task.';
       setStatusStages(prev => ({ ...prev, [account.id]: 'failed' }));
       setStatusMessages(prev => ({ ...prev, [account.id]: msg }));
       showToast(msg);
+      if (isQueueActiveRef.current) {
+        scheduleNextInQueue();
+      }
     } else if (typeof res.value?.slotIndex === 'number' && res.value.slotIndex !== slotIndex) {
-      setRunningSlotById(prev => ({ ...prev, [account.id]: res.value!.slotIndex! }));
+      const updatedSlots = { ...runningSlotByIdRef.current, [account.id]: res.value!.slotIndex! };
+      runningSlotByIdRef.current = updatedSlots;
+      setRunningSlotById(updatedSlots);
     }
+  }
+
+  function scheduleNextInQueue() {
+    if (!isQueueActiveRef.current) return;
+    const allAccounts = new Map(queueRef.current.groups.flatMap(g => g.accounts).map(a => [a.id, a]));
+    const activeOrScheduled = new Set<string>([
+      ...runningAccountIdsRef.current,
+      ...Object.keys(scheduledStartsRef.current)
+    ]);
+    let remainingIds = queuedAccountIdsRef.current.filter(id => !activeOrScheduled.has(id) && allAccounts.has(id));
+    if (remainingIds.length !== queuedAccountIdsRef.current.length) {
+      queuedAccountIdsRef.current = remainingIds;
+      setQueuedAccountIds(remainingIds);
+    }
+
+    while (remainingIds.length > 0) {
+      const freeSlot = allocateFreeIcloudSlot();
+      if (freeSlot === null) break;
+
+      const [nextId, ...restIds] = remainingIds;
+      remainingIds = restIds;
+      queuedAccountIdsRef.current = restIds;
+      setQueuedAccountIds(restIds);
+
+      const nextAccount = allAccounts.get(nextId);
+      if (!nextAccount) continue;
+
+      const delay = staggerSecondsRef.current;
+      const now = Date.now();
+      const waitMs = delay > 0 ? Math.max(0, nextLaunchAllowedAtRef.current - now) : 0;
+      if (waitMs <= 0) {
+        if (delay > 0) {
+          nextLaunchAllowedAtRef.current = now + delay * 1000;
+        }
+        void launchSingleAccount(nextAccount, freeSlot);
+        continue;
+      }
+
+      const startAt = now + waitMs;
+      nextLaunchAllowedAtRef.current = startAt + delay * 1000;
+      setScheduledStartEntry(nextId, {
+        taskId: nextId,
+        slotIndex: freeSlot,
+        startAt,
+        scope: 'icloud'
+      });
+      setClockNow(now);
+      staggerTimersRef.current[nextId] = setTimeout(() => {
+        delete staggerTimersRef.current[nextId];
+        setScheduledStartEntry(nextId, null);
+        if (!isQueueActiveRef.current) return;
+        const latestAccount = queueRef.current.groups.flatMap(g => g.accounts).find(a => a.id === nextId);
+        if (latestAccount) {
+          void launchSingleAccount(latestAccount, freeSlot);
+        }
+        if (isQueueActiveRef.current) {
+          scheduleNextInQueue();
+        }
+      }, waitMs);
+    }
+
+    if (
+      queuedAccountIdsRef.current.length === 0 &&
+      Object.keys(scheduledStartsRef.current).length === 0 &&
+      runningAccountIdsRef.current.size === 0
+    ) {
+      nextLaunchAllowedAtRef.current = 0;
+      isQueueActiveRef.current = false;
+      setIsQueueActive(false);
+    }
+  }
+
+  function notifySlotFreedAndPump() {
+    if (!isQueueActiveRef.current) return;
+    if (queuedAccountIdsRef.current.length > 0 && staggerSecondsRef.current > 0) {
+      nextLaunchAllowedAtRef.current = Math.max(
+        nextLaunchAllowedAtRef.current,
+        Date.now() + staggerSecondsRef.current * 1000
+      );
+    }
+    scheduleNextInQueue();
+  }
+  const notifySlotFreedAndPumpRef = useRef(notifySlotFreedAndPump);
+  notifySlotFreedAndPumpRef.current = notifySlotFreedAndPump;
+
+  function skipStaggerWait() {
+    const entries = Object.values(scheduledStartsRef.current).sort((a, b) => a.startAt - b.startAt);
+    const earliest = entries[0];
+    if (!earliest || !isQueueActiveRef.current) return;
+    clearScheduledStartFor(earliest.taskId);
+    if (staggerSecondsRef.current > 0) {
+      nextLaunchAllowedAtRef.current = Date.now() + staggerSecondsRef.current * 1000;
+    }
+    const latestAccount = queueRef.current.groups.flatMap(g => g.accounts).find(a => a.id === earliest.taskId);
+    if (latestAccount) {
+      void launchSingleAccount(latestAccount, earliest.slotIndex);
+    }
+    if (isQueueActiveRef.current) {
+      scheduleNextInQueue();
+    }
+  }
+
+  function removeAccountFromQueue(accountId: string) {
+    if (scheduledStartsRef.current[accountId]) {
+      clearScheduledStartFor(accountId);
+      if (isQueueActiveRef.current) scheduleNextInQueue();
+      return;
+    }
+    const nextQueue = queuedAccountIdsRef.current.filter(id => id !== accountId);
+    queuedAccountIdsRef.current = nextQueue;
+    setQueuedAccountIds(nextQueue);
+    if (
+      nextQueue.length === 0 &&
+      Object.keys(scheduledStartsRef.current).length === 0 &&
+      runningAccountIdsRef.current.size === 0
+    ) {
+      isQueueActiveRef.current = false;
+      setIsQueueActive(false);
+    }
+  }
+
+  function startBatchAccounts(accountsToRun: IcloudConnectedAccount[]) {
+    if (!accountsToRun.length) return;
+    if (!window.desktopApp?.outlook?.startSignupTask) {
+      showToast('Apple Hide My Email tasks require the desktop app.');
+      return;
+    }
+    isQueueActiveRef.current = true;
+    setIsQueueActive(true);
+    const existing = new Set<string>([
+      ...runningAccountIdsRef.current,
+      ...Object.keys(scheduledStartsRef.current),
+      ...queuedAccountIdsRef.current
+    ]);
+    const additions = accountsToRun.map(a => a.id).filter(id => !existing.has(id));
+    if (additions.length > 0) {
+      const nextQueue = [...queuedAccountIdsRef.current, ...additions];
+      queuedAccountIdsRef.current = nextQueue;
+      setQueuedAccountIds(nextQueue);
+    }
+    scheduleNextInQueue();
+  }
+
+  function handleStopQueue() {
+    const runningCount = runningAccountIdsRef.current.size;
+    isQueueActiveRef.current = false;
+    setIsQueueActive(false);
+    queuedAccountIdsRef.current = [];
+    setQueuedAccountIds([]);
+    clearAllScheduledStarts();
+    if (runningCount === 0) {
+      showToast('iCloud queue stopped.');
+    } else {
+      showToast(
+        runningCount === 1
+          ? 'iCloud queue stopped. 1 running task will finish.'
+          : `iCloud queue stopped. ${runningCount} running tasks will finish.`
+      );
+    }
+  }
+
+  async function handleStartAccount(account: IcloudConnectedAccount) {
+    if (runningAccountIdsRef.current.has(account.id)) {
+      await handleStopAccount(account.id);
+      return;
+    }
+    if (scheduledStartsRef.current[account.id] || queuedAccountIdsRef.current.includes(account.id)) {
+      removeAccountFromQueue(account.id);
+      return;
+    }
+    if (!window.desktopApp?.outlook?.startSignupTask) {
+      showToast('Apple Hide My Email tasks require the desktop app.');
+      return;
+    }
+    isQueueActiveRef.current = true;
+    setIsQueueActive(true);
+    if (allocateFreeIcloudSlot() === null) {
+      if (!queuedAccountIdsRef.current.includes(account.id)) {
+        const nextQueue = [...queuedAccountIdsRef.current, account.id];
+        queuedAccountIdsRef.current = nextQueue;
+        setQueuedAccountIds(nextQueue);
+      }
+      scheduleNextInQueue();
+      return;
+    }
+    if (staggerSecondsRef.current > 0) {
+      nextLaunchAllowedAtRef.current = Math.max(
+        nextLaunchAllowedAtRef.current,
+        Date.now() + staggerSecondsRef.current * 1000
+      );
+    }
+    await launchSingleAccount(account);
   }
 
   async function handleStopAccount(accountId: string) {
@@ -510,17 +838,27 @@ export function IcloudHideMyEmailQueue({
     try {
       await window.desktopApp?.outlook?.stopSignupTask?.({ taskId: accountId });
     } finally {
-      setRunningAccountIds(prev => {
-        const next = new Set(prev);
-        next.delete(accountId);
-        return next;
-      });
-      setRunningSlotById(prev => {
-        const next = { ...prev };
-        delete next[accountId];
-        return next;
-      });
+      const nextRunning = new Set(runningAccountIdsRef.current);
+      nextRunning.delete(accountId);
+      runningAccountIdsRef.current = nextRunning;
+      setRunningAccountIds(nextRunning);
+
+      const nextSlots = { ...runningSlotByIdRef.current };
+      delete nextSlots[accountId];
+      runningSlotByIdRef.current = nextSlots;
+      setRunningSlotById(nextSlots);
       dismissTwoFaPrompt(accountId);
+
+      if (isQueueActiveRef.current && queuedAccountIdsRef.current.length > 0) {
+        notifySlotFreedAndPump();
+      } else if (
+        runningAccountIdsRef.current.size === 0 &&
+        queuedAccountIdsRef.current.length === 0 &&
+        Object.keys(scheduledStartsRef.current).length === 0
+      ) {
+        isQueueActiveRef.current = false;
+        setIsQueueActive(false);
+      }
     }
   }
 
@@ -687,10 +1025,18 @@ export function IcloudHideMyEmailQueue({
 
   function openAccountContextMenu(event: MouseEvent, account: IcloudConnectedAccount) {
     const isRunning = runningAccountIds.has(account.id);
+    const isQueued = Boolean(scheduledStarts[account.id]) || queuedAccountIds.includes(account.id);
+    const allSlotsFull = runningAccountIds.size + scheduledEntries.length >= MAX_INTEGRATION_SLOTS;
     const needs2fa = isRunning && statusStages[account.id] === '2fa_required';
     menu.open(event, [
       {
-        label: isRunning ? 'Stop Hide My Email' : 'Start Hide My Email',
+        label: isRunning
+          ? 'Stop Task'
+          : isQueued
+            ? 'Remove from Queue'
+            : allSlotsFull
+              ? 'Add to Queue'
+              : 'Start Hide My Email',
         onSelect: () => void handleStartAccount(account)
       },
       ...(needs2fa
@@ -763,9 +1109,21 @@ export function IcloudHideMyEmailQueue({
     e => !query || e.email.toLowerCase().includes(query) || e.sourceAccountEmail.toLowerCase().includes(query)
   );
 
-  const viewingLogsAccount = queue.groups
-    .flatMap(g => g.accounts)
-    .find(a => a.id === viewingLogsAccountId);
+  const allIcloudAccounts = queue.groups.flatMap(g => g.accounts);
+  const nextQueuedAccount = earliestScheduled
+    ? allIcloudAccounts.find(a => a.id === earliestScheduled.taskId) ?? null
+    : null;
+  const busyOrQueuedAccountIds = new Set<string>([
+    ...runningAccountIds,
+    ...Object.keys(scheduledStarts),
+    ...queuedAccountIds
+  ]);
+  const runnableAccountsInGroup = (group?.accounts ?? []).filter(a => !busyOrQueuedAccountIds.has(a.id));
+  const selectedRunnableAccounts = visibleAccounts.filter(
+    a => selectedAccountIds.has(a.id) && !busyOrQueuedAccountIds.has(a.id)
+  );
+
+  const viewingLogsAccount = allIcloudAccounts.find(a => a.id === viewingLogsAccountId);
 
   const visibleGroups = queue.groups.filter(item => {
     const q = groupSearch.trim().toLowerCase();
@@ -960,11 +1318,68 @@ export function IcloudHideMyEmailQueue({
                   onChange={e => {
                     const next = e.target.checked;
                     setHideBrowser(next);
+                    hideBrowserRef.current = next;
                     try { localStorage.setItem(hideBrowserStorageKey, String(next)); } catch { /* ignore */ }
                   }}
                 />
                 <span>Hide Browser</span>
               </label>
+
+              {activeView === 'accounts' && (
+                <>
+                  <label
+                    className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300"
+                    title="Delay between finishing one task and starting the next"
+                  >
+                    <span>Stagger:</span>
+                    <select
+                      aria-label="Stagger delay between iCloud tasks"
+                      className="email-field py-1 px-2 text-xs min-h-[30px] w-auto"
+                      value={staggerSeconds}
+                      onChange={e => updateStaggerSeconds(Number(e.target.value))}
+                    >
+                      {staggerOptions.map(sec => (
+                        <option key={sec} value={sec}>
+                          {sec === 0 ? 'None (0s)' : `${sec}s`}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {totalQueuedCount > 0 && (
+                    <button
+                      type="button"
+                      title="Cancel pending queued iCloud tasks and let running iCloud tasks finish"
+                      className="email-control text-xs text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 flex items-center gap-1.5"
+                      onClick={handleStopQueue}
+                    >
+                      <Square size={12} aria-hidden="true" />
+                      <span>Stop Queue</span>
+                    </button>
+                  )}
+                  {selectedRunnableAccounts.length > 0 ? (
+                    <button
+                      type="button"
+                      className="email-control email-primary text-xs flex items-center gap-1.5"
+                      onClick={() => {
+                        startBatchAccounts(selectedRunnableAccounts);
+                        setSelectedAccountIds(new Set());
+                      }}
+                    >
+                      <Play size={13} aria-hidden="true" />
+                      <span>Run Selected ({selectedRunnableAccounts.length})</span>
+                    </button>
+                  ) : runnableAccountsInGroup.length > 0 ? (
+                    <button
+                      type="button"
+                      className="email-control email-primary text-xs flex items-center gap-1.5"
+                      onClick={() => startBatchAccounts(runnableAccountsInGroup)}
+                    >
+                      <Play size={13} aria-hidden="true" />
+                      <span>Run All ({runnableAccountsInGroup.length})</span>
+                    </button>
+                  ) : null}
+                </>
+              )}
 
               {activeView === 'completed' && visibleCompleted.length > 0 && (
                 <>
@@ -1009,7 +1424,22 @@ export function IcloudHideMyEmailQueue({
             </div>
           </div>
 
-          <div className="px-3 pb-2">
+          {group && (
+            <CreationQueueSummaryBar
+              runningCount={runningAccountIds.size}
+              maxSlots={MAX_INTEGRATION_SLOTS}
+              queuedCount={totalQueuedCount}
+              actionRequiredCount={pendingTwoFaQueue.length}
+              staggerCountdown={staggerCountdown}
+              nextQueuedEmail={nextQueuedAccount?.email}
+              integrationCounts={integrationCounts}
+              currentIntegrationId="icloud"
+              onSelectIntegration={onSelectIntegration}
+              onSkipStagger={skipStaggerWait}
+            />
+          )}
+
+          <div className="px-3 pt-2 pb-2">
             <label className="email-search">
               <Search size={15} aria-hidden="true" />
               <input
@@ -1048,6 +1478,10 @@ export function IcloudHideMyEmailQueue({
                 <ul className="space-y-2">
                   {visibleAccounts.map(account => {
                     const isRunning = runningAccountIds.has(account.id);
+                    const scheduledEntry = scheduledStarts[account.id];
+                    const isNextInQueue = Boolean(scheduledEntry);
+                    const rowStaggerSec = scheduledEntry ? Math.max(1, Math.ceil((scheduledEntry.startAt - clockNow) / 1000)) : 0;
+                    const isQueued = queuedAccountIds.includes(account.id) || isNextInQueue;
                     const stage = statusStages[account.id] || '';
                     const liveMsg = statusMessages[account.id] || account.lastStatusMessage || '';
                     const recentCount = pruneHourlyTimestamps(account.createdTimestamps, clockNow).length;
@@ -1063,13 +1497,29 @@ export function IcloudHideMyEmailQueue({
                       >
                         <div className="flex items-center justify-between gap-3">
                           <div className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${account.email}`}
+                              checked={selectedAccountIds.has(account.id)}
+                              onChange={() => {
+                                setSelectedAccountIds(prev => {
+                                  const next = new Set(prev);
+                                  if (next.has(account.id)) next.delete(account.id);
+                                  else next.add(account.id);
+                                  return next;
+                                });
+                              }}
+                              className="rounded border-slate-300 text-violet-600 focus:ring-violet-500 cursor-pointer flex-none"
+                            />
                             <span
                               className={`inline-flex items-center justify-center w-8 h-8 rounded-lg flex-none ${
                                 isRunning
                                   ? 'bg-violet-100 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300'
-                                  : account.sessionConnected
-                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                                  : isQueued
+                                    ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                                    : account.sessionConnected
+                                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
                               }`}
                             >
                               {account.sessionConnected ? <ShieldCheck size={16} aria-hidden="true" /> : <Mail size={16} aria-hidden="true" />}
@@ -1079,12 +1529,28 @@ export function IcloudHideMyEmailQueue({
                                 <strong className="text-sm truncate">{account.email}</strong>
                                 <span
                                   className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
-                                    account.sessionConnected
-                                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                                    needs2fa
+                                      ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                      : isRunning
+                                        ? 'bg-violet-100 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300'
+                                        : isQueued
+                                          ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                                          : account.sessionConnected
+                                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                            : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
                                   }`}
                                 >
-                                  {account.sessionConnected ? 'Session saved' : 'Sign-in required'}
+                                  {needs2fa
+                                    ? 'Action Needed'
+                                    : isRunning
+                                      ? 'Running'
+                                      : isNextInQueue
+                                        ? `Queued (${rowStaggerSec}s)`
+                                        : isQueued
+                                          ? 'Queued'
+                                          : account.sessionConnected
+                                            ? 'Session saved'
+                                            : 'Pending'}
                                 </span>
                                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium inline-flex items-center gap-1">
                                   <Clock size={11} aria-hidden="true" />
@@ -1132,16 +1598,16 @@ export function IcloudHideMyEmailQueue({
                                 onClick={() => void handleShowBrowser(account.id)}
                               >
                                 <Eye size={13} aria-hidden="true" />
-                                Show
+                                Show Browser
                               </button>
                             )}
                             <button
                               type="button"
-                              className={`email-control text-xs ${isRunning ? 'text-red-600 dark:text-red-400' : 'email-primary'}`}
+                              className={`email-control text-xs ${isRunning ? 'text-red-600 dark:text-red-400' : isQueued ? 'text-amber-700 dark:text-amber-300' : 'email-primary'}`}
                               onClick={() => void handleStartAccount(account)}
                             >
-                              {isRunning ? <Square size={13} aria-hidden="true" /> : <Play size={13} aria-hidden="true" />}
-                              {isRunning ? 'Stop' : 'Start'}
+                              {isRunning ? <Square size={13} aria-hidden="true" /> : isQueued ? <Clock size={13} aria-hidden="true" /> : <Play size={13} aria-hidden="true" />}
+                              {isRunning ? 'Stop Task' : isQueued ? 'Queued' : 'Start'}
                             </button>
                             <button
                               type="button"
